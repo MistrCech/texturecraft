@@ -149,13 +149,16 @@ fn the_toolbar_popup_and_manipulator_change_the_brush_symmetry() {
 
 #[test]
 fn hiding_the_plane_during_a_sweep_keeps_the_intersection_checkbox() {
-    let mut harness = app_harness();
+    let mut session = texturecraft_engine::sample_session(256, 64).unwrap();
+    session.tool.tool = Tool::Paint;
+    session.tool.brush.symmetry.x = true;
+    let mut harness = Harness::builder()
+        .with_size(WINDOW_SIZE)
+        .with_context_setup(texturecraft_ui_egui::framework::install_headless)
+        .build_eframe(|cc| TextureCraftApp::new(cc, session));
+    harness.run_steps(4);
     harness.get_by_label("Symmetry settings").click();
     harness.run_steps(2);
-    if !harness.state().session.tool.brush.symmetry.x {
-        harness.get_by_role_and_label(egui::accesskit::Role::CheckBox, "X").click();
-        harness.run_steps(2);
-    }
     harness.state_mut().ui.symmetry.show_plane = true;
     harness.state_mut().ui.symmetry.show_intersection = true;
     harness.run_steps(1);

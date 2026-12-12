@@ -26,6 +26,18 @@ fn bake_sets() -> Harness<'static, TextureCraftApp> {
     harness
 }
 
+// The app's input filter distributes button events across frames. Draw the same bake panel
+// directly when testing events delivered together by egui
+fn unfiltered_bake_sets() -> Harness<'static, TextureCraftApp> {
+    let app = bake_sets().into_state();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(640.0, 480.0))
+        .with_context_setup(texturecraft_ui_egui::theme::install)
+        .build_ui_state(|ui, app| texturecraft_ui_egui::bake_mode::texture_sets(app, ui), app);
+    harness.run_steps(3);
+    harness
+}
+
 fn eyes(harness: &Harness<'_, TextureCraftApp>) -> [Pos2; 3] {
     let mut positions: Vec<_> = harness.get_all_by_label("Show or hide the texture set").map(|node| node.rect().center()).collect();
     positions.sort_by(|first, second| first.y.total_cmp(&second.y));
@@ -50,8 +62,10 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 
 fn batch(harness: &mut Harness<'_, TextureCraftApp>, events: impl IntoIterator<Item = Event>) {
     // Harness::event schedules a separate frame per event; raw input delivers one backend batch
-    harness.input_mut().events.extend(events);
+    let events: Vec<_> = events.into_iter().collect();
+    harness.input_mut().events.extend(events.iter().cloned());
     harness.step();
+    assert_eq!(harness.ctx.input(|i| i.raw.events.clone()), events, "the panel received this exact batch in a single frame");
 }
 
 fn start(harness: &mut Harness<'_, TextureCraftApp>, at: Pos2) {
@@ -139,7 +153,7 @@ fn hover_after_release_does_not_extend_an_eye_drag() {
 
 #[test]
 fn a_press_in_the_same_frame_as_release_uses_the_completed_eye_state() {
-    let mut harness = bake_sets();
+    let mut harness = unfiltered_bake_sets();
     let [first, middle, last] = eyes(&harness);
     harness.state_mut().session.doc.project.texture_sets[1].visible = true;
 
@@ -155,7 +169,7 @@ fn a_press_in_the_same_frame_as_release_uses_the_completed_eye_state() {
 
 #[test]
 fn a_click_after_a_sweep_in_one_frame_toggles_the_resulting_visibility() {
-    let mut harness = bake_sets();
+    let mut harness = unfiltered_bake_sets();
     let [first, middle, _] = eyes(&harness);
     harness.state_mut().session.doc.project.texture_sets[1].visible = true;
 
@@ -167,7 +181,7 @@ fn a_click_after_a_sweep_in_one_frame_toggles_the_resulting_visibility() {
 
 #[test]
 fn a_new_sweep_starts_from_the_previous_frames_clicked_eye_value() {
-    let mut harness = bake_sets();
+    let mut harness = unfiltered_bake_sets();
     let [first, middle, _] = eyes(&harness);
     start(&mut harness, first);
     batch(&mut harness, [button(first, false)]);
@@ -181,7 +195,7 @@ fn a_new_sweep_starts_from_the_previous_frames_clicked_eye_value() {
 
 #[test]
 fn batched_eye_clicks_allow_release_within_click_slop_outside_the_widget() {
-    let mut harness = bake_sets();
+    let mut harness = unfiltered_bake_sets();
     let [first, middle, _] = eyes(&harness);
     let rect = harness.get_all_by_label("Show or hide the texture set").find(|node| node.rect().contains(first)).unwrap().rect();
     let inside = egui::pos2(rect.right() - 1.0, first.y);
@@ -194,7 +208,7 @@ fn batched_eye_clicks_allow_release_within_click_slop_outside_the_widget() {
 
 #[test]
 fn two_sweeps_in_one_frame_use_the_value_left_by_the_first_sweep() {
-    let mut harness = bake_sets();
+    let mut harness = unfiltered_bake_sets();
     let [first, middle, last] = eyes(&harness);
     harness.state_mut().session.doc.project.texture_sets[1].visible = true;
     harness.step();
@@ -203,6 +217,26 @@ fn two_sweeps_in_one_frame_use_the_value_left_by_the_first_sweep() {
         &mut harness,
         [button(first, true), Event::PointerMoved(middle), button(middle, false), button(middle, true), Event::PointerMoved(last), button(last, false)],
     );
+
+    assert_eq!(visibility(&harness), [false, true, true]);
+}
+
+#[test]
+fn the_bake_window_drains_two_queued_sweeps_in_order() {
+    let mut harness = bake_sets();
+    let [first, middle, last] = eyes(&harness);
+    harness.state_mut().session.doc.project.texture_sets[1].visible = true;
+    harness.step();
+
+    harness.input_mut().events.extend([
+        button(first, true),
+        Event::PointerMoved(middle),
+        button(middle, false),
+        button(middle, true),
+        Event::PointerMoved(last),
+        button(last, false),
+    ]);
+    harness.run_steps(4);
 
     assert_eq!(visibility(&harness), [false, true, true]);
 }
