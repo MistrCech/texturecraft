@@ -216,3 +216,38 @@ fn crosses(rect: Rect, from: Pos2, to: Pos2) -> bool {
     let normal = (to - from).rot90();
     (rect.center() - from).dot(normal).abs() <= (rect.size() * 0.5).dot(normal.abs())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Modifiers, pos2, vec2};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn a_press_inside_the_native_checkbox_hit_radius_can_start_a_sweep() {
+        let mut harness = Harness::builder().with_size(vec2(300.0, 160.0)).build_ui_state(
+            |ui, toggles| {
+                checkbox(ui, &mut toggles[0], "First");
+                checkbox(ui, &mut toggles[1], "Second");
+            },
+            [false, false],
+        );
+        harness.run_steps(2);
+        let first = harness.get_by_label("First").rect();
+        let second = harness.get_by_label("Second").rect().center();
+        let press = pos2(first.right() + 1.0, first.center().y);
+        let hit = |pos| harness.ctx.widgets_at(harness.ctx.viewport_id(), pos).and_then(|(_, click, _)| click);
+        let id = hit(first.center()).unwrap();
+        let rect = harness.ctx.widget_rect_last_pass(id).unwrap().interact_rect;
+        assert!(!rect.contains(press), "the pointer is outside the actual checkbox bounds");
+        assert_eq!(hit(press), Some(id), "egui accepts the press near the checkbox");
+
+        for (pos, pressed) in [(press, true), (second, false)] {
+            harness.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            harness.run_steps(1);
+        }
+
+        assert_eq!(*harness.state(), [true, true]);
+    }
+}
