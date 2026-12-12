@@ -15,6 +15,9 @@ use texturecraft_geom::primitives;
 
 use super::*;
 
+#[path = "test/projected_route.rs"]
+mod projected_route;
+
 #[path = "test/bent_normal_space.rs"]
 mod bent_normal_space;
 

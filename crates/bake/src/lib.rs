@@ -479,7 +479,14 @@ fn bake_rows(
                 tracing::ProjectedQuery::new(ray, context.query(None, &sample.surface, sample.seed))
             })
             .collect::<Vec<_>>();
-        Some(projector.trace_projected(&passes, &inputs, context.ignore_transfer_backface())?)
+        match projector.trace_projected(&passes, &inputs, context.ignore_transfer_backface()) {
+            Ok(rows) => Some(rows),
+            Err(BakeError::Tracer(_)) => {
+                projector.disable();
+                None
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };

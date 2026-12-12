@@ -259,6 +259,11 @@ impl RayScene for GpuScene<'_> {
 }
 
 impl ProjectedHemispheres for GpuScene<'_> {
+    fn disable(&mut self) {
+        self.normals_bind = None;
+        self.high_normals = None;
+    }
+
     fn trace_projected(&mut self, passes: &[Hemisphere], queries: &[ProjectedQuery], ignore_backface: bool) -> Result<Vec<Vec<[f32; 4]>>, BakeError> {
         let gpu = self.gpu;
         let (_, pipeline) = gpu.projection().ok_or_else(|| err("no projection pipeline"))?;
