@@ -1357,6 +1357,45 @@ fn streamed_ray_maps_share_geometry_and_still_match_the_whole_bake() {
 }
 
 #[test]
+fn streamed_high_poly_maps_keep_the_first_preview_and_share_later_transfer_rays() {
+    let low = quad();
+    let high = primitives::plane(2.0, 4);
+    let bvh = Bvh::new(&low);
+    let high_bvh = Bvh::new(&high);
+    let selected = [BakedMap::Normal, BakedMap::WorldNormal, BakedMap::Position, BakedMap::Height];
+    let settings = settings(16, &selected);
+    let request = BakeRequest {
+        mesh: &low,
+        bvh: &bvh,
+        settings: &settings,
+        material: 0,
+        tiles: (1, 1),
+        low_base_color: &[],
+        high: Some(HighPoly { file_ids: &[], mesh: &high, bvh: &high_bvh, base_color: &[] }),
+        cage: None,
+        skew: None,
+        cage_paint: None,
+    };
+    let progress = Progress::new();
+    let expected = bake(&request, &progress).unwrap();
+    let tracer = SceneCountingTracer::default();
+    let mut passes = BakePasses::new(request);
+    let mut outputs = passes.maps_in_with_budget(&progress, &[], None, Some(&tracer), u64::MAX).unwrap();
+    let mut ray_counts = Vec::new();
+    for wanted in selected {
+        let (map, output) = outputs.next().unwrap();
+        assert_eq!(map, wanted);
+        assert_eq!(output.unwrap().maps[&map], expected.maps[&map]);
+        ray_counts.push(tracer.transfer_rays.load(Relaxed));
+    }
+    assert!(outputs.next().is_none());
+    assert!(ray_counts[0] > 0);
+    assert_eq!(ray_counts[1], 2 * ray_counts[0], "the first preview precedes the remaining projection");
+    assert_eq!(&ray_counts[2..], &[ray_counts[1]; 2], "remaining maps reuse the same high-poly hits");
+    assert_eq!(tracer.scenes(), 1);
+}
+
+#[test]
 fn streamed_baking_checks_the_selected_map_and_each_new_tile_exclusion() {
     let mesh = quad();
     let bvh = Bvh::new(&mesh);

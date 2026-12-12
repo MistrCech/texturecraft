@@ -68,24 +68,79 @@ impl<'a> BakePasses<'a> {
         region: Option<RegionBake<'work>>,
         tracer: Option<&'work dyn Tracer>,
     ) -> Result<impl Iterator<Item = (BakedMap, Result<BakeOutput, BakeError>)> + 'work, BakeError> {
+        self.maps_in_with_budget(progress, excluded_tiles, region, tracer, 0)
+    }
+
+    /// Yield the first map immediately, then share high-poly transfers between maps whose
+    /// output buffers fit together in the caller's working budget. Zero keeps one map per pass.
+    pub fn maps_in_with_budget<'work>(
+        &'work mut self,
+        progress: &'work Progress,
+        excluded_tiles: &'work [(u32, u32)],
+        region: Option<RegionBake<'work>>,
+        tracer: Option<&'work dyn Tracer>,
+        output_budget: u64,
+    ) -> Result<impl Iterator<Item = (BakedMap, Result<BakeOutput, BakeError>)> + 'work, BakeError> {
         let original = self.request;
-        let mut maps = original.settings.maps.enabled().peekable();
-        let mut initial = original.settings.clone();
-        if let Some(&first) = maps.peek() {
-            initial.maps.select([first]);
+        let maps: Vec<_> = original.settings.maps.enabled().collect();
+        let mut settings = original.settings.clone();
+        if let Some(&first) = maps.first() {
+            settings.maps.select([first]);
         }
 
-        validate_pass(&BakeRequest { settings: &initial, ..original }, progress)?;
+        validate_pass(&BakeRequest { settings: &settings, ..original }, progress)?;
         let geometry = self.prepare(excluded_tiles)?;
         let window = BakeWindow { excluded_tiles, region, strip_texels: super::STRIP_TEXELS };
         let mut scene = None;
+        let mut ready = std::collections::BTreeMap::new();
+        let mut share = original.high.is_some() && region.is_none() && output_budget > 0;
+        let (width, height) = settings.common.output_size();
+        let pixels = u64::from(width) * u64::from(original.tiles.0) * u64::from(height) * u64::from(original.tiles.1);
+        let available_components = output_budget / size_of::<f32>() as u64 / pixels;
 
-        Ok(maps.map(move |map| {
-            let mut settings = original.settings.clone();
-            settings.maps.select([map]);
-            let request = BakeRequest { settings: &settings, ..original };
-            let result = validate_pass(&request, progress).and_then(|()| geometry.bake(&request, progress, window, tracer, &mut scene));
-            (map, result)
+        Ok((0..maps.len()).map(move |index| {
+            let map = maps[index];
+            if progress.cancel.load(Relaxed) {
+                ready.clear();
+                return (map, Err(BakeError::Cancelled));
+            }
+            if let Some(output) = ready.remove(&map) {
+                return (map, Ok(output));
+            }
+
+            let mut bake = |group: &[BakedMap]| {
+                settings.maps.select(group.iter().copied());
+                let request = BakeRequest { settings: &settings, ..original };
+                validate_pass(&request, progress)?;
+                geometry.bake(&request, progress, window, tracer, &mut scene, group.len() == 1)
+            };
+            let remaining = &maps[index..];
+            let count = if index > 0 && share { group_len(remaining, available_components) } else { 1 };
+            if count > 1 {
+                match bake(&remaining[..count]) {
+                    Ok(output) => {
+                        for (other, pixels) in output.maps {
+                            ready.insert(
+                                other,
+                                BakeOutput {
+                                    resolution: output.resolution,
+                                    height: output.height,
+                                    tracer: output.tracer.clone(),
+                                    maps: [(other, pixels)].into(),
+                                },
+                            );
+                        }
+                        if let Some(first) = ready.remove(&map) {
+                            return (map, Ok(first));
+                        }
+                    }
+                    Err(BakeError::Cancelled) => return (map, Err(BakeError::Cancelled)),
+                    Err(_) => {}
+                }
+                // Retry singly so an invalid later map or an allocation failure does not hide a finished map
+                share = false;
+            }
+            (map, bake(&[map]))
         }))
     }
 
@@ -102,7 +157,7 @@ impl<'a> BakePasses<'a> {
         validate_pass(&request, progress)?;
         let geometry = self.prepare(excluded_tiles)?;
 
-        geometry.bake(&request, progress, BakeWindow { excluded_tiles, region, strip_texels }, tracer, &mut None)
+        geometry.bake(&request, progress, BakeWindow { excluded_tiles, region, strip_texels }, tracer, &mut None, true)
     }
 }
 
@@ -112,4 +167,16 @@ fn validate_pass(request: &BakeRequest, progress: &Progress) -> Result<(), BakeE
     }
 
     super::validate_settings(request)
+}
+
+fn group_len(maps: &[BakedMap], available_components: u64) -> usize {
+    // Curvature has its own probe batch size and can require a temporary world-normal map
+    let mut components = 0;
+    maps.iter()
+        .take_while(|map| {
+            components += map.components() as u64;
+            **map != BakedMap::Curvature && components <= available_components
+        })
+        .count()
+        .max(1)
 }

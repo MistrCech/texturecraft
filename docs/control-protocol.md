@@ -361,13 +361,13 @@ Example session:
 
 ### Live bake preview
 
-A bake started in the app (`ui.bake.start`, or the Bake button) makes the mesh maps one after
-another, in the `BakedMap` order of the set's enabled maps, and shows each one on the model as
-soon as it is finished and padded: the 3D view displays the newest finished map raw (normals as
-RGB, scalar maps as gray, ID maps as their colors), maps and texture sets not baked yet show their
-neutral value, and the bake bar names the stage (`Baking Ambient Occlusion (2/4)`). Each map is a
-bake of its own, so with a high poly the transfer rays are cast once per map; the pixels are the
-same as a single bake's. `bake.run` and the CLI bake all maps at once and never show a preview.
+A bake started in the app (`ui.bake.start`, or the Bake button) bakes its first enabled mesh map separately
+and hands the padded pixels to the preview. On desktop, subsequent high-poly maps can share a projection
+pass within the file-work RAM budget. Region bakes and curvature use separate passes. The preview
+shows finished maps in the set's enabled `BakedMap` order, one per frame. The 3D view displays
+the newest finished map raw (normals as RGB, scalar maps as gray, ID maps as their colors).
+Maps and sets awaiting a result show their neutral value. The bake bar names the next map due
+for delivery (`Baking Ambient Occlusion (2/4)`). `bake.run` and the CLI bake all maps at once and never show a preview.
 
 The streamed maps are held by the session, not the document: nothing enters the undo history
 until a texture set's bake is applied (one undo step); a cancelled bake applies the maps the set it was

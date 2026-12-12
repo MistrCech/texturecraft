@@ -41,7 +41,8 @@ impl BakeTask {
         self.settings.maps.enabled().collect()
     }
 
-    /// Bake the maps one by one (same pixels as [`BakeTask::run`], rays cast per map), handing each padded map's shared buffer to `on_map`, then return them all
+    /// Hand the first padded map to the preview immediately, then stream the remaining maps in order.
+    /// Compatible high-poly maps share transfer rays and each finished buffer stays shared with the preview.
     pub fn run_streaming(&self, progress: &Progress, on_map: &mut dyn FnMut(StreamedMap)) -> Result<StreamedBake> {
         let maps = self.maps();
         let total = maps.len();
@@ -49,7 +50,11 @@ impl BakeTask {
         let mut ray_routes = Vec::new();
 
         let mut passes = BakePasses::new(self.request());
-        let outputs = passes.maps_in(progress, &self.excluded_tiles, self.region(), self.tracer.as_deref()).map_err(bake_error)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let output_budget = texturecraft_formats::configured_ram_budget();
+        #[cfg(target_arch = "wasm32")]
+        let output_budget = 0;
+        let outputs = passes.maps_in_with_budget(progress, &self.excluded_tiles, self.region(), self.tracer.as_deref(), output_budget).map_err(bake_error)?;
         for (index, (map, output)) in outputs.enumerate() {
             let mut output = output.map_err(bake_error)?;
             if output.tracer != "CPU" && !ray_routes.contains(&output.tracer) {

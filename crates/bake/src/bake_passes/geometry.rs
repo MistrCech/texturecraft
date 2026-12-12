@@ -27,6 +27,7 @@ impl Geometry<'_> {
         window: BakeWindow,
         tracer: Option<&'work dyn Tracer>,
         scene: &mut Option<Box<dyn RayScene + 'work>>,
+        retry_on_cpu: bool,
     ) -> Result<BakeOutput, BakeError> {
         let context = BakeContext::with_frame(request, self.extent, &self.frame, &self.sources);
         let meshes = || std::iter::once(&self.sources.0).chain(&self.sources.1).map(Source::trace).collect::<Vec<_>>();
@@ -42,6 +43,9 @@ impl Geometry<'_> {
         })();
         if let Err(BakeError::Tracer(error)) = result {
             *scene = None;
+            if !retry_on_cpu {
+                return Err(BakeError::Tracer(error));
+            }
             let mut output = cpu()?;
             output.tracer = format!("CPU ({} unavailable: {error})", tracer.name());
             Ok(output)
