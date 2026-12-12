@@ -1010,7 +1010,7 @@ impl TextureCraftApp {
 
             match running.receiver.try_recv() {
                 Ok(Ok(output)) => {
-                    let maps_baked = running.maps_done.load(Ordering::Relaxed);
+                    let maps_baked = running.finished.maps.len();
                     job.current = None;
 
                     match self.session.apply_streamed_bake(set_index, output) {
@@ -1061,16 +1061,12 @@ impl TextureCraftApp {
                 self.session.bake_log.high_polys_loaded(set_index);
                 let progress = Arc::new(Progress::new());
                 let worker_progress = progress.clone();
-                let maps_total = task.maps().len();
                 let (sources, painted_stroke) = (task.sources.clone(), task.painted_stroke);
-                let maps_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let worker_done = maps_done.clone();
                 let (sender, maps) = std::sync::mpsc::channel();
                 let receiver = spawn_worker("texturecraft-bake", move || {
                     // The bake leaves the cores kept for the UI free
                     texturecraft_engine::formats::file_work::run_file_work(|| {
                         task.run_streaming(&worker_progress, &mut |map| {
-                            worker_done.fetch_add(1, Ordering::Relaxed);
                             if sender.send(map).is_err() {
                                 worker_progress.cancel();
                             }
@@ -1079,8 +1075,7 @@ impl TextureCraftApp {
                 });
 
                 if let Some(job) = self.bake.as_mut() {
-                    job.current =
-                        Some(RunningBake { set_index, progress, receiver, maps, maps_done, maps_total, finished: Default::default(), sources, painted_stroke });
+                    job.current = Some(RunningBake { set_index, progress, receiver, maps, finished: Default::default(), sources, painted_stroke });
                 }
             }
             Err(error) => self.bake_failed(set_index, &error.to_string()),
@@ -1275,12 +1270,7 @@ impl TextureCraftApp {
         let job = self.bake.as_ref()?;
         let done = job.total - job.queue.len() - usize::from(job.current.is_some());
 
-        // Each map is a bake of its own: its progress runs from 0 to 1 within the set's share
-        let current = job
-            .current
-            .as_ref()
-            .map(|running| (running.maps_done.load(Ordering::Relaxed) as f32 + running.progress.fraction()) / running.maps_total.max(1) as f32)
-            .unwrap_or(0.0);
+        let current = job.current.as_ref().map_or(0.0, |running| running.progress.fraction());
         Some(((done as f32 + current) / job.total.max(1) as f32).clamp(0.0, 1.0))
     }
 }

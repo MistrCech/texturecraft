@@ -9,9 +9,6 @@ pub struct RunningBake {
     pub progress: Arc<Progress>,
     pub receiver: std::sync::mpsc::Receiver<texturecraft_engine::Result<texturecraft_engine::StreamedBake>>,
     pub maps: std::sync::mpsc::Receiver<texturecraft_engine::StreamedMap>,
-    /// Maps finished so far, and how many the set makes.
-    pub maps_done: Arc<std::sync::atomic::AtomicUsize>,
-    pub maps_total: usize,
     /// The maps received so far, kept when the bake is canceled even if the preview has closed
     pub finished: texturecraft_engine::compose::BakedMaps,
     /// What the task bakes from and the newest stroke it saw, recorded with the finished maps a cancel keeps

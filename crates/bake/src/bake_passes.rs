@@ -90,7 +90,7 @@ impl<'a> BakePasses<'a> {
 
         validate_pass(&BakeRequest { settings: &settings, ..original }, progress)?;
         let geometry = self.prepare(excluded_tiles)?;
-        let window = BakeWindow { excluded_tiles, region, strip_texels: super::STRIP_TEXELS };
+        progress.done.store(0, Relaxed);
         let mut scene = None;
         let mut ready = std::collections::BTreeMap::new();
         let mut share = original.high.is_some() && region.is_none() && output_budget > 0;
@@ -112,6 +112,9 @@ impl<'a> BakePasses<'a> {
                 settings.maps.select(group.iter().copied());
                 let request = BakeRequest { settings: &settings, ..original };
                 validate_pass(&request, progress)?;
+                let points = |maps_done: usize| (maps_done as u32 * Progress::DONE) / maps.len() as u32;
+                let window =
+                    BakeWindow { excluded_tiles, region, strip_texels: super::STRIP_TEXELS, progress_range: [points(index), points(index + group.len())] };
                 geometry.bake(&request, progress, window, tracer, &mut scene, group.len() == 1)
             };
             let remaining = &maps[index..];
@@ -157,7 +160,9 @@ impl<'a> BakePasses<'a> {
         validate_pass(&request, progress)?;
         let geometry = self.prepare(excluded_tiles)?;
 
-        geometry.bake(&request, progress, BakeWindow { excluded_tiles, region, strip_texels }, tracer, &mut None, true)
+        progress.done.store(0, Relaxed);
+        let window = BakeWindow { excluded_tiles, region, strip_texels, progress_range: [0, Progress::DONE] };
+        geometry.bake(&request, progress, window, tracer, &mut None, true)
     }
 }
 

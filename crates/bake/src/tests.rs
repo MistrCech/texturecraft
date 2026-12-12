@@ -1381,13 +1381,16 @@ fn streamed_high_poly_maps_keep_the_first_preview_and_share_later_transfer_rays(
     let tracer = SceneCountingTracer::default();
     let mut passes = BakePasses::new(request);
     let mut outputs = passes.maps_in_with_budget(&progress, &[], None, Some(&tracer), u64::MAX).unwrap();
+    let mut fractions = Vec::new();
     let mut ray_counts = Vec::new();
     for wanted in selected {
         let (map, output) = outputs.next().unwrap();
         assert_eq!(map, wanted);
         assert_eq!(output.unwrap().maps[&map], expected.maps[&map]);
+        fractions.push(progress.fraction());
         ray_counts.push(tracer.transfer_rays.load(Relaxed));
     }
+    assert_eq!(fractions, [0.25, 1.0, 1.0, 1.0], "the set advances by the completed batch while its maps await delivery");
     assert!(outputs.next().is_none());
     assert!(ray_counts[0] > 0);
     assert_eq!(ray_counts[1], 2 * ray_counts[0], "the first preview precedes the remaining projection");

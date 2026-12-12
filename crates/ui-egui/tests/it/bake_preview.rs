@@ -93,8 +93,6 @@ fn cancelling_before_a_map_finishes_restores_the_view_and_leaves_the_document_al
         progress: Arc::clone(&progress),
         receiver,
         maps,
-        maps_done: Default::default(),
-        maps_total: MAPS.len(),
         finished: Default::default(),
         sources: Default::default(),
         painted_stroke: 0,
@@ -139,7 +137,7 @@ fn the_painting_message_is_a_translated_key() {
 
 #[test]
 fn a_ready_result_waits_for_the_map_stream_to_close() {
-    use std::sync::{Arc, atomic::AtomicUsize, mpsc};
+    use std::sync::{Arc, mpsc};
     use texturecraft_engine::bake::Progress;
     use texturecraft_ui_egui::{BakeJob, RunningBake};
 
@@ -166,8 +164,6 @@ fn a_ready_result_waits_for_the_map_stream_to_close() {
             progress: Arc::new(Progress::new()),
             receiver,
             maps,
-            maps_done: Arc::new(AtomicUsize::new(MAPS.len())),
-            maps_total: MAPS.len(),
             finished: Default::default(),
             sources: Default::default(),
             painted_stroke: 0,
