@@ -31,6 +31,8 @@ fn source_json(source: &Source) -> Value {
         }
         Source::Image { name, normal_format: NormalFormat::OpenGl } => json!({ "image": name }),
         Source::Image { name, normal_format: NormalFormat::DirectX } => json!({ "image": name, "normalFormat": "directX" }),
+        Source::ImageTiles { tiles, normal_format: NormalFormat::OpenGl } => json!({ "imageTiles": tiles }),
+        Source::ImageTiles { tiles, normal_format: NormalFormat::DirectX } => json!({ "imageTiles": tiles, "normalFormat": "directX" }),
         Source::Anchor { anchor, channel, ramp } => with_ramp(json!({ "anchor": anchor.0, "channel": channel.id() }), ramp),
         Source::Graph(g) => json!({ "graph": graph_json(g) }),
     }

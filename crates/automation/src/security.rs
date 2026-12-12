@@ -75,6 +75,7 @@ pub fn server_token(port: u16) -> Result<(String, Option<PathBuf>), AutomationEr
         validate_token(t.trim())?;
         return Ok((t.trim().to_string(), None));
     }
+
     let token = generate_token()?;
     let path = token_file(port);
     write_token_file(&path, &token).map_err(|e| {
@@ -118,12 +119,15 @@ fn read_token_file(path: &Path) -> std::io::Result<String> {
         if !meta.is_file() {
             return refuse("not a regular file");
         }
+
         if meta.uid() != rustix::process::geteuid().as_raw() {
             return refuse("owned by another user");
         }
+
         if meta.mode() & 0o077 != 0 {
             return refuse("readable or writable by other users");
         }
+
         file
     };
     #[cfg(not(unix))]
@@ -153,12 +157,14 @@ pub fn read_bounded_line(r: &mut impl BufRead, line: &mut String) -> std::io::Re
     if n == 0 {
         return Ok(LineRead::Eof);
     }
+
     if n > MAX_REQUEST_BYTES {
         if bytes.last() != Some(&b'\n') {
             discard_rest_of_line(r)?;
         }
         return Ok(LineRead::TooLong);
     }
+
     *line = String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(LineRead::Line)
 }
@@ -169,10 +175,12 @@ fn discard_rest_of_line(r: &mut impl BufRead) -> std::io::Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
+
         if let Some(end) = buf.iter().position(|&b| b == b'\n') {
             r.consume(end + 1);
             return Ok(());
         }
+
         let n = buf.len();
         r.consume(n);
     }

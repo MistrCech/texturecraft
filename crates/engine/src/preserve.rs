@@ -24,6 +24,7 @@ pub(crate) fn preserve_strokes(old: &Session, next: &mut Session) -> usize {
     if same_layout(&old.mesh, &next.mesh) {
         return 0;
     }
+
     let reach = REACH * 2.0 * old.mesh.radius().max(next.mesh.radius());
     let mut found = 0;
     for ts in 0..next.set_count() {
@@ -31,6 +32,7 @@ pub(crate) fn preserve_strokes(old: &Session, next: &mut Session) -> usize {
         if oc.size != nc.size {
             continue;
         }
+
         let ((w, h), material) = (nc.size, set.material);
         let (omesh, nmesh, bvh, gbuf) = (&old.mesh, &next.mesh, &old.bvh, &nc.gbuf());
         let mine = |t: u32| omesh.material_of(t as usize) == Some(material);
@@ -64,6 +66,7 @@ pub(crate) fn preserve_strokes(old: &Session, next: &mut Session) -> usize {
         if matched == 0 {
             continue;
         }
+
         let map = |x: f32, y: f32| {
             let (xi, yi) = (x as u32, y as u32);
             table.get(&(xi / TILE, yi / TILE)).and_then(|t| t.get(((yi % TILE) * TILE + xi % TILE) as usize)).filter(|p| p[0].is_finite()).map(|p| (p[0], p[1]))
@@ -116,6 +119,7 @@ mod tests {
             if p.pos.x.abs() < 0.05 {
                 continue;
             }
+
             let painted = img.get(i as u32 % 128, i as u32 / 128)[3] > 32768;
             if painted == (p.pos.x > 0.0) { right += 1 } else { wrong += 1 }
         }

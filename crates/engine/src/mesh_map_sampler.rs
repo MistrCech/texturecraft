@@ -65,15 +65,15 @@ impl<'a> MeshMapSampler<'a> {
                 .all(|(y, row)| row.chunks_exact(self.components).zip(self.row(y)).all(|(stored, sampled)| stored == &sampled[..self.components]))
     }
 
-    pub(crate) fn render(&self) -> (u32, Vec<f32>) {
+    pub(crate) fn render(&self, cmd: &str) -> Result<(u32, Vec<f32>)> {
         let row_len = self.width as usize * self.components;
-        let mut pixels = vec![0.0; row_len * self.height as usize];
+        let mut pixels = texturecraft_bake::texel_buffer(self.width, self.height, self.components, 0.0f32).map_err(|error| bad(cmd, error.to_string()))?;
         pixels.par_chunks_exact_mut(row_len).enumerate().for_each(|(y, row)| {
             for (output, sampled) in row.chunks_exact_mut(self.components).zip(self.row(y)) {
                 output.copy_from_slice(&sampled[..self.components]);
             }
         });
 
-        (self.width, pixels)
+        Ok((self.width, pixels))
     }
 }

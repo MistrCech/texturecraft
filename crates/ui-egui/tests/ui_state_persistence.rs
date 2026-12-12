@@ -4,6 +4,9 @@ use eframe::App as _;
 use egui_kittest::Harness;
 use texturecraft_ui_egui::{TextureCraftApp, docking::Panel, state::Mode};
 
+#[path = "ui_snapshots/capture.rs"]
+mod snapshot;
+
 #[path = "../src/ui_state_store/memory_storage.rs"]
 mod memory_storage;
 use memory_storage::MemoryStorage;
@@ -74,9 +77,9 @@ fn failed_backups_show_one_persistent_warning_and_keep_the_original() {
 fn customized_layout_restart_snapshots() {
     let output = std::path::PathBuf::from(std::env::var_os("TC_UI_SNAPSHOTS").expect("set TC_UI_SNAPSHOTS"));
     std::fs::create_dir_all(&output).unwrap();
-    let file = output.join("restart-ui.json");
-    let _ = std::fs::remove_file(&file);
-    texturecraft_ui_egui::ui_state_store::FILE.set(file).unwrap();
+    let settings_dir = tempfile::tempdir().unwrap();
+    let file = settings_dir.path().join("restart-ui.json");
+    texturecraft_ui_egui::ui_state_store::FILE.set(file.clone()).unwrap();
     let mut storage = MemoryStorage::default();
     let mut original = app(&storage, true);
     eprintln!("Rendering adapter: {}", original.state().gpu.as_ref().unwrap().adapter);
@@ -89,18 +92,17 @@ fn customized_layout_restart_snapshots() {
         for (harness, suffix) in [(&mut original, "before"), (&mut restarted, "after")] {
             harness.state_mut().ui.mode = mode;
             harness.run_steps(8);
-            harness.render().unwrap().save(output.join(format!("restart-{name}-{suffix}.png"))).unwrap();
+            snapshot::capture(harness, &output, &format!("restart-{name}-{suffix}"));
         }
         assert_eq!(restarted.state().ui.dock, original.state().ui.dock);
         assert_eq!(restarted.state().ui.split_ratio, original.state().ui.split_ratio);
     }
+    drop((original, restarted));
 
-    let file = texturecraft_ui_egui::ui_state_store::FILE.get().unwrap();
-    std::fs::remove_file(file).unwrap();
-    std::fs::create_dir(file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
     let mut unreadable = app(&storage, true);
     assert!(unreadable.state().toasts.iter().any(|toast| toast.text.contains("Saving is disabled")));
     unreadable.run_steps(8);
-    unreadable.render().unwrap().save(output.join("settings-read-warning.png")).unwrap();
-    std::fs::remove_dir(file).unwrap();
+    snapshot::capture(&mut unreadable, &output, "settings-read-warning");
 }

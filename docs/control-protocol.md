@@ -6,7 +6,7 @@ Everything TextureCraft does is an engine command with a stable id (`layer.add.f
 | Surface | Start it with | Use it for |
 |---|---|---|
 | Control channel | `texturecraft --control <port>` | Drive the running desktop app: commands, inspect, menus, screenshots |
-| MCP server | `texturecraft-cli mcp` | AI agents (Claude Code, Claude Desktop, any MCP client), headless or bridged to the app |
+| MCP server | `texturecraft-cli mcp` | AI agents (Claude Code, Claude Desktop, any MCP client): plain `mcp` in the open window while agents may use TextureCraft, or `--headless` with both roots ([setup](#setting-up-an-mcp-client)) |
 | JSON-lines server | `texturecraft-cli serve [--port <port>]` | Scripts that keep one headless session open |
 | CLI subcommands | `texturecraft-cli info/run/batch/bake/export/render/new` | One-shot jobs in shells and pipelines |
 
@@ -50,6 +50,9 @@ row, with the channels drawn by its source.
 result as image resources, and hides the folder; it is refused for a texture set with several UV
 tiles, for a visible folder holding an anchor point that a layer outside it reads, and for a
 folder whose layers' blend modes go past a channel's range (an image would clip the result).
+`layer.flattenInstances {layer?}` flattens every instance of the layer (or of an instance's
+source), in every texture set, as `layer.flatten` does, in one undo step, and replies `{layers}`;
+the source layer stays as it is.
 
 `mask.export {layer?, path}` writes the layer's evaluated mask as a 16-bit grayscale PNG at the
 texture set's resolution: black where the mesh does not cover the texture, with the orientation
@@ -232,9 +235,8 @@ inherited tile resolutions appear only on hover or while their menu is open. Rem
 override hides the number and restores inheritance from the set, including when their current
 sizes happen to match.
 
-`textureSet.resolution` returns `{ts, resolution, height, deferredReplayTargets}`. The count is the number
-of recorded paint targets whose pixels were resampled because stroke replay exceeded its budget.
-Those targets keep their recorded strokes for a later resize.
+`textureSet.resolution` returns `{ts, resolution, height}`. Paint with a complete stroke history
+is redrawn at the new size on texture sets without a UV tile layout. Other paint is resampled.
 
 Baked maps use a uniform UV tile atlas: every selected tile receives the full bake Output Size,
 including rectangular output sizes. Changing a texture-set or tile working resolution preserves
@@ -268,8 +270,8 @@ width and preserve the texture set's aspect ratio.
 `textureSet.settings {ts: 0, normalMixing: "replace", aoMixing: "none",
 heightToNormal: "sharp", uvPadding: "3d"}` changes those four settings in one
 undo step. `textureSet.inspect {ts: 0}` reports the size, settings and channels.
-Across-seam padding is the default for new sets. Older sets without a padding
-mode keep island-edge padding.
+Island-edge padding is the default for new sets and for older sets without a
+padding mode; sets saved with across-seam padding keep it.
 
 `textureSet.channels {ts: 0, add: ["user0"]}` adds a stored, exportable channel.
 Use `remove` to remove channels and `allSets: true` to apply the same edits to
@@ -316,7 +318,7 @@ keeps its state in a throwaway file.
 | `command.run` | `{id, params?}` | the command's JSON result |
 | `command.list` | `{filter?}` | `[{id, label, menu, shortcut, params, enabled}]` |
 | `session.inspect` | | project, mesh, texture sets, layer stack, tool, camera, display, history, `memoryBytes` (paint, composites, band cache and UV geometry), `geometryBytes` (UV lookup, covered tiles and materialized display padding) |
-| `ui.inspect` | | UI state, viewport rect, fps, bake progress (`baking`, 0..1), the running bake's stage (`bakeStatus`, e.g. "Baking Ambient Occlusion (2/4)") and live preview (`bakePreview`, see *Live bake preview*), toasts, `titleBar` (who draws the title bar this run: `app`, `integrated` on macOS, or `system`) |
+| `ui.inspect` | | UI state, viewport rect, fps, bake progress (`baking`, 0..1), the running bake's stage (`bakeStatus`, e.g. "Baking Ambient Occlusion (2/4)") and live preview (`bakePreview`, see *Live bake preview*), toasts, `titleBar` (who draws the title bar this run: `app`, `integrated` on macOS, or `system`), `shaderCompile` (while GPU shaders compile: `done` and `total` of the round and whether the notice shows its first-time `hint`; null otherwise) |
 | `ui.menu.list` | | the menu catalog: `{menu, submenu, label, id, shortcut, implemented, enabled, checked}` |
 | `ui.menu.invoke` | `{id}` | behaves like a menu click (may open a window; `ui.resetUi` opens its question; `file.exportMesh` opens the Mesh Export Options prompt, whose Export asks for the file; `ui.view.export` opens the right bar's Export panel). `{"id": "ui.layout.apply", "name": "<layout>"}` switches to a legacy named panel layout (still accessible through assigned shortcuts) (panels only; mode, zoom and wireframes stay) and errors when no layout has that name. `ui.layout.save` still saves the active mode; `ui.layout.save.painting`, `ui.layout.save.rendering` and `ui.layout.save.baking` ask where to save only that mode's panels and view arrangement as a JSON file (without preferences or recent projects); loading preserves the other modes, `ui.layout.load` asks for one to load ("Load UI Layout"); `ui.toolbar.docks` and `ui.toolbar.tools` show or hide the right bar and the painting tools; the disabled Snooze Autosave button and the Resources Updater button (enabled while a project is open) stay visible when Tools is off; `ui.view.renderer` toggles the Renderer Settings panel (Rendering Mode only). `{"id": "ui.layout.swap"}` swaps the 3D and 2D views of the split layout (F4) |
 | `ui.menu.invoke` id `project.sample` | `{id}` | File > Open Sample Project opens a picker for a `.tcraft` file. On desktop, it copies any missing bundled samples (currently `Material Ball.tcraft`) into `Samples` under the data folder and opens the picker there. If preparation fails, it shows an error and opens the picker without a start folder. In the browser, the picker uses local files. The direct `project.sample` engine command generates a sample for automation. |
@@ -453,21 +455,31 @@ The UI's `prefs.project_open_limit_gib` sets the maximum decompressed project da
 (default 8 GiB, minimum 1 GiB). Set it with `ui.set {"prefs":{"project_open_limit_gib":16}}`;
 it takes effect before the next control request, without waiting for a frame, and persists with
 the UI preferences. Individual entry limits still apply. This controls opening only, independently
-of `prefs.reserved_cores` and `prefs.save_ram_percent` for saving.
+of `prefs.reserved_cores` and `prefs.save_ram_percent` ("Cores kept for the UI" and "Max RAM for
+file work"). Saving, export, PBR and mesh map imports, bakes and previews leave the kept cores free;
+saving and the imports keep to the RAM share. Native texture export, including headless export,
+uses it to size encoding batches and stages each batch to disk before encoding the next. A file
+whose estimate exceeds the share runs on its own.
 Settings bounds the reserved-core input to the available logical CPU count and shows the estimated
 save budget in GiB beside the RAM percentage. The readout refreshes once a second from currently
 available RAM; a save calculates its budget when it starts.
 
 Other preferences set through `ui.set {"prefs": {...}}`: `language` (`""` follows the system
 language), `work_threads` (worker threads for painting, baking and export; 0 uses every logical
-CPU; read at startup), `rotation_speed` (default 2), `zoom_speed` and `wheel_speed` (default 1,
+CPU; read at startup), `undo_history_steps` (undo steps kept, default 200, 0 keeps every step),
+`cache_budget_mib` (null, the default, is Auto: the rebuildable caches keep their maps while the
+system has memory to spare and drop the least recently used across all caches when it gets tight
+or they pass `save_ram_percent` of the system's memory. Auto uses a shared 256 MiB allowance
+when native memory readings are unavailable. A number sets an explicit cap in MiB),
+`rotation_speed` (default 2), `zoom_speed` and `wheel_speed` (default 1,
 each from 0.1 to 10) with `zoom_inverse` and `wheel_inverse`, `gpu_raytracing` (false keeps bake
 rays on the CPU), `show_world_axes` (the 3D view's X, Y and Z corner, default true) and `libraries`
 (the folders the shelf scans for saved smart materials and masks). `live_preview_baking` enables
 the automatic Bake mode map preview when the panel's Map Preview switch is also on.
-`show_keyboard_helper`, `only_selected_material_when_painting`, `save_preprocessed_scene_files` and
-`local_cache_directory` are stored preferences for future use. For `local_cache_directory`, an
-empty or relative path selects the app's per-user cache directory, or the profile cache for Nightly.
+`show_keyboard_helper`, `only_selected_material_when_painting` and `save_preprocessed_scene_files`
+are stored preferences for future use. Cooked material maps and packages for MaterialCraft go to
+the `work` folder of `local_cache_directory`; an empty or relative path selects the app's per-user
+cache directory, or the profile cache for Nightly.
 For example, the `libraries` field can contain `[{"name": "Studio", "path": "/assets/studio"}]`.
 Use an absolute path on the host running TextureCraft. To change one preference, read `state.prefs`
 with `ui.inspect`, update that field and send the full `prefs` object to `ui.set`.
@@ -477,18 +489,34 @@ A `prefs` object without `language` sets the system language (`""`), the default
 
 `texturecraft-cli mcp` speaks MCP on stdin/stdout (stdout carries only protocol messages).
 
-- **Headless** (default): an in-process session that starts on the material ball (1024).
+- **Open window** (plain `mcp`): while agents may use TextureCraft (Edit › Settings › AI Agents ›
+  *Let AI agents use this window*; with the suite's `AI-MCP` flag, ArtCraft Launcher › Settings ›
+  AI agents › *Let AI agents use Craft apps* naming TextureCraft instead), each tool call goes to the
+  open window, which `mcp` finds by itself before every call: no port or token in the MCP client's
+  configuration. See [Agents in the open window](#agents-in-the-open-window). While agents are off,
+  the session works without a window (headless, below). While agents may use TextureCraft but it is
+  closed, `--when-closed launch|headless|error` decides (with the `AI-MCP` flag also Edit › Settings ›
+  AI Agents › *When TextureCraft is closed*, which `--when-closed` overrides): open TextureCraft and wait for
+  it, work without a window in the agent folders (a `--read-root` or `--write-root` given to `mcp`
+  replaces the agent folder for its direction), or answer with an error asking to open it. A
+  session that went without a window (TextureCraft closed, or agents off) stays so until the MCP
+  client restarts it, so the project doesn't move under the agent: restart the client after opening
+  TextureCraft or turning agents on.
+- **Headless** (`--headless`, or agents off): an in-process session that starts on the material ball (1024).
   Files are reachable only below the roots given at launch, as forward-slash paths relative to
   them: `--read-root <dir>` for `project_open` / `mesh_import` / `mesh_reimport` / `bake_mesh_add`,
   `--write-root <dir>` for `project_save` / `material_save` / `textures_export` / `mesh_export`
   (`--automation-read-root` / `--automation-write-root`, as in the other crafting apps, are the
-  same flags). Headless mcp refuses to start unless both roots are set; file access is only
-  below them. `..`, absolute
+  same flags). `--headless`, and plain `mcp` started while TextureCraft's own consent is off (or
+  Allow Agent Control is off) without the `AI-MCP` flag, refuse to start unless both roots are set.
+  With the flag plain `mcp` starts without them; while the launcher's switch keeps agents out it
+  then has file access only below roots given to it, none without them. `..`, absolute
   paths, drive letters, device names and symlink or junction escapes are refused.
-- **Bridge**: `--bridge <port>` forwards to a running `texturecraft --control <port>` (token from
-  `--token`, `TEXTURECRAFT_CONTROL_TOKEN` or the app's token file). The app reads and writes its
-  own files, so the path tools are unavailable there; `project_save` without a path invokes
-  File › Save.
+- **Bridge** (still works for now, but deprecated and going away in the next release; it says so on stderr): `--bridge <port>`
+  forwards to a running `texturecraft --control <port>` (token from `--token`,
+  `TEXTURECRAFT_CONTROL_TOKEN` or the app's token file). The path tools are unavailable there;
+  `project_save` without a path invokes File › Save. It takes neither `--headless` nor
+  `--when-closed`.
 
 Through `command_run`, every `file.*` command but `file.close` and `file.removeUnused` (and
 `file.reimportMesh` without a `path`) is refused, and so are `resource.status`, `resource.update` and `resource.relink` (they read
@@ -522,11 +550,12 @@ With `rebuildUvs: true`, the project file saves the generated layout. Reopening 
 | `textures_export` | `{dir, preset?, ts?, format?, padding?, size?}` | Writes files below the write root |
 | `bake` | `{ts?, resolution?, maps?, cpu?}` | Mesh maps for generators and smart materials; rays on the GPU when there is one (`cpu: true`: on the CPU). Per-map ray settings (`ao`, `thickness`, `bentNormal`: rays, maxDistance, spread, distribution; AO ignoreBackface, selfOcclusion) are `bake.settings` parameters |
 | `paint_stroke` | `{points, viewport?, color?, roughness?, metallic?, height?, size?, hardness?}` | Paint tool + brush material + `tool.stroke`; points in viewport pixels |
-| `viewport_render` | `{view?: "3d" \| "2d", width?, height?, yaw?, pitch?, samples?, bounces?, cpu?}` | Headless: PNG image (≤ 2048 px a side); yaw/pitch in degrees for this render only; `samples` (1–4096) path traces the 3D view instead, on the GPU when it has compute shaders, else (or with `cpu: true`) on the CPU (no GPU needed) |
-| `viewport_screenshot` | `{view?}` | Bridge: the app's 3D or 2D view |
-| `ui_screenshot` | | Bridge: the whole window (downscaled to 2048 px) |
-| `ui_inspect` | | Bridge: UI state |
-| `ui_menu_invoke` | `{id}` | Bridge: a menu click |
+| `viewport_render` | `{view?: "3d" \| "2d", width?, height?, yaw?, pitch?, samples?, bounces?, cpu?}` | Headless: PNG image (at least 16 px a side; the viewport and the GPU path tracer up to the GPU's largest texture side, the CPU path tracer at any size that fits in memory); yaw/pitch in degrees for this render only; `samples` (1–16384) path traces the 3D view instead, on the GPU when it has compute shaders, else (or with `cpu: true`) on the CPU (no GPU needed) |
+| `viewport_screenshot` | `{view?}` | Open window or bridge: the app's 3D or 2D view |
+| `ui_screenshot` | | Open window or bridge: the whole window (downscaled to 2048 px) |
+| `ui_inspect` | | Open window or bridge: UI state, with `agents` (`port`, `launchFlags`, `error`, `mcpFlag`, `allowed`) |
+| `ui_menu_invoke` | `{id}` | Open window or bridge: a menu click |
+| `agent_folders` | | Where the session opens and saves files: `{read_folder, write_folder, confined}` (each folder a path or `null`) |
 
 Replies are capped: 8 MiB of JSON, 5 MiB per PNG, 256 batch steps. Stroke points and render
 sizes share one space: the default render size is the session viewport (1280×800), so
@@ -538,38 +567,93 @@ mask.add.black` → `command_run effect.add.generator {"generator": "edgeWear"}`
 `session_inspect` → `viewport_render` → `project_save {"path": "ball.tcraft"}` →
 `textures_export {"dir": "textures", "preset": "glTF PBR Metal Roughness"}`.
 
-### Claude Code
+### Agents in the open window
+
+Without the suite's `AI-MCP` flag, TextureCraft's own consent decides whether agents may use the
+open window: Edit › Settings › AI Agents › *Let AI agents use this window* (`connectAgents` in the
+settings folder's `agents.json`, off by default) lets them in, and *Allow Agent Control* off refuses
+them either way. A file without `connectAgents`, also one an earlier version saved with a Control
+Port, reads as off; only a saved `true` lets agents in. The page then shows where the link
+stands. Only the person changes this: the Settings window's OK saves it, agent requests can't reach
+the settings folder's files, refuse `ui.set` of preferences and have no clicks or keys to press OK. With the flag, the ArtCraft Launcher's *Settings › AI agents*
+switch decides instead (the page then also sets the agent folders and what happens while
+TextureCraft is closed). While agents are allowed, the window serves its control channel on loopback (`127.0.0.1`, Edit › Settings
+› AI Agents › *Control Port*, 0 picks a free port) and publishes where in its settings folder
+(`agent-connection.json`, beside `ui.json`: the port, its process id and the token file
+`agent-control.token`, owner-only). Plain `texturecraft-cli mcp` reads that file before every tool call,
+checks that the process is still running, and signs in with the challenge handshake: the window
+first proves it holds the token, and the token itself never crosses the wire. When agents are turned
+off, the server stops and the file goes, without a restart; a file a crashed run left behind is
+removed at the next start. A Nightly profile and a run with `TEXTURECRAFT_NO_PREFS` take no agents;
+with `--control` the launch options manage the control channel for the whole run. The consent and
+*Allow Agent Control* govern this agent link only: `texturecraft --control <port>` starts its own
+control server whatever they say, which the deprecated `mcp --bridge <port>` can use.
+
+Agents open and save files only in the agent folders of Edit › Settings › AI Agents (*Folder agents
+can open from*, *Folder agents can save to*, set there with the `AI-MCP` flag), or `Documents/ArtCraft/Agents/TextureCraft` for an
+empty one; `agent_folders` names them. In the window:
+
+- The path tools (`project_open`, `project_save`, `mesh_import`, `mesh_reimport`, `mesh_export`,
+  `bake_mesh_add`, `resource_import`, `material_save`, `material_load`, `textures_export`) take
+  forward-slash paths relative to those folders, as without a window. `project_save` without a path
+  saves the project's own file only when it is in the save folder.
+- The window itself refuses host paths in `command_run` (the same rules as above), File › Save and
+  Save and Reduce File Size through `ui_menu_invoke`, `ui.set` of `prefs` (they name folders), and
+  the commands that change files in the person's libraries (`brush.preset.store`, `.rename`,
+  `.delete`, `export.preset.save`, `.remove`, `project.template.save`). Nothing in the settings
+  folder is opened or written, even when an agent folder holds it.
+- An agent doesn't replace or close a project with unsaved changes (`project_open`, `mesh_import`,
+  `file.close`, `project.new`, `project.sample`): it saves first, or asks the person.
+- Screenshots are downscaled to 2048 px a side, so a reply stays within the agent server's 8 MiB.
+
+TextureCraft writes no MCP client configuration: register `texturecraft-cli mcp` as below. The
+ArtCraft Launcher, where it is used, adds one `ArtCraft` entry for every Craft app instead.
+
+### Setting up an MCP client
+
+An MCP client starts `texturecraft-cli mcp` itself and speaks MCP with it on stdin/stdout; you
+register the command. Install the CLI from the root of a checkout with
+`cargo install --path apps/texturecraft-cli --locked` (it lands in Cargo's `bin` folder), or build
+it with `cargo build --release -p texturecraft-cli` and use `target/release/texturecraft-cli`
+(`.exe` on Windows) from there. Register it by its absolute path, so the client finds it whatever
+folder it starts in.
+
+**Without a window** (headless): `--headless` and both roots, absolute paths of folders that exist.
+`mcp` refuses to start without both roots and reaches no file outside them.
 
 ```sh
-claude mcp add texturecraft -- texturecraft-cli mcp --read-root . --write-root .
-# bridged to the running app:
-claude mcp add texturecraft-app -- texturecraft-cli mcp --bridge 7878
+claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp --headless --read-root /work/project --write-root /work/project
 ```
 
-or a project `.mcp.json`:
+**In the open window**: turn agents on in TextureCraft (Edit › Settings › AI Agents › *Let AI
+agents use this window*; with the suite's `AI-MCP` flag the ArtCraft Launcher's switch instead, see
+[Agents in the open window](#agents-in-the-open-window)), then register plain `texturecraft-cli mcp`,
+no `--headless` and no roots. Tool calls go to the open window, found through
+`agent-connection.json`; the agent folders hold its files. A session that went without a window
+(TextureCraft closed, or agents off) stays so until the MCP client restarts it, so restart the client
+after opening TextureCraft or turning agents on. While agents are off when it starts, plain `mcp`
+works without a window and needs both roots; with the `AI-MCP` flag it starts without them (see
+[MCP server](#mcp-server)).
 
-```json
-{
-  "mcpServers": {
-    "texturecraft": { "command": "texturecraft-cli", "args": ["mcp", "--read-root", ".", "--write-root", "."] }
-  }
-}
+```sh
+claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp
 ```
 
-### Claude Desktop
-
-In `claude_desktop_config.json` (Settings › Developer › Edit Config), with absolute paths:
+The same as a JSON entry (a project `.mcp.json`, or the client's own configuration file), here on
+Windows, headless:
 
 ```json
 {
   "mcpServers": {
     "texturecraft": {
-      "command": "C:\\Program Files\\TextureCraft\\texturecraft-cli.exe",
-      "args": ["mcp", "--read-root", "C:\\Users\\me\\Texturing", "--write-root", "C:\\Users\\me\\Texturing"]
+      "command": "C:\\Users\\me\\.cargo\\bin\\texturecraft-cli.exe",
+      "args": ["mcp", "--headless", "--read-root", "C:\\Users\\me\\Texturing", "--write-root", "C:\\Users\\me\\Texturing"]
     }
   }
 }
 ```
+
+For the open window, `args` is `["mcp"]`.
 
 ## Headless JSON-lines server
 
@@ -683,12 +767,12 @@ Maps are found by file name, case-insensitively, from the last known word in the
   A blank `name` uses the same source-derived default as an omitted name.
 - **Channels** the texture set doesn't have are skipped with a warning. Projection defaults to UV
   (`scale` 1); `projection: triplanar` is the option for models without good UVs.
-- **Hostile input.** Links, pipes and devices are rejected as sources. A scan admits at most 4096
-  directory entries (including subdirectories), selected files, or ZIP entries. Folder traversal is
-  limited to four levels below the root; exceeding a scan limit returns an error instead of a partial list.
-  A file or ZIP entry is at most 256 MiB, an archive 512 MiB, an image 64 Mi texels (320 Mi per import).
-  Actual reads are capped even if a file grows. Decoded sources and outputs also share an estimated
-  memory budget: one quarter of available memory, capped at 4 GiB (1 GiB for the byte API on the web).
+- **Hostile input.** Links, pipes and devices are rejected as sources. Folder traversal is limited to
+  four levels below the root; going deeper returns an error instead of a partial list. There is no
+  limit on the number of files. Files, ZIP entries and the archive are read within the
+  "Max RAM for file work" setting (Settings), even if a file grows while it is read. Decoded sources
+  and outputs share the same memory budget; on the web, where available memory cannot be read, only a
+  failed allocation stops an import. An image edge is at most 16384 pixels.
   Compressed inputs already held by the caller and existing project/GPU memory are outside that estimate.
   An image that exceeds the budget or cannot decode is skipped with a warning; if none decodes the
   import is an error that changes nothing. `maps` describes detection; `channels` and `resources`
@@ -802,7 +886,7 @@ tangent-space form.
 
 The project's swatches (`Project.swatches`, linear RGB, stored in the `.tcraft` file; projects without any
 save none) are the Swatches row under the colour picker. `swatch.list` lists them, `swatch.add {color}`
-(`[r, g, b]` linear or `"#rrggbb"`, clamped to 0..1, at most 64) adds one at the end and
+(`[r, g, b]` linear or `"#rrggbb"`, clamped to 0..1) adds one at the end and
 `swatch.remove {index}` removes one; `project.inspect` shows them as `swatches`. Applying a swatch is an
 ordinary colour edit (`layer.fill.set {color}`).
 
@@ -835,6 +919,9 @@ with `material.apply` instead. The command rejects linked MaterialCraft fills. T
 - `effect.add.colorSelection {layer?, color?, tolerance?}` and `mask.add.heightCombination {layer?}` add a
   colour selection or a compare mask (this layer's height against the layers below) to a layer's mask,
   making the mask first when it has none; both return `{effect}`.
+- `mask.copy {layer?}` (Ctrl+Alt+C) copies the mask a layer draws with, painted pixels included, and
+  `mask.paste {layer?}` (Ctrl+Alt+V) replaces the layer's own mask with it in one undo step (an instance
+  gets a mask of its own), in any texture set; the pixels are resampled to that set's size.
 - `effect.filter.restoreDefaults {effect?}` puts a filter's parameters back to its defaults (name,
   channels and blending stay) and returns `{changed}`.
 - `layer.fill.resetProjection {layer? | effect?}` puts the Fill section back to a new fill's (same
@@ -903,6 +990,15 @@ steps or an object with an optional input and output (paths relative to the curr
   "save": "rusty.tcraft"
 }
 ```
+
+Every subcommand, `mcp` and `serve` work with the desktop app's saved settings (`ui.json` in the
+app's settings folder, or `TEXTURECRAFT_DATA_DIR`): the project open limit, worker threads, the
+cores and RAM share kept for file work, GPU raytracing for bakes, undo history steps, the cache
+budget, the background color of renders and the local cache directory. A local run also loads the
+brushes, project templates and export templates of the data folder (`mcp` and `serve` with roots
+keep to their roots). `--no-prefs` starts from the defaults instead; `--data-folder`, `--threads`,
+`--reserved-cores`, `--ram-percent`, `--open-limit-gib`, `--cache-budget-mib` (MiB or `auto`), `--undo-steps` and
+`--gpu-raytracing true|false` override single settings.
 
 The CLI is a console program and never opens a window; `render` needs a GPU or software adapter, unless it path
 traces (`--samples`). Like the desktop app, it takes the high-performance GPU; `WGPU_ADAPTER_NAME`

@@ -47,21 +47,10 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// Largest accepted resource file.
-pub(crate) const MAX_BYTES: usize = 512 << 20;
 pub(crate) const EXR_SIGNATURE: &[u8] = &[0x76, 0x2f, 0x31, 0x01];
 
 pub(crate) fn decoded(d: texturecraft_formats::DecodedImage) -> Arc<ImageRes> {
     Arc::new(ImageRes::new(d.width, d.height, d.rgba, d.srgb))
-}
-
-/// Refuse resource files over [`MAX_BYTES`]
-fn within_byte_limit(file_name: &str, bytes: &[u8]) -> Result<()> {
-    if bytes.len() > MAX_BYTES {
-        return Err(EngineError::Other(format!("{file_name} is larger than {} MB", MAX_BYTES >> 20)));
-    }
-
-    Ok(())
 }
 
 /// Disambiguate a sanitized resource name without losing its archive key on save.
@@ -96,26 +85,32 @@ impl Session {
 
     /// Like [`Self::import_resource_bytes`], with `prefix` put in front of the resource's name
     pub fn import_resource_bytes_prefixed(&mut self, prefix: &str, file_name: &str, bytes: Vec<u8>) -> Result<String> {
-        self.edit("Import resource", |session| session.add_image_resource_prefixed(prefix, file_name, bytes, texturecraft_formats::MAX_RESOURCE_TEXELS))
+        self.edit("Import resource", |session| session.add_image_resource_prefixed(prefix, file_name, bytes))
     }
 
-    /// Add an image within a decoded texel budget, inside the caller's edit
-    pub(crate) fn add_image_resource(&mut self, file_name: &str, bytes: Vec<u8>, max_texels: u64) -> Result<String> {
-        self.add_image_resource_prefixed("", file_name, bytes, max_texels)
+    /// [`Self::import_resource_bytes`] while the bytes and the decoded pixels fit in `budget` bytes
+    /// (Max RAM for file work), checked from the image header before any pixel is decoded
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn import_resource_bytes_within(&mut self, file_name: &str, bytes: Vec<u8>, budget: u64) -> Result<String> {
+        check_decode_budget(file_name, &bytes, budget, 0)?;
+        self.import_resource_bytes(file_name, bytes)
+    }
+
+    /// Add an image whose working set the caller has checked, inside its edit
+    pub(crate) fn add_image_resource(&mut self, file_name: &str, bytes: Vec<u8>) -> Result<String> {
+        self.add_image_resource_prefixed("", file_name, bytes)
     }
 
     /// Store encoded pixels in the document during an edit; the caller can cache the decoded pixels after commit
     pub(crate) fn add_image_resource_bytes(&mut self, file_name: &str, bytes: Vec<u8>) -> Result<String> {
-        within_byte_limit(file_name, &bytes)?;
         Ok(self.insert_image_resource_bytes("", file_name, bytes))
     }
 
-    fn add_image_resource_prefixed(&mut self, prefix: &str, file_name: &str, bytes: Vec<u8>, max_texels: u64) -> Result<String> {
-        within_byte_limit(file_name, &bytes)?;
-
-        let image = texturecraft_formats::decode_image_within(&bytes, max_texels).map_err(|error| EngineError::Other(format!("{file_name}: {error}")))?;
+    fn add_image_resource_prefixed(&mut self, prefix: &str, file_name: &str, bytes: Vec<u8>) -> Result<String> {
+        let image = texturecraft_formats::decode_image(&bytes).map_err(|error| EngineError::Other(format!("{file_name}: {error}")))?;
         let name = self.insert_image_resource_bytes(prefix, file_name, bytes);
         self.images.insert(name.clone(), decoded(image));
+
         Ok(name)
     }
 
@@ -180,7 +175,7 @@ impl Session {
             }
 
             // Probe each header once; file-backed resources release their decoded pixels under memory pressure.
-            match texturecraft_formats::probe_image(bytes) {
+            match texturecraft_formats::image_dimensions(bytes) {
                 Ok(_) => {
                     let size = linked_images.get(name.as_str()).copied().unwrap_or(0);
                     let origin: Arc<dyn std::any::Any + Send + Sync> = bytes.clone();
@@ -189,8 +184,8 @@ impl Session {
                     let source: texturecraft_compose::ImageSource = Arc::new(move || {
                         // EXR cook outputs can require a full float buffer despite small stored bytes.
                         let image = if size > 0 && bytes.starts_with(EXR_SIGNATURE) {
-                            let texels = (u64::from(size) * u64::from(size)).min(texturecraft_formats::MAX_RESOURCE_TEXELS);
-                            let decoder_bytes = texels * size_of::<[f32; 4]>() as u64;
+                            let texels = u64::from(size) * u64::from(size);
+                            let decoder_bytes = texels.saturating_mul(size_of::<[f32; 4]>() as u64);
                             texturecraft_formats::decode_cooked_image(&bytes, [size; 2], decoder_bytes).or_else(|_| texturecraft_formats::decode_image(&bytes))
                         } else {
                             texturecraft_formats::decode_image(&bytes)
@@ -233,7 +228,7 @@ fn list(s: &Session) -> Value {
             .iter()
             .map(|(k, v)| {
                 // from the header: listing does not decode
-                let (w, h) = if s.images.has_slot(k) { texturecraft_formats::probe_image(v).unwrap_or((0, 0)) } else { (0, 0) };
+                let (w, h) = if s.images.has_slot(k) { texturecraft_formats::image_dimensions(v).unwrap_or((0, 0)) } else { (0, 0) };
                 json!({"name": k, "bytes": v.len(), "width": w, "height": h})
             })
             .collect::<Vec<_>>()
@@ -245,21 +240,43 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let path = strp(p, "path").ok_or_else(|| bad("resource.import", "`path` is required"))?;
     let prefix = strp(p, "prefix").unwrap_or("");
 
-    let source = crate::resource_update_cmds::file_source(path);
-    let bytes = read_image_file("resource.import", path, MAX_BYTES as u64)?;
+    let name = import_file_within(s, path, prefix, texturecraft_formats::configured_ram_budget())?;
 
-    let name = s.edit("Import resource", |session| {
-        let name = session.add_image_resource_prefixed(prefix, path, bytes, texturecraft_formats::MAX_RESOURCE_TEXELS)?;
-        session.doc.project.resource_sources.insert(name.clone(), source);
-        Ok(name)
-    })?;
     Ok(json!({ "name": name }))
 }
 
-/// Read a regular image file within both the per-file cap and the caller's remaining byte budget
+/// Reject the import before decoding if its file and overlapping pixel buffers exceed the allowance.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn check_decode_budget(file_name: &str, bytes: &[u8], budget: u64, following_bytes_per_texel: u64) -> Result<()> {
+    let (_, peak) =
+        texturecraft_formats::image_pixel_bytes(bytes, following_bytes_per_texel).map_err(|error| EngineError::Other(format!("{file_name}: {error}")))?;
+    if budget.checked_sub(bytes.len() as u64).is_none_or(|left| peak > left) {
+        return Err(EngineError::Other(format!("{file_name}: decoded image exceeds Max RAM for file work")));
+    }
+
+    Ok(())
+}
+
+/// Import the image at `path` while the file and its decoded pixels fit in `budget` bytes
+/// (Max RAM for file work): the read stops at the budget, and the image header is checked
+/// against what the file leaves before any pixel is decoded
+#[cfg(not(target_arch = "wasm32"))]
+fn import_file_within(s: &mut Session, path: &str, prefix: &str, budget: u64) -> Result<String> {
+    let source = crate::resource_update_cmds::file_source(path);
+    let bytes = read_image_file("resource.import", path, budget)?;
+    check_decode_budget(path, &bytes, budget, 0)?;
+
+    s.edit("Import resource", |session| {
+        let name = session.add_image_resource_prefixed(prefix, path, bytes)?;
+        session.doc.project.resource_sources.insert(name.clone(), source);
+        Ok(name)
+    })
+}
+
+/// Read a regular image file within the caller's remaining byte budget
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_image_file(cmd: &str, path: &str, max_bytes: u64) -> Result<Vec<u8>> {
-    read_resource_file(cmd, std::path::Path::new(path), max_bytes.min(MAX_BYTES as u64))
+    read_resource_file(cmd, std::path::Path::new(path), max_bytes)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -292,8 +309,6 @@ pub(crate) fn open_resource_file(cmd: &str, path: &std::path::Path) -> Result<st
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_resource_file(cmd: &str, path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>> {
-    use std::io::Read;
-
     let display = path.display();
     let read_error = |error| bad(cmd, format!("cannot read {display}: {error}"));
     let too_large = || bad(cmd, format!("{display} is too large (limit {max_bytes} bytes)"));
@@ -303,17 +318,8 @@ pub(crate) fn read_resource_file(cmd: &str, path: &std::path::Path, max_bytes: u
         return Err(too_large());
     }
 
-    let mut bytes = Vec::new();
-    let capacity = usize::try_from(metadata.len()).map_err(|_| too_large())?;
-    bytes.try_reserve_exact(capacity).map_err(|error| bad(cmd, format!("cannot allocate {display}: {error}")))?;
-
-    // A growing file must not trigger allocations beyond the checked size
-    file.by_ref().take(metadata.len()).read_to_end(&mut bytes).map_err(read_error)?;
-    if file.read(&mut [0u8]).map_err(read_error)? != 0 {
-        return Err(too_large());
-    }
-
-    Ok(bytes)
+    // A file that grows or shrinks while it is read is an error, not part of it
+    texturecraft_formats::read_whole(&mut file, metadata.len(), path).map_err(|error| bad(cmd, error.to_string()))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -499,6 +505,7 @@ fn resolve_resource_name(s: &Session, name: &str) -> Result<String> {
     if s.images.contains_key(name) {
         return Ok(name.to_string());
     }
+
     let matches: Vec<&String> = s.images.keys().filter(|k| std::path::Path::new(k).file_stem().and_then(|stem| stem.to_str()) == Some(name)).collect();
     match matches.as_slice() {
         [single] => Ok((*single).clone()),
@@ -535,6 +542,38 @@ fn add_image_fill(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_imported_file_decodes_within_max_ram_for_file_work() {
+        let mut session = crate::sample_session(128, 32).unwrap();
+        let png = texturecraft_formats::gray16_png(4, 4, [0.5; 16].into_iter()).unwrap();
+        let path = std::env::temp_dir().join(format!("texturecraft-import-within-{}.png", std::process::id()));
+        std::fs::write(&path, &png).unwrap();
+        let path_text = path.to_str().unwrap();
+        let fits = png.len() as u64 + 16 * (size_of::<[f32; 4]>() + size_of::<u16>()) as u64;
+        let before = session.images.len();
+
+        let refused = import_file_within(&mut session, path_text, "", fits - 1);
+        let imported = import_file_within(&mut session, path_text, "", fits);
+
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(refused.is_err() && session.images.len() == before + 1, "16 texels do not fit in one byte less: {refused:?}");
+        assert!(session.images.contains_key(&imported.unwrap()));
+    }
+
+    #[test]
+    fn imported_bytes_decode_within_max_ram_for_file_work() {
+        let mut session = crate::sample_session(128, 32).unwrap();
+        let png = texturecraft_formats::gray16_png(4, 4, [0.5; 16].into_iter()).unwrap();
+        let fits = png.len() as u64 + 16 * (size_of::<[f32; 4]>() + size_of::<u16>()) as u64;
+
+        let refused = session.import_resource_bytes_within("within.png", png.clone(), fits - 1);
+        let imported = session.import_resource_bytes_within("within.png", png, fits);
+
+        assert!(refused.is_err(), "16 texels do not fit in one byte less");
+        assert!(session.images.contains_key(&imported.unwrap()));
+    }
 
     #[test]
     fn export_writes_the_imported_bytes() {

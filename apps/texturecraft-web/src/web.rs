@@ -21,6 +21,7 @@ pub fn start() {
             log::error!("no document");
             return;
         };
+
         let result = match document.get_element_by_id(CANVAS_ID).and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok()) {
             Some(canvas) => run(canvas).await,
             None => Err(format!("the page has no <canvas id=\"{CANVAS_ID}\">")),
@@ -42,6 +43,13 @@ pub fn start() {
 async fn run(canvas: web_sys::HtmlCanvasElement) -> Result<(), String> {
     // The WebAssembly has downloaded and compiled when this runs
     step(0.5, "Preparing the app…").await;
+
+    let icon_font = bundle_asset("Phosphor.ttf", include_bytes!("../../../vendor/egui-phosphor/res/Phosphor.ttf").len()).await?;
+    let studio = bundle_asset("studio_small_09_512.hdr", include_bytes!("../../../assets/hdr/studio_small_09_512.hdr").len())
+        .await
+        .inspect_err(|error| log::warn!("{error}. Using procedural studio lighting"))
+        .ok();
+    texturecraft_ui_egui::web_assets::install(icon_font, studio);
 
     // The app starts with no project, like File > Close
     let session = Session::closed().map_err(|e| e.to_string())?;
@@ -72,6 +80,25 @@ async fn run(canvas: web_sys::HtmlCanvasElement) -> Result<(), String> {
         )
         .await
         .map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))
+}
+
+/// Reads an asset preloaded alongside the Wasm from the packaged site's own URL prefix.
+async fn bundle_asset(name: &str, expected_bytes: usize) -> Result<Vec<u8>, String> {
+    use wasm_bindgen_futures::JsFuture;
+    let window = web_sys::window().ok_or_else(|| "no browser window".to_owned())?;
+    let error = |value: wasm_bindgen::JsValue| format!("loading {name} failed: {value:?}");
+    let response = JsFuture::from(window.fetch_with_str(name)).await.map_err(error)?.dyn_into::<web_sys::Response>().map_err(error)?;
+    if !response.ok() {
+        return Err(format!("loading {name} returned HTTP {}", response.status()));
+    }
+
+    let buffer = JsFuture::from(response.array_buffer().map_err(error)?).await.map_err(error)?;
+    let bytes = js_sys::Uint8Array::new(&buffer);
+    if bytes.length() as usize != expected_bytes {
+        return Err(format!("packaged {name} has {} bytes, expected {expected_bytes}", bytes.length()));
+    }
+
+    Ok(bytes.to_vec())
 }
 
 /// Show a startup step on the loading screen and let the browser paint it before the next

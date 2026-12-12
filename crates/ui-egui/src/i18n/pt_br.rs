@@ -608,7 +608,7 @@ pub const TABLE: &[(&str, &str)] = &[
         "Valores parciais de máscara seguem a altura da camada: as partes altas aparecem primeiro",
     ),
     ("Passthrough", "Passagem"),
-    ("Paste as instance", "Colar como instância"),
+    ("Paste layer as instance", "Colar como instância"),
     ("Paste effect", "Colar efeito"),
     ("Paste layer(s)", "Colar camada(s)"),
     ("Path", "Caminho"),

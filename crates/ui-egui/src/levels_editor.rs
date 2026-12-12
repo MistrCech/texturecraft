@@ -11,6 +11,8 @@ use crate::theme::{Tokens, lerp_color};
 /// Height of a histogram well; the compare mask's well matches it
 pub(crate) const HISTOGRAM_HEIGHT: f32 = 70.0;
 
+pub(crate) const EDITOR_HEIGHT: f32 = VALUE_ROW_HEIGHT * 2.0 + HANDLE_HEIGHT * 2.0 + HISTOGRAM_HEIGHT;
+
 const HANDLE_HEIGHT: f32 = 11.0;
 const HANDLE_HALF_WIDTH: f32 = 5.0;
 
@@ -49,7 +51,7 @@ const VALUE_SPACING: f32 = 2.0;
 
 /// Edits `levels` over the histograms in `series` (counts and colour, drawn in order); `Some(merge)` per change, `merge` true for a drag's later frames
 pub fn levels_editor(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, series: &[(&[u32], Color32)], levels: &mut Levels) -> Option<bool> {
-    let height = VALUE_ROW_HEIGHT * 2.0 + HANDLE_HEIGHT * 2.0 + HISTOGRAM_HEIGHT;
+    let height = EDITOR_HEIGHT;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let histogram_top = rect.top() + VALUE_ROW_HEIGHT + HANDLE_HEIGHT;
     let track = track(rect);

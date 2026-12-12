@@ -1,9 +1,9 @@
 use super::{
     BOX_CHUNK, BOX_PASSES, DISTANCE_REACH_MARGIN, FieldParams, FieldRequest, Kernels, LINE_WORKGROUP, MAX_DISTANCE_REACH, SCRATCH_PLANES, WORKGROUP, plane,
 };
+use crate::buffer_init::BufferInit as _;
 use texturecraft_compose::field_recipe as recipe;
 use texturecraft_core::KindControls;
-use wgpu::util::DeviceExt;
 
 /// One build's fixed inputs: the device, the shared bindings and the base uniform
 pub(super) struct Pass<'a> {
@@ -79,7 +79,7 @@ impl Pass<'_> {
         output: &wgpu::TextureView,
         groups: (u32, u32),
     ) {
-        let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = self.device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_generator_field_params"),
             contents: bytemuck::bytes_of(params),
             usage: wgpu::BufferUsages::UNIFORM,

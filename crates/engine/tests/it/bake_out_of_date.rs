@@ -74,6 +74,28 @@ fn adding_a_high_poly_puts_the_maps_out_of_date() {
 }
 
 #[test]
+fn a_background_high_poly_load_belongs_to_the_project_that_requested_it() {
+    let mut session = baked_plane();
+    let file = || MeshFile { name: "detail.obj".into(), bytes: b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".to_vec(), warnings: Vec::new() };
+    let inputs = session.doc.bake_meshes.high_poly_inputs();
+    let local = texturecraft_engine::HighPolyLoad::prepare(&inputs, file()).unwrap();
+    let late = texturecraft_engine::HighPolyLoad::prepare(&inputs, file()).unwrap();
+
+    execute(&mut session, "project.rename", &json!({ "name": "Edited during the import" })).unwrap();
+    session.apply_high_poly_load(local).unwrap();
+    assert_eq!(changes(&session), [BakeChange::HighPoly]);
+
+    session.switch_to(baked_plane());
+    let revision = session.revision;
+    let settings = session.doc.project.texture_sets[0].bake.high_poly.clone();
+    assert!(session.apply_high_poly_load(late).is_err());
+    assert!(session.doc.bake_meshes.high.is_empty());
+    assert_eq!(session.doc.project.texture_sets[0].bake.high_poly, settings);
+    assert_eq!(session.revision, revision);
+    assert!(changes(&session).is_empty());
+}
+
+#[test]
 fn replacing_low_poly_vertex_colors_marks_the_id_map_out_of_date() {
     let triangle = |color: &str| format!("o Painted\nv 0 0 0 {color}\nv 1 0 0 {color}\nv 0 1 0 {color}\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n");
     let name = "painted.obj";

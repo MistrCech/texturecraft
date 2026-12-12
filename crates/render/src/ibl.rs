@@ -11,20 +11,18 @@ use rayon::prelude::*;
 use texturecraft_compose::environment_sky;
 use texturecraft_geom::glam::{Vec2, Vec3};
 
-/// An equirect HDR image (linear RGB).
-#[derive(Clone, Debug)]
-pub struct EnvImage {
-    pub width: u32,
-    pub height: u32,
-    pub data: Vec<[f32; 3]>,
-}
+mod env_image;
 
+pub use env_image::{EnvImage, MAX_IMPORT_WIDTH};
 pub use texturecraft_compose::environment_sky::{dir_of, radiance, sh_basis, uv_of};
 pub use texturecraft_core::project::ENVIRONMENTS;
 
+/// Narrowest and widest built-in environment rendered
+const BUILT_IN_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 16..=4096;
+
 /// Render a built-in environment (unknown names give the default studio).
 pub fn environment(name: &str, width: u32) -> EnvImage {
-    let w = width.clamp(16, 4096);
+    let w = width.clamp(*BUILT_IN_WIDTH_RANGE.start(), *BUILT_IN_WIDTH_RANGE.end());
     let h = w / 2;
     let mut data = vec![[0.0f32; 3]; (w * h) as usize];
     data.par_chunks_mut(w as usize).enumerate().for_each(|(y, row)| {
@@ -36,126 +34,106 @@ pub fn environment(name: &str, width: u32) -> EnvImage {
     EnvImage { width: w, height: h, data }
 }
 
-impl EnvImage {
-    fn get(&self, x: i64, y: i64) -> Vec3 {
-        let xx = x.rem_euclid(self.width as i64) as u32;
-        let yy = y.clamp(0, self.height as i64 - 1) as u32;
-        self.data.get((yy * self.width + xx) as usize).map(|v| Vec3::from(*v)).unwrap_or(Vec3::ZERO)
-    }
-
-    /// Bilinear lookup by direction.
-    pub fn sample(&self, d: Vec3) -> Vec3 {
-        let uv = uv_of(d);
-        let (fx, fy) = (uv.x * self.width as f32 - 0.5, uv.y * self.height as f32 - 0.5);
-        let (x0, y0) = (fx.floor() as i64, fy.floor() as i64);
-        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-        let a = self.get(x0, y0).lerp(self.get(x0 + 1, y0), tx);
-        let b = self.get(x0, y0 + 1).lerp(self.get(x0 + 1, y0 + 1), tx);
-        a.lerp(b, ty)
-    }
-
-    /// Box-downsample by 2.
-    pub fn half(&self) -> EnvImage {
-        Self::half_from(self.width, self.height, |x, y| self.get(i64::from(x), i64::from(y)))
-    }
-
-    fn half_from(width: u32, height: u32, texel: impl Fn(u32, u32) -> Vec3 + Sync) -> Self {
-        let (width, height, data) = environment_sky::half(width, height, texel);
-        Self { width, height, data: data.into_iter().map(|rgb| rgb.to_array()).collect() }
-    }
-
-    /// An imported equirect image (`rgba` row-major, top row first, sRGB-encoded when `srgb`) as
-    /// linear radiance: non-finite and negative values become 0, values are capped to the f16
-    /// range, and images larger than [`MAX_IMPORT_WIDTH`] are box-downsampled. None when the
-    /// pixel count does not match the size.
-    pub fn from_rgba(width: u32, height: u32, rgba: &[[f32; 4]], srgb: bool) -> Option<EnvImage> {
-        Self::from_pixels(width, height, rgba, srgb)
-    }
-
-    /// An equirectangular linear RGB image with the same radiance and size limits as an RGBA import.
-    pub fn from_linear_rgb(width: u32, height: u32, rgb: &[[f32; 3]]) -> Option<EnvImage> {
-        Self::from_pixels(width, height, rgb, false)
-    }
-
-    fn from_pixels<const COMPONENTS: usize>(width: u32, height: u32, pixels: &[[f32; COMPONENTS]], srgb: bool) -> Option<EnvImage> {
-        if width == 0 || height == 0 || pixels.len() as u64 != u64::from(width) * u64::from(height) {
-            return None;
-        }
-
-        let linear_rgb = |pixel: &[f32; COMPONENTS]| std::array::from_fn(|component| environment_sky::environment_linear(pixel[component], srgb));
-        let mut img = if width > MAX_IMPORT_WIDTH || height > MAX_IMPORT_WIDTH {
-            // Linearize only the texels that contribute to the first reduced level
-            Self::half_from(width, height, |x, y| Vec3::from(linear_rgb(&pixels[y as usize * width as usize + x as usize])))
-        } else {
-            Self { width, height, data: pixels.par_iter().map(linear_rgb).collect() }
-        };
-
-        while img.width > MAX_IMPORT_WIDTH || img.height > MAX_IMPORT_WIDTH {
-            img = img.half();
-        }
-
-        // The mip chain needs at least 4×2 texels at its last level
-        if img.width < 128 || img.height < 64 {
-            let (w, h) = (img.width.max(128), img.height.max(64));
-            let data = (0..w * h).map(|i| img.sample(dir_of(((i % w) as f32 + 0.5) / w as f32, ((i / w) as f32 + 0.5) / h as f32)).to_array()).collect();
-            img = EnvImage { width: w, height: h, data };
-        }
-        Some(img)
-    }
-}
-
-/// Widest imported environment kept (2K equirect: about 5.6 texels per degree).
-pub const MAX_IMPORT_WIDTH: u32 = 2048;
+/// Most prefiltered levels made, the sharp image included
+const MAX_PREFILTER_LEVELS: u32 = 8;
+/// Radiance above this is clamped before prefiltering, so single bright texels do not sparkle in rough reflections
+const FIREFLY_RADIANCE: f32 = 64.0;
+/// Most box-filtered levels the prefilter samples from, and the narrowest one
+const MAX_PYRAMID_LEVELS: usize = 10;
+const MIN_PYRAMID_WIDTH: u32 = 8;
+/// GGX importance samples per prefiltered texel
+pub(crate) const PREFILTER_SAMPLES: u32 = 128;
 
 fn hammersley(i: u32, n: u32) -> Vec2 {
     Vec2::new(i as f32 / n as f32, i.reverse_bits() as f32 * 2.328_306_4e-10)
 }
 
-/// GGX-prefiltered mip chain: level `l` of `levels` is filtered for roughness `l / (levels-1)`.
-pub fn prefilter(env: &EnvImage, levels: u32) -> Vec<EnvImage> {
-    let levels = levels.clamp(1, 8);
-    // Clamp fireflies, then build a box pyramid to sample from (filtered importance sampling).
-    let clamped = EnvImage { data: env.data.iter().map(|c| c.map(|v| v.min(64.0))).collect(), ..env.clone() };
+pub(crate) fn pyramid_levels(mut width: u32) -> usize {
+    let mut levels = 1;
+    while levels < MAX_PYRAMID_LEVELS && width > MIN_PYRAMID_WIDTH {
+        width /= 2;
+        levels += 1;
+    }
+    levels
+}
+
+/// Box-filtered source levels shared by the CPU and GPU lighting filters.
+pub(crate) fn filter_pyramid(env: &EnvImage) -> Vec<EnvImage> {
+    // Clamp fireflies, then build a box pyramid to sample from (filtered importance sampling)
+    let clamped = EnvImage { width: env.width, height: env.height, data: env.data.iter().map(|c| c.map(|v| v.min(FIREFLY_RADIANCE))).collect() };
     let mut pyramid = vec![clamped];
-    while pyramid.len() < 10 && pyramid.last().is_some_and(|p| p.width > 8) {
+    for _ in 1..pyramid_levels(env.width) {
         if let Some(next) = pyramid.last().map(EnvImage::half) {
             pyramid.push(next);
         }
     }
-    let mut out = vec![env.clone()];
-    let mut size = (env.width, env.height);
+
+    pyramid
+}
+
+/// Tangent-space half vectors and their source mip levels, in identical sample order on both routes.
+pub(crate) fn filter_taps(rough: f32, size: (u32, u32), pyramid_levels: usize) -> Vec<[f32; 4]> {
+    // Keep the GGX density and its inverse finite at grazing angles
+    const MIN_ROUGHNESS_SQUARED: f32 = 1e-3;
+    const MIN_DENSITY_DENOMINATOR: f32 = 1e-8;
+    const SAMPLE_DENSITY_BIAS: f32 = 1e-6;
+    let a = (rough * rough).max(MIN_ROUGHNESS_SQUARED);
+    let samples = PREFILTER_SAMPLES;
+    let sa_texel = 4.0 * PI / (size.0 as f32 * size.1 as f32);
+    (0..samples)
+        .filter_map(|i| {
+            let xi = hammersley(i, samples);
+            let phi = TAU * xi.x;
+            let cos_t = ((1.0 - xi.y) / (1.0 + (a * a - 1.0) * xi.y)).max(0.0).sqrt();
+            let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+            let ndl = 2.0 * cos_t * cos_t - 1.0;
+            if ndl <= 0.0 {
+                return None;
+            }
+
+            let dd = a * a / (PI * ((cos_t * cos_t) * (a * a - 1.0) + 1.0).powi(2)).max(MIN_DENSITY_DENOMINATOR);
+            let sa_sample = 1.0 / (samples as f32 * dd / 4.0 + SAMPLE_DENSITY_BIAS);
+            let lod = (0.5 * (sa_sample / sa_texel).log2() + 1.0).clamp(0.0, (pyramid_levels - 1) as f32);
+            Some([sin_t * phi.cos(), sin_t * phi.sin(), cos_t, lod.round()])
+        })
+        .collect()
+}
+
+/// GGX-filtered mip chain, including the original sharp image.
+pub fn prefilter(env: &EnvImage, levels: u32) -> Vec<EnvImage> {
+    prefilter_owned(env.clone(), levels)
+}
+
+pub fn prefilter_owned(env: EnvImage, levels: u32) -> Vec<EnvImage> {
+    let pyramid = filter_pyramid(&env);
+    filter_levels(env, &pyramid, levels, || false).unwrap_or_default()
+}
+
+pub(crate) fn filter_levels(env: EnvImage, pyramid: &[EnvImage], levels: u32, cancelled: impl Fn() -> bool + Sync) -> Option<Vec<EnvImage>> {
+    const MIN_WEIGHT_SUM: f32 = 1e-6;
+    const POLE_ALIGNMENT: f32 = 0.999;
+    let levels = levels.clamp(1, MAX_PREFILTER_LEVELS);
+    let source_size = (env.width, env.height);
+    let mut size = source_size;
+    let mut out = vec![env];
     for l in 1..levels {
         size = ((size.0 / 2).max(4), (size.1 / 2).max(2));
-        let rough = l as f32 / (levels - 1) as f32;
-        let a = (rough * rough).max(1e-3);
-        let samples = 128u32;
         let (w, h) = size;
-        let sa_texel = 4.0 * PI / (env.width as f32 * env.height as f32);
-        // With n = v, every sample's half vector, n·l and source level depend only on its index:
-        // tabulate them once per level as (tangent-space half vector, n·l, pyramid level).
-        let table: Vec<(Vec3, f32, &EnvImage)> = (0..samples)
-            .filter_map(|i| {
-                let xi = hammersley(i, samples);
-                let phi = TAU * xi.x;
-                let cos_t = ((1.0 - xi.y) / (1.0 + (a * a - 1.0) * xi.y)).max(0.0).sqrt();
-                let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-                let ndl = 2.0 * cos_t * cos_t - 1.0;
-                if ndl <= 0.0 {
-                    return None;
-                }
-                let dd = a * a / (PI * ((cos_t * cos_t) * (a * a - 1.0) + 1.0).powi(2)).max(1e-8);
-                let sa_sample = 1.0 / (samples as f32 * dd / 4.0 + 1e-6);
-                let lod = (0.5 * (sa_sample / sa_texel).log2() + 1.0).clamp(0.0, (pyramid.len() - 1) as f32);
-                let src = pyramid.get(lod.round() as usize).unwrap_or(&pyramid[0]);
-                Some((Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t), ndl, src))
-            })
+        let rough = l as f32 / (levels - 1) as f32;
+        let table: Vec<_> = filter_taps(rough, source_size, pyramid.len())
+            .into_iter()
+            .map(|[x, y, z, lod]| (Vec3::new(x, y, z), 2.0 * z * z - 1.0, &pyramid[lod as usize]))
             .collect();
         let wsum: f32 = table.iter().map(|t| t.1).sum();
         let mut data = vec![[0.0f32; 3]; (w * h) as usize];
-        data.par_chunks_mut(w as usize).enumerate().for_each(|(y, row)| {
+        data.par_chunks_mut(w as usize).enumerate().try_for_each(|(y, row)| {
+            if cancelled() {
+                return None;
+            }
+
             for (x, px) in row.iter_mut().enumerate() {
                 let n = dir_of((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
-                let up = if n.y.abs() < 0.999 { Vec3::Y } else { Vec3::X };
+                let up = if n.y.abs() < POLE_ALIGNMENT { Vec3::Y } else { Vec3::X };
                 let tx = up.cross(n).normalize();
                 let ty = n.cross(tx);
                 let mut acc = Vec3::ZERO;
@@ -163,12 +141,15 @@ pub fn prefilter(env: &EnvImage, levels: u32) -> Vec<EnvImage> {
                     let hw = tx * hv.x + ty * hv.y + n * hv.z;
                     acc += src.sample(hw * (2.0 * hv.z) - n) * *ndl;
                 }
-                *px = (acc / wsum.max(1e-6)).to_array();
+                *px = (acc / wsum.max(MIN_WEIGHT_SUM)).to_array();
             }
-        });
+            Some(())
+        })?;
+
         out.push(EnvImage { width: w, height: h, data });
     }
-    out
+
+    Some(out)
 }
 
 /// Diffuse irradiance as 9 SH coefficients, convolved with the cosine lobe and divided by π, so `Σ c·Y(n)` times albedo is the diffuse radiance

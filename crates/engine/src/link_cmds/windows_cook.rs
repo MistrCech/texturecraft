@@ -1,12 +1,22 @@
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use processkit::{ProcessGroup, ProcessGroupOptions};
 
-use super::{CANCEL_POLL_INTERVAL, EngineError, Result, io};
+use super::{CANCEL_POLL_INTERVAL, EngineError, Result, RunningCook, io, stop_reason};
 
-pub(super) fn run_bounded(command: &Command, stdout: &Path, stderr: &Path, remaining_bytes: u64, canceled: &AtomicBool) -> Result<(bool, String)> {
+pub(super) fn run_bounded(
+    command: &Command,
+    stdout: &Path,
+    stderr: &Path,
+    remaining_bytes: u64,
+    canceled: &AtomicBool,
+    deadline: std::time::Duration,
+) -> Result<(bool, String)> {
+    let _running = RunningCook::start()?;
+    let started = std::time::Instant::now();
+
     // A synchronous engine command may already be running inside a Tokio context
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -19,17 +29,21 @@ pub(super) fn run_bounded(command: &Command, stdout: &Path, stderr: &Path, remai
                         processkit::Command::new(command.get_program()).args(command.get_args()).create_no_window().stdout_file(stdout).stderr_file(stderr);
                     let process = group.start(&command).await.map_err(io)?;
                     let mut wait = std::pin::pin!(process.wait());
-                    let cancellation = async {
-                        while !canceled.load(Ordering::Relaxed) {
+                    let stop = async {
+                        loop {
+                            if let Some(reason) = stop_reason(canceled, started, deadline) {
+                                break reason;
+                            }
+
                             tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
                         }
                     };
                     let status = tokio::select! {
                         status = &mut wait => status.map_err(io)?,
-                        _ = cancellation => {
+                        reason = stop => {
                             group.kill_all().map_err(io)?;
                             wait.await.map_err(io)?;
-                            return Err(io("MaterialCraft cook canceled"));
+                            return Err(io(reason));
                         }
                     };
 

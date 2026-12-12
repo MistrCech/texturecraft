@@ -14,6 +14,7 @@ pub(crate) use seam::fix_seams;
 mod position_projection;
 mod sampling;
 mod source;
+pub(crate) use source::Source;
 mod texel_grid;
 mod traced;
 mod transfer;

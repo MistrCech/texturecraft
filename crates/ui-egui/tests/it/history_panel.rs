@@ -296,7 +296,7 @@ fn scrolling_up_is_not_pulled_back() {
 /// Once the history is full, a new step keeps the step count and still comes into view
 #[test]
 fn the_newest_step_shows_past_the_history_cap() {
-    let steps = texturecraft_engine::session::MAX_HISTORY + 60;
+    let steps = texturecraft_engine::history_limit::DEFAULT_HISTORY_STEPS as usize + 60;
     let mut harness = history_harness(long_session(steps));
     let capped = harness.state().session.history_labels().len();
     assert!(capped < steps, "the history is full");
@@ -314,7 +314,7 @@ fn the_newest_step_shows_past_the_history_cap() {
 /// A full history with a new step named like the newest one keeps its counts and names, and still comes into view
 #[test]
 fn a_repeated_step_shows_past_the_history_cap() {
-    let mut harness = history_harness(long_session(texturecraft_engine::session::MAX_HISTORY));
+    let mut harness = history_harness(long_session(texturecraft_engine::history_limit::DEFAULT_HISTORY_STEPS as usize));
     let capped = harness.state().session.history_labels();
     scroll_to_top(&mut harness);
     assert!(!current_shown(&harness, "Rename layer"));
@@ -405,6 +405,7 @@ fn the_keyboard_reaches_rows_scrolled_out_of_view() {
         if first_row_focused(&harness) {
             break;
         }
+
         harness.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
         harness.run_steps(2);
     }

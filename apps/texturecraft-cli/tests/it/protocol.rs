@@ -6,7 +6,7 @@ use std::net::TcpListener;
 use std::process::{Command, Output, Stdio};
 
 fn binary() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_texturecraft-cli"));
+    let mut command = super::cli_command();
     command.env("TEXTURECRAFT_NO_PREFS", "1").env_remove("TEXTURECRAFT_CONTROL_TOKEN");
     command
 }
@@ -44,6 +44,46 @@ fn serve_ends_quietly_and_mcp_reports_it_when_stdin_is_closed() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!((output.status.code(), output.stdout.is_empty()), (Some(1), true));
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("error: MCP start: "), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// With the suite's AI-MCP flag, or without it once TextureCraft's own consent is saved (and Allow
+/// Agent Control is on), plain `mcp` needs no roots: the open window's agent folders stand in for them (the session starts, and ends
+/// at once here, stdin being closed). Otherwise the roots are still required.
+#[test]
+fn plain_mcp_with_the_flag_needs_no_roots() {
+    let dir = std::env::temp_dir().join(format!("tc-mcp-live-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let plain = |flags: &str| {
+        binary()
+            .env_remove("TEXTURECRAFT_NO_PREFS")
+            .env("TEXTURECRAFT_DATA_DIR", &dir)
+            .env("CRAFT_FLAGS", flags)
+            .arg("mcp")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let live = plain("AI-MCP");
+    assert_eq!(live.status.code(), Some(1), "{}", String::from_utf8_lossy(&live.stderr));
+    assert!(String::from_utf8_lossy(&live.stderr).starts_with("error: MCP start: "), "{}", String::from_utf8_lossy(&live.stderr));
+    let headless = plain("-AI-MCP");
+    assert_eq!(headless.status.code(), Some(2), "{}", String::from_utf8_lossy(&headless.stderr));
+    assert!(String::from_utf8_lossy(&headless.stderr).contains("--read-root"));
+    // Without the flag, a saved Control Port is no consent, and Allow Agent Control off keeps the
+    // roots required even with the consent on.
+    for refused in [r#"{"controlPort": 7878}"#, r#"{"connectAgents": true, "allowAgentControl": false}"#] {
+        std::fs::write(dir.join("agents.json"), refused).unwrap();
+        let out = plain("-AI-MCP");
+        assert_eq!(out.status.code(), Some(2), "{refused}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--read-root"), "{refused}");
+    }
+    // TextureCraft's own consent saved in its agent settings lets plain `mcp` look for the open
+    // window too.
+    std::fs::write(dir.join("agents.json"), r#"{"connectAgents": true}"#).unwrap();
+    let own = plain("-AI-MCP");
+    assert_eq!(own.status.code(), live.status.code(), "{}", String::from_utf8_lossy(&own.stderr));
+    assert!(!String::from_utf8_lossy(&own.stderr).contains("--read-root"), "{}", String::from_utf8_lossy(&own.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn bridge(token_flag: Option<&str>, env: Option<&str>) -> Output {

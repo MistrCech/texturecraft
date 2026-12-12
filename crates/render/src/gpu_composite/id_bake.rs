@@ -1,6 +1,6 @@
 use super::{Arc, BakedMap, BakedMaps, Texels};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct IdBake {
     pub(super) size: [u32; 2],
     pub(super) data: Arc<Texels>,

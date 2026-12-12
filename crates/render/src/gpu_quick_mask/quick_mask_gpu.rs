@@ -1,4 +1,6 @@
-use super::{BTreeMap, DeviceExt, QuickMaskAlpha, QuickMaskOverlay, TileImage, coverage_texture, upload_coverage};
+use super::{BTreeMap, QuickMaskAlpha, QuickMaskOverlay, TileImage, coverage_texture, upload_coverage};
+use crate::buffer_init::BufferInit as _;
+use crate::cached_pipelines::CachedPipelines as _;
 
 pub(crate) struct QuickMaskGpu {
     pub(crate) pipeline: wgpu::RenderPipeline,
@@ -37,7 +39,7 @@ impl QuickMaskGpu {
             label: Some("tc_quick_mask"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/quick_mask.wgsl").into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.cached_render_pipeline(wgpu::RenderPipelineDescriptor {
             label: Some("tc_quick_mask"),
             layout: Some(&layout),
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
@@ -53,7 +55,7 @@ impl QuickMaskGpu {
             multiview_mask: None,
             cache: None,
         });
-        Self { pipeline, empty: coverage_texture(device, 1).create_view(&Default::default()), coverage: BTreeMap::new() }
+        Self { pipeline, empty: coverage_texture(device, (1, 1)).create_view(&Default::default()), coverage: BTreeMap::new() }
     }
 
     pub(crate) fn clear_coverage(&mut self) {
@@ -68,7 +70,7 @@ impl QuickMaskGpu {
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         ts: usize,
-        size: u32,
+        extent: (u32, u32),
         base: &wgpu::TextureView,
         overlay: &QuickMaskOverlay,
     ) -> wgpu::BindGroup {
@@ -77,19 +79,22 @@ impl QuickMaskGpu {
             self.coverage.remove(&ts);
             self.empty.clone()
         } else {
-            if self.coverage.get(&ts).is_none_or(|(previous, _)| !previous.same_tiles(mask)) {
+            // The coverage extent follows the display shift: a new extent uploads again
+            let stale =
+                |(previous, view): &(TileImage, wgpu::TextureView)| !previous.same_tiles(mask) || (view.texture().width(), view.texture().height()) != extent;
+            if self.coverage.get(&ts).is_none_or(stale) {
                 self.coverage.remove(&ts);
-                self.coverage.insert(ts, (mask.clone(), upload_coverage(device, queue, size, mask)));
+                self.coverage.insert(ts, (mask.clone(), upload_coverage(device, queue, extent, mask)));
             }
             self.coverage.get(&ts).map_or_else(|| self.empty.clone(), |(_, view)| view.clone())
         };
         let (stroke, opacity, erase) = match &overlay.stroke {
             Some((QuickMaskAlpha::Gpu(view), opacity, erase)) => (view.clone(), *opacity, *erase),
-            Some((QuickMaskAlpha::Cpu(mask), opacity, erase)) => (upload_coverage(device, queue, size, mask), *opacity, *erase),
+            Some((QuickMaskAlpha::Cpu(mask), opacity, erase)) => (upload_coverage(device, queue, extent, mask), *opacity, *erase),
             None => (self.empty.clone(), 0.0, false),
         };
-        let params = [size, u32::from(overlay.inverted), u32::from(erase), opacity.to_bits()];
-        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let params = [extent.0, extent.1, u32::from(overlay.inverted), u32::from(erase), opacity.to_bits(), 0, 0, 0];
+        let uniforms = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_quick_mask_params"),
             contents: bytemuck::cast_slice(&params),
             usage: wgpu::BufferUsages::UNIFORM,
@@ -104,5 +109,40 @@ impl QuickMaskGpu {
                 wgpu::BindGroupEntry { binding: 3, resource: uniforms.as_entire_binding() },
             ],
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::headless::Headless;
+
+    /// After a display shift change the committed mask uploads again at the new extent instead of
+    /// stretching the old upload
+    #[test]
+    fn a_shift_change_uploads_the_mask_coverage_at_the_new_extent() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let mut quick_mask = QuickMaskGpu::new(&gpu.device);
+        let base = gpu
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("tc_test_base"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let mut mask = TileImage::new(64, 64, 1);
+        mask.set(0, 0, &[u16::MAX]);
+        let overlay = QuickMaskOverlay { mask, inverted: false, stroke: None };
+        for extent in [(64, 64), (32, 32)] {
+            quick_mask.bindings((&gpu.device, &gpu.queue), 0, extent, &base, &overlay);
+            let texture = quick_mask.coverage.get(&0).map(|(_, view)| view.texture().size());
+            assert_eq!(texture.map(|size| (size.width, size.height)), Some(extent), "coverage at the overlay's extent");
+        }
     }
 }

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use texturecraft_texel::{TILE, TILE_AREA, TileImage};
-use wgpu::util::DeviceExt;
 
 use crate::paint_window::TileWindow;
 

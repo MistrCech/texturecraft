@@ -293,25 +293,12 @@ fn project_decal(frame: u32, surface: Surface) -> vec4<f32> {
     return direct;
 }
 
-fn authored_image_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec3<f32> {
-    if layer.ids.z == MISSING_IMAGE {
-        return vec3(0.5);
-    }
-
-    let sampled = image_projection(layer, uv, surface);
-    if layer.ids.w == P1_ALPHA_KIND {
-        return vec3(sampled.a);
-    }
-
-    return decode_image_sample(layer, sampled.rgb);
-}
-
-fn authored_image_content(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
+fn authored_image_sample(layer: Operation, uv: vec2<f32>, surface: Surface, with_alpha: bool) -> vec4<f32> {
     if layer.ids.z == MISSING_IMAGE {
         return vec4(vec3(0.5), 1.0);
     }
     // The image, then a graph's matte, through one image_projection call
-    let matte = is_graph_image(layer.ids.w) && layer.procedural.y > 0u;
+    let matte = with_alpha && is_graph_image(layer.ids.w) && layer.procedural.y > 0u;
     var sampled = vec4(0.0);
     var alpha = 1.0;
     for (var read = 0u; read < select(1u, 2u, matte); read++) {
@@ -325,8 +312,11 @@ fn authored_image_content(layer: Operation, uv: vec2<f32>, surface: Surface) -> 
             alpha = projected.r;
         }
     }
+    if layer.ids.w == P1_ALPHA_KIND {
+        return vec4(vec3(sampled.a), 1.0);
+    }
     alpha = select(0.0, clamp(alpha, 0.0, 1.0), abs(alpha) <= 3.402823466e38);
-    return vec4(decode_image_sample(layer, sampled.rgb), alpha);
+    return vec4(decode_image_sample(layer, sampled.rgb), select(1.0, alpha, with_alpha));
 }
 
 fn authored_image_placed(layer: Operation, uv: vec2<f32>, repeat: vec2<bool>, footprint: f32) -> vec4<f32> {
@@ -351,14 +341,15 @@ fn authored_image_placed(layer: Operation, uv: vec2<f32>, repeat: vec2<bool>, fo
     return vec4(decode_image_sample(layer, sampled.rgb), alpha);
 }
 
-fn decal_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
+// Return the decal coordinates and coverage for the shared fill sampler
+fn decal_fill_point(layer: Operation, uv: vec2<f32>, surface: Surface) -> DecalPoint {
     let frame = u32(layer.uv.x);
     let decal = project_decal(frame, surface);
     if decal.z <= 0.0 {
-        return vec4(0.0);
+        return DecalPoint(uv, 0.0, true, vec4(0.0));
     }
 
-    let alpha_image = srgb[frame + 11u];
+    let alpha_image = decal_alpha_image(srgb[frame + 11u], uv);
     var gain = decal.z;
     if layer.ids.y == IMAGE_SOURCE_OPCODE && is_graph_image(layer.ids.w) && layer.procedural.y > 0u {
         gain *= clamp(material_image_at(layer.procedural.y - 1u, decal.xy).r, 0.0, 1.0);
@@ -368,11 +359,11 @@ fn decal_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f
         let sampled = material_image_at(alpha_image, decal.xy);
         let coverage = gain * clamp(sampled.a, 0.0, 1.0);
         if layer.ids.y == IMAGE_SOURCE_OPCODE && layer.ids.z == alpha_image {
-            return vec4(decode_image_sample(layer, sampled.rgb), coverage);
+            return DecalPoint(sample_uv, coverage, true, vec4(decode_image_sample(layer, sampled.rgb), coverage));
         }
 
-        return vec4(value(layer, sample_uv, surface), coverage);
+        return DecalPoint(sample_uv, coverage, false, vec4(0.0));
     }
 
-    return vec4(value(layer, sample_uv, surface), gain);
+    return DecalPoint(sample_uv, gain, false, vec4(0.0));
 }

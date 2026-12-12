@@ -162,6 +162,7 @@ fn add_mask(s: &mut Session, p: &Value, bg: MaskBackground) -> Result<Value> {
         if l.mask.is_some() {
             return Err(EngineError::Other(format!("\"{}\" already has a mask", l.name)));
         }
+
         l.mask = Some(Mask::new(bg));
         s.target = StackTarget::Mask;
         Ok(())
@@ -462,6 +463,7 @@ fn wear_from(command: &str, params: &Value, generator: &mut Generator) -> Result
         if generator.kind == GeneratorKind::FiberGlassEdgeWear {
             return Err(bad(command, format!("{} requires wear controls such as wearLevel or wearContrast", generator.kind.label())));
         }
+
         generator.wear = None;
         return Ok(());
     }
@@ -591,12 +593,14 @@ fn section_from(command: &str, params: &Value, generator: &mut Generator) -> Res
                 "level, softness, noise, offset and direction drive the earlier model: give them or the section and light controls, not both",
             ));
         }
+
         if kind == GeneratorKind::WorldSpaceNormals {
             return Err(bad(
                 command,
                 "World Space Normals has section controls only (sectionBalance, topBottomWeight…), no level, softness, noise, offset or direction",
             ));
         }
+
         generator.section = None;
         generator.light = None;
         return Ok(());
@@ -1170,6 +1174,7 @@ pub(crate) fn set(session: &mut Session, params: &Value) -> Result<Value> {
                         if !generator.inputs_in_use().contains(&map) {
                             return Err(bad(CMD, format!("this generator does not read a `{}` input", map.id())));
                         }
+
                         match source {
                             Some(source) => generator.inputs.insert(map, source),
                             None => generator.inputs.remove(&map),
@@ -1224,7 +1229,7 @@ pub(crate) fn set(session: &mut Session, params: &Value) -> Result<Value> {
                 } else if let Some(pattern) = fill_pattern(CMD, params, source)? {
                     *source = pattern;
                 } else if let Some(value) = f32p(params, "value")
-                    && matches!(source, Source::Uniform(_) | Source::Anchor { .. } | Source::Image { .. })
+                    && matches!(source, Source::Uniform(_) | Source::Anchor { .. } | Source::Image { .. } | Source::ImageTiles { .. })
                 {
                     *source = Source::Uniform([value.clamp(0.0, 1.0); 3]);
                 }

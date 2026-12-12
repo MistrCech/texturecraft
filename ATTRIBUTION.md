@@ -33,6 +33,16 @@ licensed and keep their license file next to them.
 Native autosave recovery uses `same-file` to compare file identities. Copyright (c) 2017 Andrew Gallant.
 The crate is available under Unlicense OR MIT. [Upstream source and licences](https://github.com/BurntSushi/same-file)
 
+Export filename comparison uses `icu_normalizer` and its Unicode normalization data.
+Copyright © 2020–2024 Unicode, Inc. [Unicode-3.0 license and notice](https://www.unicode.org/license.txt).
+Native export tests use `tempfile` under [MIT OR Apache-2.0](https://github.com/Stebalien/tempfile#license).
+Windows texture exports use `winx` for the path of an open directory. [Apache-2.0 WITH LLVM-exception](https://github.com/sunfishcode/winx/blob/main/LICENSE).
+Native shader caching uses `dirs` to locate the platform cache directory, under
+[MIT OR Apache-2.0](https://codeberg.org/dirs/dirs-rs).
+
+Windows project loading uses [`cap-primitives`](https://github.com/bytecodealliance/cap-std)
+to reopen held file handles (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT).
+
 ## Third-party assets compiled into the binary
 
 These come from Rust crate dependencies (not files in this repository) and keep their licenses.

@@ -1,4 +1,4 @@
-//! Pen pressure (touch force) thins strokes in the 2D view as it does in the 3D view.
+//! Pen pressure (touch force, or the frame's pen force from craft-tablet's adapter) thins strokes in the 2D view as it does in the 3D view.
 
 use egui::{Event, Modifiers, PointerButton, Pos2, TouchDeviceId, TouchId, TouchPhase, pos2};
 use egui_kittest::Harness;
@@ -89,6 +89,33 @@ fn a_light_pen_tap_paints_a_small_dab() {
 
     assert!(mouse > 1.0, "the mouse click painted: {mouse}");
     assert!(light > 0.0 && light < mouse * 0.25, "the tap keeps its contact pressure: {light} vs {mouse}");
+}
+
+/// The desktop app's pen adapter (craft-tablet's `egui::Tablet`, on X11, Wayland and macOS) hands each frame the pen's
+/// pressure as the frame's pen force, and none once the pen lifts.
+#[test]
+fn a_light_pen_through_the_tablet_adapter_thins_strokes() {
+    let stroke_end = pos2(800.0, 500.0);
+    let pen = |harness: &mut Harness<'_, TextureCraftApp>, position, button| {
+        let events = &mut harness.input_mut().events;
+        events.push(Event::PointerMoved(position));
+        if let Some(pressed) = button {
+            events.push(Event::PointerButton { pos: position, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+        craft_tablet::egui::set_pen_force(&harness.ctx, Some(0.2));
+        harness.step();
+    };
+    let light = paint_2d(|harness| {
+        pen(harness, STROKE_START, Some(true));
+        for sample_index in 1..=8 {
+            pen(harness, STROKE_START + (stroke_end - STROKE_START) * (sample_index as f32 / 8.0), None);
+        }
+        craft_tablet::egui::set_pen_force(&harness.ctx, None);
+        frame(harness, None, stroke_end, Some(false));
+    });
+    let mouse = stroke(None);
+
+    assert!(light > 0.0 && light < mouse * 0.5, "the adapter's pen force thins the stroke: {light} vs {mouse}");
 }
 
 #[test]

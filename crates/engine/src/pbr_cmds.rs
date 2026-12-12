@@ -5,9 +5,9 @@
 //! metallic, normal with its OpenGL / DirectX convention, height, occlusion, emissive, opacity,
 //! packed ORM). A packed ORM image is split into three single-channel resources, a glossiness
 //! map is inverted into roughness, and every other map keeps its original bytes as the resource.
-//! The folder is untrusted: symbolic links and other non-regular files are not followed, every
-//! file and the whole import are size-capped, and an image that cannot be decoded is skipped with a
-//! warning while the rest is imported. The whole import is one undo step. A programmatic call never
+//! The folder is untrusted: symbolic links and other non-regular files are not followed, the
+//! import's decoded images share the "Max RAM for file work" budget, and an image that cannot be
+//! decoded or does not fit is skipped with a warning while the rest is imported. The whole import is one undo step. A programmatic call never
 //! asks: when several files name one map the best is used and the others are listed in
 //! `candidates`, so a caller can scan first (`file.scanPbrFolder`) and pass `choose`.
 
@@ -21,29 +21,21 @@ use texturecraft_formats::pbr_maps::{self, MapKind, PbrSet};
 use crate::commands::{CommandSpec, always, bad, strp};
 use crate::{EngineError, Result, Session, cmd};
 
-/// Most files looked at in one folder or archive.
-pub const MAX_FILES: usize = 4096;
-/// Largest single image file read.
-pub const MAX_FILE_BYTES: u64 = 256 << 20;
-/// Largest decoded image (width × height).
-pub const MAX_IMAGE_TEXELS: u64 = 64 << 20;
-/// Largest sum of decoded texels in one import.
-pub const MAX_TOTAL_TEXELS: u64 = 320 << 20;
-/// Upper bound on the import's estimated decoded and temporary image memory.
-const MAX_IMPORT_MEMORY_BYTES: u64 = 4 << 30;
-/// Leave most available memory to the document, renderer, and operating system.
-const IMPORT_MEMORY_SHARE: u64 = 4;
 const RGBA_FLOAT_BYTES_PER_TEXEL: u64 = 16;
 /// Headroom for the decoder and one generated-map conversion in flight.
 const IMPORT_TEMP_BYTES_PER_TEXEL: u64 = 32;
 
+/// The "Max RAM for file work" share of available memory; the browser has no memory reading, so
+/// only a failed allocation stops an import there
 fn import_memory_budget() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
-    let available_bytes = texturecraft_formats::available_save_resources().1;
+    {
+        texturecraft_formats::configured_ram_budget()
+    }
     #[cfg(target_arch = "wasm32")]
-    let available_bytes = MAX_IMPORT_MEMORY_BYTES;
-
-    (available_bytes / IMPORT_MEMORY_SHARE).min(MAX_IMPORT_MEMORY_BYTES)
+    {
+        u64::MAX
+    }
 }
 
 fn allowed_source_texels(budget_bytes: u64, retained_bytes: u64, output_count: usize) -> u64 {
@@ -78,8 +70,8 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// One file offered to the importer: its name (folders joined by `/`) and size.
 pub type FileList = Vec<(String, u64)>;
-/// Reads a file of the list by name.
-pub type Loader<'a> = &'a dyn Fn(&str) -> std::result::Result<Vec<u8>, String>;
+/// Reads a file of the list by name, failing when it holds more than the given bytes (the import's memory left)
+pub type Loader<'a> = &'a dyn Fn(&str, u64) -> std::result::Result<Vec<u8>, String>;
 /// The file on disk a file of the list is read from (None: an archive entry or bytes in memory),
 /// asked right before reading it.
 type Locator<'a> = &'a dyn Fn(&str) -> Option<texturecraft_core::ResourceSource>;
@@ -143,10 +135,11 @@ impl Session {
         self.import_pbr_with_budget(files, load, &|_| None, options, import_memory_budget())
     }
 
-    /// [`Session::import_pbr`] that records the disk files `locate` names, so the Resources Updater can read them again
+    /// [`Session::import_pbr`] that records the disk files `locate` names, so the Resources Updater can read them again.
+    /// The archive a source keeps in memory (`held_bytes`) counts against the budget first.
     #[cfg(not(target_arch = "wasm32"))]
-    fn import_pbr_located(&mut self, files: &FileList, load: Loader, locate: Locator, options: &PbrOptions) -> Result<Value> {
-        self.import_pbr_with_budget(files, load, locate, options, import_memory_budget())
+    fn import_pbr_located(&mut self, files: &FileList, load: Loader, locate: Locator, options: &PbrOptions, held_bytes: u64) -> Result<Value> {
+        self.import_pbr_with_budget(files, load, locate, options, import_memory_budget().saturating_sub(held_bytes))
     }
 
     fn import_pbr_with_budget(&mut self, files: &FileList, load: Loader, locate: Locator, options: &PbrOptions, memory_budget: u64) -> Result<Value> {
@@ -207,7 +200,6 @@ impl Session {
         let mut file_sources: BTreeMap<String, texturecraft_core::ResourceSource> = BTreeMap::new();
         let mut resource_sources: Vec<(String, texturecraft_core::ResourceSource)> = Vec::new();
         let mut channels: Vec<Channel> = Vec::new();
-        let mut total_texels = 0u64;
         let mut retained_bytes = 0u64;
 
         // Decoded source files by name (a packed image feeds three channels)
@@ -240,26 +232,21 @@ impl Session {
             } else {
                 if !sources.contains_key(&file) {
                     let output_count = uses.get(&file).copied().unwrap_or_default();
-                    let allowed_texels = allowed_source_texels(memory_budget, retained_bytes, output_count).min(MAX_IMAGE_TEXELS);
+                    let allowed_texels = allowed_source_texels(memory_budget, retained_bytes, output_count);
                     let loaded = if allowed_texels == 0 {
                         Err("not enough memory is available to import more textures".to_string())
                     } else {
                         if let Some(source) = locate(&file) {
                             file_sources.insert(file.clone(), source);
                         }
-                        load(&file).and_then(|bytes| {
-                            if bytes.len() as u64 > MAX_FILE_BYTES {
-                                return Err(format!("the file is over {} MB", MAX_FILE_BYTES >> 20));
-                            }
 
+                        // A read gets only the memory earlier files left; its bytes stay until the import ends
+                        load(&file, memory_budget.saturating_sub(retained_bytes)).and_then(|bytes| {
+                            let with_file = retained_bytes.saturating_add(bytes.len() as u64);
+                            let allowed_texels = allowed_source_texels(memory_budget, with_file, output_count);
                             let image = texturecraft_formats::decode_image_within(&bytes, allowed_texels).map_err(|e| e.to_string())?;
                             let texels = u64::from(image.width) * u64::from(image.height);
-                            total_texels = total_texels.saturating_add(texels);
-                            if total_texels > MAX_TOTAL_TEXELS {
-                                return Err("the textures together are too large to import".into());
-                            }
-
-                            retained_bytes = retained_bytes.saturating_add(texels.saturating_mul(RGBA_FLOAT_BYTES_PER_TEXEL * (1 + output_count as u64)));
+                            retained_bytes = with_file.saturating_add(texels.saturating_mul(RGBA_FLOAT_BYTES_PER_TEXEL * (1 + output_count as u64)));
                             Ok((Arc::new(bytes), image))
                         })
                     };
@@ -361,7 +348,7 @@ impl Session {
         let by_name = std::cell::RefCell::new(files.into_iter().collect::<BTreeMap<_, _>>());
 
         // The importer caches each source, so ownership transfers on its only load
-        let load = |name: &str| by_name.borrow_mut().remove(name).ok_or_else(|| "no such file".to_string());
+        let load = |name: &str, _: u64| by_name.borrow_mut().remove(name).ok_or_else(|| "no such file".to_string());
         self.import_pbr(&list, &load, options)
     }
 }
@@ -436,6 +423,12 @@ fn pick_group(cmd: &str, files: &FileList) -> Result<String> {
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
+    // Reading and decoding the maps leave the cores kept for the UI free
+    texturecraft_formats::file_work::run_file_work(|| import_folder(s, p))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn import_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.importPbrFolder";
     let mut options = options(cmd, p, &s.mesh)?;
     let found = native::find(cmd, p)?;
@@ -444,9 +437,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.import_pbr_located(
         &found.files,
-        &|name| found.load(name),
+        &|name, max_bytes| found.load(name, max_bytes),
         &|name| found.disk_path(name).map(|path| crate::resource_update_cmds::file_source(&path)),
         &options,
+        found.held_bytes,
     )
 }
 
@@ -487,9 +481,10 @@ mod tests {
         let bytes = texturecraft_formats::gray16_png(2, 2, [0.5; 4].into_iter()).unwrap();
         let files = vec![("tile_albedo.png".to_string(), bytes.len() as u64)];
         let mut session = Session::new_project("test", crate::geom::primitives::builtin("plane").unwrap(), "builtin:plane", None, 128).unwrap();
-        let load = |_: &str| Ok(bytes.clone());
+        let load = |_: &str, _: u64| Ok(bytes.clone());
 
-        let result = session.import_pbr_with_budget(&files, &load, &|_| None, &PbrOptions::default(), 64);
+        // The file's own bytes stay until the import ends, so they count first
+        let result = session.import_pbr_with_budget(&files, &load, &|_| None, &PbrOptions::default(), bytes.len() as u64 + 64);
 
         assert!(result.unwrap_err().to_string().contains("more than 1 texels"));
         assert!(session.doc.resources.is_empty());
@@ -497,9 +492,28 @@ mod tests {
         assert_eq!(allowed_source_texels(256, 0, 1), 4);
         assert_eq!(allowed_source_texels(256, 64, 3), 2);
 
-        let never_load = |_: &str| -> std::result::Result<Vec<u8>, String> { panic!("no source should load after the budget is spent") };
+        let never_load = |_: &str, _: u64| -> std::result::Result<Vec<u8>, String> { panic!("no source should load after the budget is spent") };
         let result = session.import_pbr_with_budget(&files, &never_load, &|_| None, &PbrOptions::default(), 0);
 
         assert!(result.unwrap_err().to_string().contains("not enough memory"));
+    }
+
+    #[test]
+    fn each_read_gets_only_the_memory_earlier_files_left() {
+        let bytes = texturecraft_formats::gray16_png(2, 2, [0.5; 4].into_iter()).unwrap();
+        let files = vec![("tile_albedo.png".to_string(), bytes.len() as u64), ("tile_roughness.png".to_string(), bytes.len() as u64)];
+        let mut session = Session::new_project("test", crate::geom::primitives::builtin("plane").unwrap(), "builtin:plane", None, 128).unwrap();
+        let limits = std::cell::RefCell::new(Vec::new());
+        let load = |_: &str, max_bytes: u64| {
+            limits.borrow_mut().push(max_bytes);
+            Ok(bytes.clone())
+        };
+
+        session.import_pbr_with_budget(&files, &load, &|_| None, &PbrOptions::default(), 1 << 20).unwrap();
+
+        // The first file keeps its encoded bytes and 4 texels of RGBA floats for itself and its one output
+        let first_retained = bytes.len() as u64 + 4 * RGBA_FLOAT_BYTES_PER_TEXEL * 2;
+
+        assert_eq!(*limits.borrow(), [1 << 20, (1 << 20) - first_retained]);
     }
 }

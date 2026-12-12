@@ -47,6 +47,7 @@ fn write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
+
     // The rename is durable only once its folder is synced (no-op where the platform has no handle).
     #[cfg(unix)]
     if let Ok(folder) = File::open(parent) {
@@ -95,6 +96,7 @@ impl Session {
         if version.is_empty() || version.len() > MAX_METADATA_BYTES || commit.is_some_and(|value| value.len() > MAX_METADATA_BYTES) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Nightly session provenance is missing or too large"));
         }
+
         let lease_path = root.join(LEASE);
         regular_or_missing(&lease_path)?;
         let lease = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lease_path)?;
@@ -125,6 +127,7 @@ impl Session {
         if self.previous_unclean && !unclean_notice_shown {
             return Ok(());
         }
+
         self.complete()
     }
 
@@ -134,11 +137,13 @@ impl Session {
         if !regular_or_missing(&self.path)? {
             return Ok(());
         }
+
         let mut current = Vec::new();
         File::open(&self.path)?.take(self.own_record.len() as u64 + 1).read_to_end(&mut current)?;
         if current != self.own_record {
             return Err(io::Error::other("Nightly session state changed; leaving it intact"));
         }
+
         std::fs::remove_file(&self.path)
     }
 }

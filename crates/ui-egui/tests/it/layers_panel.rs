@@ -5,7 +5,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable, by};
 use serde_json::{Value, json};
 use texturecraft_engine::compose::ThumbTarget;
-use texturecraft_engine::core::{Channel, LayerId};
+use texturecraft_engine::core::{Channel, EffectKind, LayerId, LayerKind, Source};
 use texturecraft_engine::{StackTarget, execute};
 use texturecraft_ui_egui::TextureCraftApp;
 
@@ -477,27 +477,55 @@ fn thumbnail_menus_apply_actions_to_the_clicked_layer_and_stack() {
     assert_eq!(layer.mask.as_ref().unwrap().effects.len(), 1);
 }
 
+/// The mask thumbnail keeps the keyboard route from #771: Shift+F10 opens its menu, the arrow
+/// keys move focus into it, Escape dismisses it and focus returns to the thumbnail. This is
+/// separate from the mouse fill case below, not a replacement for it.
 #[test]
 fn focused_mask_thumbnail_opens_and_dismisses_its_menu_from_the_keyboard() {
-    let (mut harness, _) = harness();
+    let (mut h, _) = harness();
 
-    harness.get_by_label(MASK_THUMBNAIL_NAME).focus();
-    harness.run_steps(3);
-    assert!(harness.get_by_label(MASK_THUMBNAIL_NAME).is_focused());
+    h.get_by_label(MASK_THUMBNAIL_NAME).focus();
+    h.run_steps(3);
+    assert!(h.get_by_label(MASK_THUMBNAIL_NAME).is_focused());
 
-    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
-    harness.run_steps(3);
-    assert!(harness.query_by_label("Toggle mask").is_some());
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    h.run_steps(3);
+    assert!(h.query_by_label("Toggle mask").is_some());
 
-    harness.key_press(egui::Key::ArrowDown);
-    harness.run_steps(3);
-    assert!(harness.get_by_label("Toggle mask").is_focused());
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(3);
+    assert!(h.get_by_label("Toggle mask").is_focused());
 
-    harness.key_press(egui::Key::Escape);
-    harness.run_steps(3);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Toggle mask").is_none());
+    assert!(h.get_by_label(MASK_THUMBNAIL_NAME).is_focused());
+}
 
-    assert!(harness.query_by_label("Toggle mask").is_none());
-    assert!(harness.get_by_label(MASK_THUMBNAIL_NAME).is_focused());
+#[test]
+fn the_mask_thumbnail_menu_adds_effects_to_the_mask() {
+    let (mut h, layer) = harness();
+    let at = thumb(&h, "Masked fill", false);
+    click(&mut h, at);
+    assert_eq!(h.state().session.target, StackTarget::Content);
+
+    let at = thumb(&h, "Masked fill", true);
+    right_click(&mut h, at);
+    assert_eq!(h.state().session.target, StackTarget::Content, "opening the menu does not select a different target");
+    assert!(
+        h.query_by_label(&format!("{}  Add anchor point", egui_phosphor::regular::ANCHOR)).is_none(),
+        "the mask menu leaves out anchor points, which record layer content"
+    );
+    h.get_by_label(&format!("{}  Add fill", egui_phosphor::regular::PAINT_BUCKET)).click();
+    h.run_steps(3);
+
+    let layer = &h.state().session.doc.project.layers[&layer];
+    let mask = layer.mask.as_ref().expect("the layer keeps its mask");
+    assert_eq!(mask.effects.len(), 2, "the mask menu adds a fill beside the existing mask effect");
+    assert_eq!(layer.content_effects.len(), 1, "the content effects are untouched");
+    let added = mask.effects.last().expect("the mask menu adds an effect");
+    assert!(matches!(added.kind, texturecraft_engine::core::EffectKind::Fill { .. }));
+    assert_eq!(h.state().session.target, StackTarget::Effect(added.id), "the new mask effect is selected");
 }
 
 /// Click the eye of the top-level row `name` with `modifiers` held (the eye sits in the first 20 points after the 7-point edge).
@@ -1021,4 +1049,64 @@ fn a_long_layer_pick_hint_stays_inside_the_viewport() {
 
     let hint = harness.query_all(by().label_contains(layer_name.trim())).find(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite).unwrap();
     assert!(view.contains_rect(hint.rect()), "the whole hint fits in the viewport");
+}
+
+/// The row menu's Add bitmap mask opens the texture picker; the pick lands in the layer's existing mask
+#[test]
+fn the_row_menu_adds_a_bitmap_to_the_clicked_layers_mask() {
+    let (mut h, layer) = harness();
+    h.state_mut().ui.prefs.language = "en".into();
+    let row = h.get_by_label("Masked fill").rect();
+    right_click(&mut h, row.center());
+    crate::click_widget(&mut h, egui::Role::Button, "Add bitmap mask");
+    let alpha = texturecraft_engine::paint::alphas::find("round_soft").unwrap();
+    let tile = h.get_by_label(&alpha.label).rect();
+    crate::click_at(&mut h, tile.center());
+
+    let mask = h.state().session.doc.project.layers[&layer].mask.clone().unwrap();
+    let name = texturecraft_engine::fill_alpha::resource_name(alpha);
+    let reads = |kind: &EffectKind| matches!(kind, EffectKind::Fill { source: Source::Image { name: read, .. }, .. } if *read == name);
+    assert_eq!(mask.effects.len(), 2, "the bitmap lands in the existing mask");
+    assert!(mask.effects.iter().any(|effect| reads(&effect.kind)), "{:?}", mask.effects);
+}
+
+/// Ctrl+Alt+C copies the selected layer's mask and Ctrl+Alt+V pastes it on the layer selected then
+#[test]
+fn the_mask_shortcuts_copy_a_mask_to_another_layer() {
+    let (mut h, source) = harness();
+    let other = LayerId(id(execute(&mut h.state_mut().session, "layer.add.fill", &json!({"name": "Plain fill"})).unwrap(), "layer"));
+    h.state_mut().run("layer.select", json!({"layer": source.0}));
+    h.run_steps(SETTLE_FRAMES);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::C);
+    h.run_steps(SETTLE_FRAMES);
+    h.state_mut().run("layer.select", json!({"layer": other.0}));
+    h.run_steps(SETTLE_FRAMES);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::V);
+    h.run_steps(SETTLE_FRAMES);
+
+    let project = &h.state().session.doc.project;
+    let kinds = |layer: LayerId| project.layers[&layer].mask.as_ref().map(|mask| mask.effects.iter().map(|effect| effect.kind.clone()).collect::<Vec<_>>());
+    assert!(kinds(other).is_some_and(|pasted| !pasted.is_empty() && Some(pasted) == kinds(source)), "{:?}", kinds(other));
+}
+
+/// The row menu's Flatten all instances is greyed for a layer without instances, and flattens every instance of it
+#[test]
+fn the_row_menu_flattens_all_instances_of_the_clicked_layer() {
+    let (mut h, source) = harness();
+    let row = h.get_by_label("Masked fill").rect();
+    right_click(&mut h, row.center());
+    assert!(h.get_by_label("Flatten all instances").accesskit_node().is_disabled(), "nothing to flatten without instances");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(SETTLE_FRAMES);
+
+    let instance = LayerId(id(execute(&mut h.state_mut().session, "layer.instance", &json!({"layer": source.0})).unwrap(), "layer"));
+    execute(&mut h.state_mut().session, "layer.rename", &json!({"layer": instance.0, "name": "Instance row"})).unwrap();
+    h.run_steps(4);
+    let row = h.get_by_label("Masked fill").rect();
+    right_click(&mut h, row.center());
+    crate::click_widget(&mut h, egui::Role::Button, "Flatten all instances");
+
+    let project = &h.state().session.doc.project;
+    assert!(matches!(project.layers[&instance].kind, LayerKind::Paint), "the instance is flattened");
+    assert!(matches!(project.layers[&source].kind, LayerKind::Fill(_)), "the clicked layer stays");
 }

@@ -169,6 +169,7 @@ fn unpainted_paint_layer(app: &TextureCraftApp) -> Option<String> {
     if !matches!(layer.kind, LayerKind::Paint) {
         return None;
     }
+
     let ids: Vec<_> = std::iter::once(layer.id).chain(layer.content_effects.iter().filter(|e| matches!(e.kind, EffectKind::Paint)).map(|e| e.id)).collect();
     let painted = s.doc.pixels.layers.iter().any(|((id, _), img)| ids.contains(id) && img.allocated_count() > 0);
     (!painted).then(|| layer.name.clone())

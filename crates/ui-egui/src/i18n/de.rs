@@ -620,7 +620,7 @@ pub const TABLE: &[(&str, &str)] = &[
         "Teilweise Maskenwerte folgen der Höhe der Ebene: Hohe Bereiche erscheinen zuerst",
     ),
     ("Passthrough", "Hindurchwirken"),
-    ("Paste as instance", "Als Instanz einfügen"),
+    ("Paste layer as instance", "Als Instanz einfügen"),
     ("Paste effect", "Effekt einfügen"),
     ("Paste layer(s)", "Ebene(n) einfügen"),
     ("Path", "Pfad"),

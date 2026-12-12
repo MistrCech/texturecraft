@@ -179,7 +179,8 @@ impl NeighbourhoodFilter {
             return gather::work_per_texel(self);
         }
 
-        let samples = u64::from(self.radius.min(24));
+        // The reads along the line (neighbourhood.wgsl `gathered`)
+        let samples = u64::from(texturecraft_compose::eval::line_reads(self.radius as f32));
         match self.kind {
             Kind::DIRECTIONAL_BLUR => 1 + 4 * (2 * samples + 1),
             Kind::SLOPE_BLUR => 5 + 4 * (samples + 1),

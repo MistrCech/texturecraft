@@ -148,7 +148,7 @@ pub struct Prefs {
     pub ui_scale: f32,
     /// Minutes between autosaves of a modified project (0: off; desktop).
     pub autosave_minutes: u32,
-    /// Maximum recent projects retained (0 disables the history, capped at 100).
+    /// Maximum recent projects retained (0 disables the history).
     pub recent_projects_limit: u16,
     /// UI language code (`i18n::LANGUAGES`), or `i18n::SYSTEM_LANGUAGE` to follow the system.
     pub language: String,
@@ -157,6 +157,8 @@ pub struct Prefs {
     pub viewport_texture: u8,
     /// Prefer GPU layer compositing in the material viewport where available.
     pub gpu_compositing: bool,
+    /// Megabytes of GPU memory cached layer inputs may hold (0: Auto, no limit until the GPU refuses an allocation).
+    pub gpu_memory_budget_mb: u32,
     /// Show a coarse view of the whole material before its detailed CPU tiles arrive.
     pub material_start_preview: bool,
     /// Interface brightness (the views keep their own background).
@@ -179,6 +181,11 @@ pub struct Prefs {
     /// Worker threads for painting, baking and export (desktop; 0: one per logical CPU). Read at
     /// startup, before the first parallel job.
     pub work_threads: u32,
+    /// Undo steps a project keeps; the oldest go beyond them (0: every step).
+    pub undo_history_steps: u32,
+    /// Settings > Preview options > Local cache budget (in MB): a cap on the rebuildable caches in
+    /// MiB. None (Auto) keeps them while the system has memory to spare.
+    pub cache_budget_mib: Option<u32>,
     /// 3D view orbit speed; [`DEFAULT_ROTATION_SPEED`] is the built-in speed.
     pub rotation_speed: f32,
     /// 3D view drag zoom speed (1 is the built-in speed) and whether it runs the other way.
@@ -207,7 +214,8 @@ pub struct Prefs {
     /// Settings > Baking options > Enable live preview baking process.
     pub live_preview_baking: bool,
     /// Settings > Preview options > Local cache directory (desktop). Empty or relative uses the
-    /// app's default cache directory. Stored only until TextureCraft has a preview cache.
+    /// app's default cache directory. Large temporary files (cooked material maps, MaterialCraft
+    /// hand-offs) go to its `work` folder.
     pub local_cache_directory: String,
     /// Percent of the machine's RAM graph renders running at once may take (imports, composites, exports; 1 to
     /// 100): a render waits while the others leave no room for its estimated peak.
@@ -228,6 +236,7 @@ impl Default for Prefs {
             language: crate::i18n::SYSTEM_LANGUAGE.into(),
             viewport_texture: 0,
             gpu_compositing: true,
+            gpu_memory_budget_mb: 0,
             material_start_preview: true,
             brightness: crate::theme::Brightness::default(),
             accent: crate::theme::Accent::default(),
@@ -237,6 +246,8 @@ impl Default for Prefs {
             project_open_limit_gib: texturecraft_engine::formats::DEFAULT_PROJECT_OPEN_LIMIT_GIB,
             save_ram_percent: 50,
             work_threads: 0,
+            undo_history_steps: texturecraft_engine::history_limit::DEFAULT_HISTORY_STEPS,
+            cache_budget_mib: None,
             rotation_speed: DEFAULT_ROTATION_SPEED,
             zoom_speed: 1.0,
             zoom_inverse: false,
@@ -266,8 +277,13 @@ impl Prefs {
     pub fn apply_resource_limits(&self) {
         texturecraft_engine::formats::set_project_open_limit_gib(self.project_open_limit_gib);
         #[cfg(not(target_arch = "wasm32"))]
-        texturecraft_engine::formats::set_save_resources(self.reserved_cores as usize, self.save_ram_percent);
+        {
+            texturecraft_engine::formats::set_save_resources(self.reserved_cores as usize, self.save_ram_percent);
+            texturecraft_engine::work_folder::set_work_folder(crate::work_cache_folder(&self.local_cache_directory));
+        }
         texturecraft_engine::bake::set_gpu_raytracing(self.gpu_raytracing);
+        texturecraft_engine::history_limit::set_history_steps(self.undo_history_steps);
+        texturecraft_engine::compose::cache_budget::set_cache_limits(self.cache_budget_mib, self.save_ram_percent);
     }
 
     /// Set the graph memory budget at startup or when its preference changes.
@@ -743,6 +759,9 @@ pub struct UiState {
     /// The project template the last New project was created from (name or label)
     #[serde(default)]
     pub last_template: String,
+    /// The shader compile notice has shown its line on what compiling is, which it shows once
+    #[serde(default)]
+    pub shader_compile_hint_shown: bool,
     /// The selected Log lines (indices into the session log); not saved
     #[serde(skip)]
     pub log_selection: std::collections::BTreeSet<usize>,
@@ -763,12 +782,9 @@ pub struct UiState {
     pub log_widths: crate::log_panel::LogWidthCache,
 }
 
-pub(crate) const MAX_RECENT_PROJECTS: u16 = 100;
-
 impl UiState {
-    /// Keep recent-file history bounded, including values supplied through automation or old settings.
+    /// Keep recent-file history to its limit, including values supplied through automation or old settings.
     pub(crate) fn trim_recent(&mut self) {
-        self.prefs.recent_projects_limit = self.prefs.recent_projects_limit.min(MAX_RECENT_PROJECTS);
         self.recent.truncate(usize::from(self.prefs.recent_projects_limit));
     }
 
@@ -838,6 +854,7 @@ impl UiState {
         self.mesh_recompute_normals = keep.mesh_recompute_normals;
         self.recent = keep.recent;
         self.last_template = keep.last_template;
+        self.shader_compile_hint_shown = keep.shader_compile_hint_shown;
         self.prefs = keep.prefs;
         self.nav_buttons = keep.nav_buttons;
         self.keymap = keep.keymap;
@@ -925,6 +942,7 @@ impl Default for UiState {
             baking_log_tab: crate::baking_log::BakingLogTab::default(),
             baking_log_issues_only: false,
             last_template: String::new(),
+            shader_compile_hint_shown: false,
             log_selection: Default::default(),
             log_anchor: None,
             log_id: 0,

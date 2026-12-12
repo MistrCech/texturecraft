@@ -10,6 +10,9 @@ use crate::StampSource;
 pub(super) struct Lane {
     pub(super) source: Option<StampSource>,
     pub(super) prev: Option<[f32; 2]>,
-    pub(super) alpha: TileImage,
+    /// Shared coverage for composite and mask pickup.
+    pub(super) alpha: Option<TileImage>,
+    /// One image per channel for pickups that sample layer coverage.
+    pub(super) alphas: BTreeMap<Channel, TileImage>,
     pub(super) values: BTreeMap<Channel, TileImage>,
 }

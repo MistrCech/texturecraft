@@ -203,6 +203,7 @@ mod tests {
             if let Some((_, missed)) = sync(link, session, visualization).bake_high_missed {
                 return missed.iter().sum::<f32>() / missed.len().max(1) as f32;
             }
+
             std::thread::sleep(WAIT_FRAME_PAUSE);
         }
         panic!("the reach never arrived");

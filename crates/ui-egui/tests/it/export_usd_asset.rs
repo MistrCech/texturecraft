@@ -163,6 +163,7 @@ fn a_canceled_export_writes_no_asset() {
         if h.state().ui.export.job.is_none() {
             break;
         }
+
         h.run_steps(1);
     }
     assert!(dir.join("material_ball.usd").is_file());

@@ -1,4 +1,8 @@
 // Shared by live material compositing and projected stroke commit
+// rotation_flags.w: how the image's colors are read
+const STENCIL_SRGB: f32 = 1.0;
+const STENCIL_MASK: f32 = 2.0;
+
 struct StencilProjection {
     view_proj: mat4x4<f32>,
     center_half: vec4<f32>,
@@ -58,8 +62,14 @@ fn stencil_sample(image: texture_2d<f32>, placement: StencilProjection, position
         return vec4(0.0);
     }
 
+    // A mask stencil passes its stored gray times its alpha, like CPU `Stencil::mask_world`
+    if placement.rotation_flags.w == STENCIL_MASK {
+        let gray = dot(rgba.rgb, vec3(0.2126, 0.7152, 0.0722));
+        return vec4(rgba.rgb, clamp(gray * rgba.w, 0.0, 1.0));
+    }
+
     var color = rgba.rgb;
-    if placement.rotation_flags.w != 0.0 {
+    if placement.rotation_flags.w == STENCIL_SRGB {
         let srgb = clamp(color, vec3(0.0), vec3(1.0));
         color = select(pow((srgb + 0.055) / 1.055, vec3(2.4)), srgb / 12.92, srgb <= vec3(0.04045));
     }

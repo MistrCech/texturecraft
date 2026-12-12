@@ -26,10 +26,6 @@ impl CookedMap {
 
     pub fn decode(channel: Channel, bytes: Vec<u8>, size: [u32; 2], budget: &mut LinkMemoryBudget) -> Result<Self> {
         let texels = u64::from(size[0]) * u64::from(size[1]);
-        if texels > texturecraft_formats::MAX_RESOURCE_TEXELS {
-            return Err(EngineError::Other(format!("{} map exceeds the project resource limit", channel.id())));
-        }
-
         let encoded_bytes = bytes.capacity() as u64;
         let decoder_peak_bytes = Self::decoder_peak_bytes(texels);
         budget.check(encoded_bytes.saturating_add(decoder_peak_bytes))?;

@@ -211,6 +211,7 @@ fn wait_for_resolution(harness: &mut Harness<'_, TextureCraftApp>, texture_set: 
         if harness.state().session.doc.project.texture_sets[texture_set].resolution == resolution {
             return;
         }
+
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     panic!("texture set resize did not finish");

@@ -37,6 +37,7 @@ pub(crate) fn request_check(app: &mut TextureCraftApp, ctx: &egui::Context) {
         app.toast(crate::i18n::tr("TextureCraft Nightly is updated by ArtCraft Launcher."), false);
         return;
     }
+
     app.updates_rt.check_requested = true;
     ctx.request_repaint();
 }
@@ -57,6 +58,7 @@ pub(crate) fn tick(app: &mut TextureCraftApp, ctx: &egui::Context) {
     if !crate::os_window::stable_services_allowed() {
         return;
     }
+
     let rt = &mut app.updates_rt;
     if std::mem::take(&mut rt.check_requested) {
         rt.updater.check_now();

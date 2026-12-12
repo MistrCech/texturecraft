@@ -60,12 +60,13 @@ fn build(inp: &Inputs, rust: &DrippingRustParameters, seed: u32, block: (u32, u3
     let tile_texels = |x: u32, y: u32| block.0 as f32 * inp.block_scales.at(x, y);
 
     // The rust from the occlusion, broken up by the Dirt generator's grunge
+    let grid = inp.tile_grid();
     let grunge = WearParameters::defaults(GeneratorKind::Dirt);
     let rust_at = |texel: u32| {
         let (x, y) = (texel % width, texel / width);
         let occlusion = inp.baked.sample_working(BakedMap::AmbientOcclusion, x, y, (width, height), &inp.block_scales).map_or(1.0, |value| value[0]);
         let base = RUST_FLOOR + RUST_GAIN * (RUST_OCCLUSION - occlusion).max(0.0).powf(RUST_POWER);
-        let noise = grunge.map_or(0.0, |grunge| wear::grunge(GeneratorKind::Dirt, &grunge, seed, &texel_coords(inp, x, y)));
+        let noise = grunge.map_or(0.0, |grunge| wear::grunge(GeneratorKind::Dirt, &grunge, seed, &texel_coords(inp, grid, x, y)));
         base + GRUNGE_SPREAD * noise
     };
     let mut field: Vec<f32> = (0..width * height).into_par_iter().map(|texel| if gbuf.covered(texel as usize) { rust_at(texel) } else { 0.0 }).collect();

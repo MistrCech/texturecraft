@@ -45,7 +45,13 @@ fn main() {
         let Some(baked) = imported.baked.get(&ts) else { continue };
         let scene =
             SetScene { project: &imported.project, ts, mesh: &imported.mesh, pixels: &imported.pixels, baked, images: &images, graphs: &imported.graphs };
-        let Some((ours, gbuf)) = composite(&scene, &channels) else { continue };
+        let (ours, gbuf) = match composite(&scene, &channels) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("could not composite {}: {error}", set.name);
+                continue;
+            }
+        };
         for c in channels {
             let base = format!("{dir}/{}_{}", set.name, dump_id(c));
             let Ok(other) = image::open(format!("{base}_ours.png")) else { continue };

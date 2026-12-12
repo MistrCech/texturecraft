@@ -63,9 +63,6 @@ const RECORD_WORDS: usize = 5;
 const SLOT_WORDS: usize = 10;
 const SLOT_OPERATION: usize = 9;
 
-/// Layers of the micro map texture: two per generator (its curvature term, its occlusion factor)
-const MAX_MICRO_LAYERS: u32 = 256;
-
 /// How steeply the micro height tilts the normal it is turned into, per unit of Height Details
 /// Intensity (compose's `HEIGHT_NORMAL_STRENGTH`)
 const HEIGHT_NORMAL_STRENGTH: f32 = 5.9;
@@ -163,11 +160,8 @@ fn micro_record(generator: &Generator, inputs: &mut ProceduralInputs) -> Option<
     let plan = &mut inputs.micro;
     let index = match plan.requests.iter().position(|existing| *existing == request) {
         Some(index) => index,
+        // Each request takes two layers of the micro map array, which the device's limit bounds (`map_extent`)
         None => {
-            if (plan.requests.len() as u32 + 1) * 2 > MAX_MICRO_LAYERS {
-                return None;
-            }
-
             plan.requests.push(request.clone());
             plan.requests.len() - 1
         }
@@ -437,14 +431,15 @@ pub(super) fn compile_captures(
         return Err("Live paint with micro height anchors uses CPU compositing.");
     }
 
+    let end = *remaining;
     *remaining = remaining.checked_sub(anchors.len()).ok_or("The micro height captures exceed the whole-set pass budget.")?;
 
-    for anchor in anchors {
+    for (slot, anchor) in (*remaining..end).zip(anchors) {
         let captured = capture_project(project, ts, anchor)?;
-        let mut program = CompositeProgram::compile_with_capture_budget(&captured, pixels, ts, 0, None, None, None, remaining)?;
+        let mut program = CompositeProgram::compile_with_capture_budget(&captured, pixels, ts, (0, None), None, None, remaining)?;
         program.micro.capture = true;
         program.display_outputs |= display_bit(DisplayKind::Height);
-        plan.captures.push(MicroCapture { anchor, program: Box::new(program) });
+        plan.captures.push(MicroCapture { anchor, slot, program: Box::new(program) });
     }
     Ok(())
 }
@@ -526,24 +521,21 @@ pub(super) fn compose_captures(
 ) -> Result<Vec<(LayerId, wgpu::TextureView)>, String> {
     let mut heights = Vec::new();
     for capture in &program.micro.captures {
-        // Each display at its own texel size; the Height's words are the f32 height and nothing
-        let usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
-        let textures: Vec<wgpu::Texture> = DisplayKind::ALL
-            .iter()
-            .map(|&kind| {
-                let format = match (kind, kind.bytes_per_texel()) {
-                    (DisplayKind::Height, _) => wgpu::TextureFormat::Rg32Float,
-                    (_, 8) => wgpu::TextureFormat::Rg32Uint,
-                    _ => wgpu::TextureFormat::R32Uint,
-                };
-                texture(gpu.0, "tc_micro_capture", [size.0, size.1, 1], format, usage)
-            })
-            .collect();
-        let targets: Vec<&wgpu::Texture> = textures.iter().collect();
+        let height = texture(
+            gpu.0,
+            "tc_micro_capture",
+            [size.0, size.1, 1],
+            wgpu::TextureFormat::Rg32Float,
+            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
 
-        // A cache key of its own beside the set's, so the set's caches keep theirs
-        compositor.compose(gpu, &capture.program, (usize::MAX - ts, size, 0, None), &targets, &mut None, None)?;
-        let height = textures.get(DisplayKind::Height as usize).ok_or("The micro anchor height capture is missing.")?;
+        if compositor.active_capture_bytes > 0 {
+            compositor.active_capture_bytes += u64::from(height.width()) * u64::from(height.height()) * 8;
+        }
+
+        // Warm inputs can arrive on a later frame. A preceding capture must leave them intact on retry
+        let key = super::gpu_compositor::micro_input_key(ts, capture.slot);
+        compositor.compose(gpu, &capture.program, (key, size, 0, None), &[&height], &mut crate::mips_dirty::MipsDirty::Clean)?;
         heights.push((capture.anchor, height.create_view(&Default::default())));
     }
     Ok(heights)

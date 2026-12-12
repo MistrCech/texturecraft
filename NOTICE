@@ -29,6 +29,16 @@ Source: https://polyhaven.com/a/studio_small_09 (1K HDR, reduced to 512x256).
 Native autosave file identity checks use same-file (Unlicense OR MIT).
 Copyright (c) 2017 Andrew Gallant.
 
+Export filename comparison uses ICU4X Unicode normalization data (Unicode-3.0).
+Copyright © 2020–2024 Unicode, Inc. License: https://www.unicode.org/license.txt.
+Native export tests use tempfile (MIT OR Apache-2.0).
+Windows export directory handles use winx (Apache-2.0 WITH LLVM-exception).
+Native shader caching uses dirs (MIT OR Apache-2.0).
+Copyright (c) 2018-2019 dirs-rs contributors.
+
+Windows project loading uses cap-primitives (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT).
+Source: https://github.com/bytecodealliance/cap-std
+
 Native eyedropper components:
 - raw-window-handle — MIT OR Apache-2.0 OR Zlib. Copyright (c) 2019, 2020 Osspial.
 - winsafe — MIT. Copyright (c) 2019-present, Rodrigo Cesar de Freitas Dias.

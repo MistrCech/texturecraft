@@ -29,14 +29,14 @@
 //!     `&mut ProceduralInputs`; `place_cover` runs after every source kind (uniform and anchor
 //!     too), since the CPU's coverage applies to all of them.
 //!   - [`image_use`] picks the `ImageUse` that `source_operation` registers an image source with.
-//!   - `MaterialImages::register_decal(frame, sources, sampling)` gets the fill's sampling.
+//!   - `MaterialImages::register_decal(frame, alpha_images)` records the frame and its crop sources.
 //!   - Mip chains: `MaterialImages::atlas_images` returns an `AtlasMips` per colour image
 //!     (`ImageRes::mip_chain`, or `linear_mip_chain` for an sRGB colour read); the atlas uploads
 //!     the levels and `append_rgba` sets flag bit 9 and appends the level origins.
-//!   - Depth culling: `MaterialImages::set_surface(mesh)` runs in `set_surface_inputs` before
-//!     the atlas is built; build the grids there with `ProjectorDepth::build`/`build_copies` and
-//!     `grid()` (compose), return them from `raw_planes()` as exact-f32 `RawPlane`s, and read
-//!     their origins with `TileImageAtlas::append_raw`.
+//!   - Depth culling: `MaterialImages::set_surface` runs in `set_surface_inputs` before
+//!     the atlas is built. It shares plane identities across recompiles. On an atlas miss,
+//!     each plane uses the CPU grid setup and is packed for rasterization on the GPU
+//!     (`GpuProjectorDepth`), and reads their origins with `TileImageAtlas::append_raw`.
 //!   - P1 owns `gpu_tile_pattern.rs`'s atlas (`TileImageAtlas`, `AtlasMips`, `RawPlane`) from P0b on.
 //! - Band-wide values go in [`band_uniform`] (`params.packages[0]` in WGSL).
 //! - Keep [`uses_shader`] true for every program that needs the full WGSL file.
@@ -62,10 +62,12 @@ pub(crate) const LIBRARY_STILL_ON_CPU: &[&str] = &[];
 pub(super) const WGSL: &str = concat!(include_str!("shaders/composite_projection_shared.wgsl"), include_str!("shaders/composite_projection.wgsl"));
 /// The same functions without P1's code, for programs that do not use it. The shared constants
 /// stay: material_image.wgsl and composite_patterns.wgsl read them; only P1 reads images at a
-/// projected point.
+/// projected point. Without P1, fill_value reads a flagged fill's value at the texel's UV through
+/// its own `value` call.
 pub(super) const WGSL_STUB: &str = concat!(
     include_str!("shaders/composite_projection_shared.wgsl"),
-    "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return vec4(value(layer, uv, surface), 1.0); }\n"
+    "const PROJECTION_FILLS: bool = false;\n",
+    "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return vec4(0.0); }\n"
 );
 
 /// `procedural[3]` of a tri-planar projection
@@ -1246,7 +1248,7 @@ mod tests {
     }
 
     /// Depth culling, the default of new planar and warp fills, hides surfaces behind the one
-    /// nearest the projector through the CPU's own grid, read from the atlas's float planes:
+    /// nearest the projector through the CPU's grid rasterized on the GPU, read from the atlas's float planes:
     /// planar axes, hard and soft, turned, placed frames, warps and symmetry copies' own grids
     #[test]
     fn depth_culling_matches_the_cpu() {
@@ -1298,8 +1300,7 @@ mod tests {
         use texturecraft_compose::PixelStore;
         use texturecraft_core::{Channel, Decal, Fill, Layer, LayerKind, Project, Projection, Source, TextureSet};
 
-        use crate::gpu_composite::{CompositeProgram, register_decal};
-        use crate::gpu_image_source::MaterialImages;
+        use crate::gpu_composite::{CompositeProgram, ProceduralInputs, register_decal};
 
         let frame = Decal {
             center: [0.1, 0.0, 0.05],
@@ -1317,10 +1318,10 @@ mod tests {
             projection,
             ..Default::default()
         };
-        let mut materials = MaterialImages::default();
-        assert_eq!(register_decal(&fill(Projection::default()), &mut materials), Ok(None));
-        assert_eq!(register_decal(&fill(Projection::decal(frame)), &mut materials), Ok(Some(0)));
-        assert_eq!(register_decal(&fill(Projection::warp(frame)), &mut materials), Ok(Some(0)), "the same frame and image share a record");
+        let mut inputs = ProceduralInputs::new(64);
+        assert_eq!(register_decal(&fill(Projection::default()), &mut inputs), Ok(None));
+        assert_eq!(register_decal(&fill(Projection::decal(frame)), &mut inputs), Ok(Some(0)));
+        assert_eq!(register_decal(&fill(Projection::warp(frame)), &mut inputs), Ok(Some(0)), "the same frame and image share a record");
 
         let mut project = Project::new("Warp", "builtin:plane");
         project.texture_sets.push(TextureSet::new("Plane", 0, 64));
@@ -1368,6 +1369,16 @@ mod tests {
 
         assert_eq!(first.len(), CULLED_FILLS, "one grid per view");
         assert!(first.iter().zip(&second).all(|(before, after)| Arc::ptr_eq(&before.texels, &after.texels)), "the recompile rebuilt a grid");
+
+        let grid = first[0].raster.clone().unwrap();
+        assert!(grid.pack().is_ok());
+
+        drop(first);
+        drop(second);
+        drop(gbuf);
+        drop(mesh);
+
+        assert!(grid.pack().is_err(), "closing the scene retained the source geometry");
     }
 
     /// 64 radial copies of a small cropped planar fill read with Bilinear HQ cost the bands so

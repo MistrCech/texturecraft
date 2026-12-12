@@ -220,6 +220,54 @@ fn releasing_sets_drops_their_micro_maps() {
     assert!(handles.iter().all(|handle| handle.strong_count() == 0));
 }
 
+/// A GPU error while a brush stroke starts leaves no micro maps or curvature helper behind: an upload
+/// that failed would otherwise stay cached unfilled, and the next stroke would read it (every other
+/// cached input is freed the same way)
+#[test]
+fn a_failed_brush_start_drops_the_micro_maps() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = Project::new("Micro maps after a failed start", "builtin:plane");
+    project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+    let mut program = super::CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+    program.micro.requests.push(super::MicroRequest {
+        micro: MicroDetails::defaults(GeneratorKind::Curvature).unwrap(),
+        height: None,
+        normal: None,
+        curvature: true,
+        occlusion: false,
+    });
+    let mut compositor = super::GpuCompositor::new(&gpu.device);
+    let maps = super::MicroGpu::maps(&mut compositor.micro, (&gpu.device, &gpu.queue), (0, true), &program, (&compositor.default_baked, &[])).unwrap().unwrap();
+    let cached = Arc::downgrade(&maps);
+    drop(maps);
+    assert!(cached.strong_count() > 0, "the compositor caches the maps it built");
+
+    // The curvature helper a pickup composite builds on first use, whose buffer the failure may have hit
+    compositor.curvature.as_mut().unwrap().gpu = Some(crate::gpu_curvature::CurvatureGpu::new(&gpu.device));
+    *gpu.renderer.compositor_slot() = Some(compositor);
+
+    let mesh = Arc::new(primitives::plane(1.0, 1));
+    let input = crate::gpu_brush::BrushInput {
+        mesh: mesh.clone(),
+        bvh: Arc::new(texturecraft_geom::Bvh::new(&mesh)),
+        uv: Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, 64, 64)),
+        material: 0,
+        depth: None,
+        settings: texturecraft_paint::BrushSettings::default(),
+        alpha_image: None,
+        stencil: None,
+        limit: None,
+        clone: None,
+        smudge: None,
+    };
+    gpu.renderer.fail_next_gpu_attempts(1);
+
+    assert!(gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).is_err());
+    assert_eq!(cached.strong_count(), 0, "the failed start dropped the micro maps");
+    let compositor = gpu.renderer.compositor_slot().as_ref().unwrap();
+    assert!(compositor.curvature.as_ref().unwrap().gpu.is_none(), "the failed start dropped the curvature helper");
+}
+
 #[test]
 fn micro_map_binding_limits_decline_before_creating_the_layout() {
     let mut project = Project::new("Micro binding limits", "builtin:plane");
@@ -247,7 +295,7 @@ fn micro_map_binding_limits_decline_before_creating_the_layout() {
 }
 
 #[test]
-fn micro_map_budget_includes_the_metadata_row() {
+fn micro_map_size_includes_the_metadata_row() {
     let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor { required_limits: wgpu::Limits::default(), ..Default::default() });
     let placeholder = super::empty_maps(&device);
     let mut project = Project::new("Micro texture budget", "builtin:plane");
@@ -261,7 +309,8 @@ fn micro_map_budget_includes_the_metadata_row() {
         occlusion: false,
     };
     program.micro.requests = vec![request; 2];
-    const BAKE_SIDE: u32 = 4096;
+    // The default limits' largest side: the metadata row needs one more
+    const BAKE_SIDE: u32 = 8192;
     let mut maps = std::array::from_fn(|_| None);
     maps[2] = Some(Arc::new(texturecraft_compose::Texels::new(vec![0.0])));
     let mut heights = [0; super::super::SEPARATE_MAPS];
@@ -271,8 +320,8 @@ fn micro_map_budget_includes_the_metadata_row() {
 
     let result = super::MicroGpu::maps(&mut gpu, (&device, &queue), (0, true), &program, (&placeholder, &[]));
 
-    assert!(matches!(result, Err(error) if error.contains("map memory budget")));
-    assert!(gpu.is_none(), "an over-budget map also skips layout creation");
+    assert!(matches!(result, Err(error) if error.contains("texture dimensions")));
+    assert!(gpu.is_none(), "an oversized map also skips layout creation");
 }
 
 /// A micro height read from an anchor point matches the CPU: the anchor's height under the
@@ -367,6 +416,7 @@ fn a_live_brush_declines_gpu_micro_height_anchor_captures() {
         erase: false,
         alpha: alpha.create_view(&Default::default()),
         stencil: None,
+        carried: Default::default(),
     };
 
     let material = super::CompositeProgram::try_compile_with_brush(&project, &pixels, 0, None, Some(brush.clone()));
@@ -394,6 +444,144 @@ fn successive_micro_anchor_readers_limit_whole_set_captures() {
     let result = super::CompositeProgram::try_compile_region(&project, &pixels, 0, None);
 
     assert_eq!(result.err(), Some("The micro height captures exceed the whole-set pass budget."));
+}
+
+fn advance_warm_page(job: &crate::gpu_composite::MaterialCacheJob, mut step: impl FnMut()) {
+    // Bound idle retries independently of the time a cold driver spends compiling a step
+    const MAX_POLLS: usize = 12_000;
+    for _ in 0..MAX_POLLS {
+        step();
+        if job.state() != crate::gpu_composite::MaterialCacheState::Pending {
+            return;
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn warm_micro_anchor_readers_with_different_bake_inputs_finish_their_page() {
+    use crate::gpu_composite::{CompositeRegion, MaterialCacheJob, MaterialCacheState};
+
+    let Some(mut gpu) = headless() else { return };
+    let mut project = Project::new("Micro anchor upload", "builtin:plane");
+    project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+    for first in [true, false] {
+        let (height, anchor) = anchored_height(&mut project);
+        project.insert_layer(0, height, None, false).unwrap();
+        let mut reader = anchor_reader(&mut project, anchor);
+        if first {
+            let selection = texturecraft_core::ColorSelection::new(vec![[1.0; 3]], 0.1);
+            reader.mask.as_mut().unwrap().effects.push(Effect::new(project.alloc_id(), EffectKind::ColorSelection(selection)));
+        }
+        project.insert_layer(0, reader, None, false).unwrap();
+    }
+    let active = project.alloc_id();
+    project.insert_layer(0, Layer::new(active, "Active", LayerKind::Paint, &[Channel::BaseColor]), None, false).unwrap();
+
+    let mut program = super::CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+    let mesh = Arc::new(primitives::plane(1.0, 1));
+    let gbuf = Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, TILE, TILE));
+    let baked = BakedMaps {
+        resolution: TILE,
+        maps: BTreeMap::from([
+            (BakedMap::Id, Arc::new(vec![1.0; (TILE * TILE * 3) as usize].into())),
+            (BakedMap::Curvature, Arc::new(vec![0.5; (TILE * TILE) as usize].into())),
+        ]),
+    };
+    program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+    program.set_tile_images(&ImageStore::from([("height".into(), noise((TILE, TILE), 3))]));
+
+    let captures: Vec<_> = program.micro.captures.iter().map(|capture| capture.program.id_bake.is_some()).collect();
+
+    assert_eq!(captures, [false, true], "only the second anchored stack includes Color Selection");
+
+    program.cache_material_below(active, Arc::default(), 0, None);
+    assert!(program.has_material_below(), "the warmup fixture must schedule lower material");
+
+    let program = Arc::new(program);
+    let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [TILE, TILE]));
+    gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
+    advance_warm_page(&job, || gpu.renderer.warm_material_below(&gpu.device, &gpu.queue, 0, &program, &job));
+
+    assert_eq!(job.state(), MaterialCacheState::Ready, "the second reader's upload never finished");
+}
+
+/// A stack with a micro anchor capture under a blur keeps a stroke's paint tiles from frame to
+/// frame, and its background whole-set pre-pass resumes at the stripe where it yielded
+#[test]
+fn a_micro_anchor_stack_keeps_stroke_tiles_and_resumes_its_warm_pre_pass() {
+    use crate::gpu_composite::{CompositeRegion, GpuCompositor, MaterialCacheJob, MaterialCacheState, PRE_PASS_TEST_STRIPE_ROWS};
+    use crate::gpu_neighbourhood::WHOLE_SET_TEST_REACH;
+    let Some(mut gpu) = headless() else { return };
+    let size = 2 * TILE;
+    let color = Channel::BaseColor;
+    let mut project = Project::new("Micro anchor stroke", "builtin:plane");
+    project.texture_sets.push(TextureSet::new("Plane", 0, size));
+    let (height, anchor) = anchored_height(&mut project);
+    project.insert_layer(0, height, None, false).unwrap();
+    let reader = anchor_reader(&mut project, anchor);
+    project.insert_layer(0, reader, None, false).unwrap();
+    let blur = project.alloc_id();
+    let mut layer = Layer::new(blur, "Blur", LayerKind::Paint, &[color]);
+    layer.content_effects.push(Effect::new(project.alloc_id(), EffectKind::Filter(texturecraft_core::Filter::Blur { radius: 48.0, wrap: false })));
+    project.insert_layer(0, layer, None, false).unwrap();
+    let active = project.alloc_id();
+    project.insert_layer(0, Layer::new(active, "Active", LayerKind::Paint, &[color]), None, false).unwrap();
+    let mut pixels = PixelStore::default();
+    for y in 0..size {
+        for x in 0..size {
+            pixels.layer_mut(blur, color, (size, size)).set(x, y, &[(x * 400) as u16, (y * 400) as u16, 0, u16::MAX]);
+        }
+    }
+    pixels.layer_mut(active, color, (size, size)).set(10, 10, &[40_000, 0, 0, u16::MAX]);
+    let mesh = Arc::new(primitives::plane(1.0, 1));
+    let gbuf = Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, size, size));
+    let baked = BakedMaps { resolution: size, maps: BTreeMap::from([(BakedMap::Curvature, Arc::new(vec![0.5; (size * size) as usize].into()))]) };
+    let images = ImageStore::from([("height".into(), noise((size, size), 3))]);
+    let compile = |region| {
+        WHOLE_SET_TEST_REACH.set(Some(1));
+        let program = super::CompositeProgram::try_compile_region(&project, &pixels, 0, region);
+        WHOLE_SET_TEST_REACH.set(None);
+        let mut program = program.unwrap();
+        program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+        program.set_tile_images(&images);
+        assert!(program.micro.captures_anchors());
+        program
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+
+    let stroke = compile(Some(CompositeRegion::from_pixels([0, 0], [64, 64])));
+    gpu.renderer.set_texture_sets(device, queue, &[((size, size), 0)], 1);
+    gpu.renderer.composite_on_gpu(device, queue, 0, &stroke).unwrap();
+    let tiles = gpu.renderer.paint_tile_buffer().expect("a regional draw keeps its tiles");
+    gpu.renderer.composite_on_gpu(device, queue, 0, &stroke).unwrap();
+
+    assert_eq!(gpu.renderer.paint_tile_buffer(), Some(tiles), "the capture's own draws leave the stroke's tiles");
+
+    let mut program = compile(None);
+    program.cache_material_below(active, Arc::default(), 0, None);
+    assert!(program.has_material_below(), "the warmup fixture must schedule lower material");
+    let program = Arc::new(program);
+    let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [size, size]));
+    let mut compositor = GpuCompositor::new(device);
+    compositor.make_room(0);
+
+    // The blur's pair of paint tiles and the active layer's tile fill an upload; the stripes each read at least that much
+    compositor.paint_word_limit = Some(3 * 64 * 64 * 2 + 32);
+    PRE_PASS_TEST_STRIPE_ROWS.set(Some(32));
+
+    // The input uploads finish on a worker; the pre-pass then yields at each upload limit
+    advance_warm_page(&job, || {
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let step = compositor.prepare_material_below((device, queue), &program, (0, (size, size), 0), &job);
+        if let Err(error) = step {
+            assert_eq!(error, crate::gpu_composite::GPU_PIPELINES_PENDING);
+        }
+    });
+    PRE_PASS_TEST_STRIPE_ROWS.set(None);
+
+    assert_eq!(job.state(), MaterialCacheState::Ready, "each step starts the pre-pass over at its first stripe");
 }
 
 /// Micro height readers inside folders match the CPU (a sibling's anchor, the folder's own mask

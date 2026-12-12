@@ -712,6 +712,7 @@ fn failed_commands_leave_the_document_unchanged() {
         if spec.id == "project.sample" {
             continue; // slow (bakes); covered elsewhere
         }
+
         for p in &hostile {
             let mut s = session_at(MIN_RESOLUTION);
             for texture_set in &mut s.doc.project.texture_sets {
@@ -1081,6 +1082,173 @@ fn the_eraser_erases_only_through_the_stencils_gray() {
     assert_ne!(base_color_at(&session, WHITE_DAB_X), right_painted, "white stencil lets the eraser through");
 }
 
+#[path = "session/failing_readback.rs"]
+mod failing_readback;
+use failing_readback::FailingReadback;
+
+#[path = "session/failing_readback_stroke.rs"]
+mod failing_readback_stroke;
+use failing_readback_stroke::FailingReadbackStroke;
+
+#[path = "session/not_starting.rs"]
+mod not_starting;
+use not_starting::NotStarting;
+
+/// A device error at the GPU brush start fails the stroke; only a refusal paints on the CPU
+#[test]
+fn a_gpu_brush_start_error_fails_the_stroke_and_a_refusal_paints_on_the_cpu() {
+    use texturecraft_engine::gpu_failure::GpuFailure;
+
+    for failure in [GpuFailure::Device("The GPU reported an error in a test".into()), GpuFailure::Refused("adapter limits in a test".into())] {
+        let mut session = session_at(TEXTURE_SIZE);
+        execute(&mut session, "tool.paint", &Value::Null).unwrap();
+        execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
+        session.brush_device = Some(texturecraft_engine::brush_device::BrushBackend {
+            device: std::sync::Arc::new(NotStarting(failure.clone())),
+            surface: std::sync::Arc::downgrade(&session.caches[0].gbuf),
+        });
+        let before = session.doc.clone();
+        let history = session.history_labels();
+
+        let started = session.begin_stroke(Vec2::new(WHITE_DAB_X, DAB_Y), session.viewport, 1.0);
+
+        match failure {
+            GpuFailure::Device(_) => {
+                let error = started.unwrap_err().to_string();
+                assert!(error.contains("The GPU reported an error in a test"), "{error}");
+                assert!(!session.stroke_active(), "no CPU stroke stands in for the GPU");
+                assert!(same_document(&session.doc, &before));
+                assert_eq!(session.history_labels(), history);
+            }
+            GpuFailure::Refused(_) => {
+                started.unwrap();
+                assert!(session.device_stroke().is_none());
+                session.end_stroke().unwrap();
+                assert!(!same_document(&session.doc, &before), "a refused GPU brush paints on the CPU");
+            }
+        }
+    }
+}
+
+/// A failed GPU stroke or stencil readback fails the stroke: the CPU does not repaint it
+#[test]
+fn a_failed_gpu_brush_readback_is_returned_not_painted_on_the_cpu() {
+    for (tool, alpha) in [("tool.paint", true), ("tool.projection", false)] {
+        let mut session = session_at(TEXTURE_SIZE);
+        let name = half_black_stencil(&mut session);
+        execute(&mut session, tool, &Value::Null).unwrap();
+        if !alpha {
+            execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+        }
+        execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
+        session.brush_device = Some(texturecraft_engine::brush_device::BrushBackend {
+            device: std::sync::Arc::new(FailingReadback { alpha, allow_first_projection: false }),
+            surface: std::sync::Arc::downgrade(&session.caches[0].gbuf),
+        });
+        let before = session.doc.clone();
+        let history = session.history_labels();
+
+        session.begin_stroke(Vec2::new(WHITE_DAB_X, DAB_Y), session.viewport, 1.0).unwrap();
+        session.continue_stroke(Vec2::new(WHITE_DAB_X + 10.0, DAB_Y), 1.0);
+        assert!(session.device_stroke().is_some(), "{tool}: the stroke runs on the device");
+        let error = session.end_stroke().unwrap_err().to_string();
+
+        assert!(error.contains("The GPU reported an error in a test"), "{tool}: {error}");
+        assert!(same_document(&session.doc, &before), "{tool}: the document keeps no paint");
+        assert_eq!(session.history_labels(), history, "{tool}");
+        assert!(!session.stroke_active());
+    }
+}
+
+#[test]
+fn a_failed_mask_stroke_preserves_an_intervening_rename_without_keeping_its_mask() {
+    let mut session = session();
+    execute(&mut session, "layer.add.fill", &json!({"color": "#FF0000"})).unwrap();
+    let layer = session.selected_layer_id().unwrap();
+    let original_name = session.doc.project.layers[&layer].name.clone();
+    session.target = texturecraft_engine::StackTarget::Mask;
+    session.brush_device = Some(texturecraft_engine::brush_device::BrushBackend {
+        device: std::sync::Arc::new(FailingReadback { alpha: true, allow_first_projection: false }),
+        surface: std::sync::Arc::downgrade(&session.caches[0].gbuf),
+    });
+
+    session.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+    assert!(session.doc.project.layers[&layer].mask.is_some());
+    execute(&mut session, "layer.rename", &json!({"name": "Renamed during stroke"})).unwrap();
+    let error = session.end_stroke().unwrap_err().to_string();
+
+    assert!(error.contains("The GPU reported an error in a test"), "{error}");
+    assert_eq!(session.doc.project.layers[&layer].name, "Renamed during stroke");
+    assert!(session.doc.project.layers[&layer].mask.is_none(), "the failed stroke must not hide the layer");
+    session.undo().unwrap();
+    assert_eq!(session.doc.project.layers[&layer].name, original_name);
+    assert!(session.doc.project.layers[&layer].mask.is_none(), "undoing the rename must not resurrect the mask");
+    session.redo().unwrap();
+    assert_eq!(session.doc.project.layers[&layer].name, "Renamed during stroke");
+    assert!(session.doc.project.layers[&layer].mask.is_none());
+}
+
+#[test]
+fn failed_readback_preserves_independent_paint_on_the_same_layer() {
+    for (size, allow_first_projection) in [(256, false), (1024, true)] {
+        let mut session = session_at(size);
+        execute(&mut session, "layer.add.paint", &Value::Null).unwrap();
+        let layer = session.selected_layer_id().unwrap();
+        let alpha = !allow_first_projection;
+        if !alpha {
+            let name = half_black_stencil(&mut session);
+            execute(&mut session, "tool.projection", &Value::Null).unwrap();
+            execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+        }
+
+        session.brush_device = Some(texturecraft_engine::brush_device::BrushBackend {
+            device: std::sync::Arc::new(FailingReadback { alpha, allow_first_projection }),
+            surface: std::sync::Arc::downgrade(&session.caches[0].gbuf),
+        });
+        session.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+        session
+            .edit("Independent paint", |session| {
+                session.doc.pixels.layer_mut(layer, Channel::BaseColor, (size, size)).set(3, 4, &[0, u16::MAX, 0, u16::MAX]);
+                Ok(())
+            })
+            .unwrap();
+        let edited = session.doc.clone();
+        let history = session.history_labels();
+
+        let error = session.end_stroke().unwrap_err().to_string();
+
+        assert!(error.contains(if alpha { "The GPU reported an error in a test" } else { "GPU stencil readback failed" }), "{error}");
+        assert!(same_document(&session.doc, &edited), "the failed stroke must preserve the independent paint at {size}");
+        assert_eq!(session.history_labels(), history);
+        session.undo().unwrap();
+        assert!(!same_document(&session.doc, &edited));
+        session.redo().unwrap();
+        assert!(same_document(&session.doc, &edited));
+    }
+}
+
+/// A whole 2D stroke uses the device's stencil readback when committing
+#[test]
+fn a_whole_uv_stroke_reads_its_stencil_from_the_device() {
+    let mut session = session_at(TEXTURE_SIZE);
+    let name = half_black_stencil(&mut session);
+    execute(&mut session, "tool.projection", &Value::Null).unwrap();
+    execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+    execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
+    session.brush_device = Some(texturecraft_engine::brush_device::BrushBackend {
+        device: std::sync::Arc::new(FailingReadback { alpha: false, allow_first_projection: false }),
+        surface: std::sync::Arc::downgrade(&session.caches[0].gbuf),
+    });
+    let before = session.doc.clone();
+    let history = session.history_labels();
+
+    let error = session.stroke_uv_points(&[Vec2::new(0.4, 0.5), Vec2::new(0.6, 0.5)]).unwrap_err().to_string();
+
+    assert!(error.contains("GPU stencil readback failed"), "{error}");
+    assert!(same_document(&session.doc, &before), "the document keeps no paint");
+    assert_eq!(session.history_labels(), history);
+}
+
 #[test]
 fn a_mask_stroke_shows_through_the_stencil_while_painting_as_it_commits() {
     let mut session = session_at(TEXTURE_SIZE);
@@ -1156,6 +1324,39 @@ fn smart_materials_save_and_load_with_pixels() {
     assert_eq!(walked, 1 + (before - 1), "the folder and its children arrive");
     assert!(s.add_smart_material_bytes(b"junk").is_err());
     s.doc.project.validate().unwrap();
+}
+
+/// A solo project can spend the whole frame preparing its view before any committed tile runs.
+#[test]
+fn soloed_commit_makes_progress_even_when_setup_exhausts_each_frame() {
+    use texturecraft_engine::geom::glam::Vec2;
+
+    let mut s = Session::new_project("solo", primitives::plane(2.0, 1), "builtin:plane", None, 2048).unwrap();
+    execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
+    execute(&mut s, "view.solo", &Value::Null).unwrap();
+    s.update();
+    s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+    s.update();
+    s.end_stroke().unwrap();
+    let tick = std::cell::Cell::new(0.0);
+    let mut editing = false;
+    assert!(s.caches[0].settle.len() > 1);
+    while !s.caches[0].settle.is_empty() {
+        let before = s.caches[0].settle.len();
+        if editing {
+            s.caches[0].dirty.insert((0, 0));
+        }
+        editing = !editing;
+        s.update_for(5.0, || {
+            tick.set(tick.get() + 10.0);
+            tick.get()
+        });
+        assert!(s.caches[0].settle.len() < before);
+    }
+    let settled = s.caches[0].composite.clone();
+    s.caches[0].invalidate_all();
+    s.update();
+    assert_eq!(settled, s.caches[0].composite);
 }
 
 /// Strokes drawn frame by frame (paint, erase, a mask) commit their staged tiles, which then
@@ -1295,7 +1496,7 @@ fn synchronizing_a_saved_channel_order_preserves_the_composite() {
     reopened.update();
     reopened.caches[0].upload.clear();
 
-    reopened.sync_caches();
+    reopened.sync_caches().unwrap();
 
     assert!(reopened.caches[0].dirty.is_empty(), "the unchanged set should keep its composited tiles");
     assert!(reopened.caches[0].upload.is_empty(), "the unchanged set should require no uploads");
@@ -1767,6 +1968,35 @@ fn a_budgeted_slice_composites_the_brush_then_the_visible_uv_before_the_backlog(
 }
 
 #[test]
+fn parked_bands_stay_while_the_cache_ledger_has_them_counted() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use texturecraft_engine::compose::cache_budget::{CacheLedger, Memory};
+
+    let available = Arc::new(AtomicU64::new(u64::MAX / 2));
+    let reading = available.clone();
+    let ledger = CacheLedger::new(Box::new(move || Memory { total: u64::MAX, available: reading.load(Ordering::Relaxed) }));
+    let mut s = Session::new_project("bands", primitives::crate_scene(), "builtin:crate", None, 128).unwrap();
+    for cache in &mut s.caches {
+        cache.below.count_in(ledger.clone());
+    }
+    execute(&mut s, "textureSet.select", &json!({"ts":0})).unwrap();
+    execute(&mut s, "layer.add.fill", &json!({"color":[0.1,0.3,0.7]})).unwrap();
+    execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
+    s.update();
+    execute(&mut s, "textureSet.select", &json!({"ts":1})).unwrap();
+    s.update();
+    let parked = s.caches[0].below.bytes();
+    assert!(parked > 0);
+
+    // The caches already hold the parked bands: no more room is not too little room
+    available.store(ledger.held_bytes() as u64, Ordering::Relaxed);
+    s.update();
+
+    assert_eq!(s.caches[0].below.bytes(), parked, "the parked bands fit in what the ledger counts");
+}
+
+#[test]
 fn switching_materials_reuses_idle_bands_within_the_active_budget() {
     let mut s = Session::new_project("bands", primitives::crate_scene(), "builtin:crate", None, 128).unwrap();
     let source = s.selected[&1];
@@ -1787,7 +2017,7 @@ fn switching_materials_reuses_idle_bands_within_the_active_budget() {
     assert_eq!(s.caches[0].below.bytes(), bytes);
 
     // The dependent instance shares the budget with the active and parked sets
-    s.caches[1].below.budget = bytes + s.caches[1].below.bytes();
+    s.caches[1].below.budget = Some(bytes + s.caches[1].below.bytes());
     s.caches[2].invalidate_all();
     select(&mut s, 1);
     assert!(s.caches[2].below.bytes() > 0);
@@ -1918,7 +2148,7 @@ fn interleaved_sessions_render_depth_from_their_own_mesh() {
 #[test]
 fn a_full_history_still_counts_each_new_step() {
     let mut session = session();
-    for _ in 0..texturecraft_engine::session::MAX_HISTORY {
+    for _ in 0..texturecraft_engine::history_limit::DEFAULT_HISTORY_STEPS as usize {
         execute(&mut session, "tool.stroke", &json!({"points": [[180, 200], [220, 200]]})).unwrap();
     }
     let (labels, added) = (session.history_labels(), session.steps_added());

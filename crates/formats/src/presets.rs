@@ -344,6 +344,7 @@ pub fn preset_from_json(json: &str) -> Result<ExportPreset> {
     if json.len() > MAX_PRESET_JSON {
         return Err(FormatError::TooLarge("export preset JSON over 1 MiB".into()));
     }
+
     let p: ExportPreset = serde_json::from_str(json).map_err(|e| crate::malformed("export preset", e))?;
     p.validate()?;
     Ok(p)

@@ -29,8 +29,15 @@ fn swatches_are_added_saved_with_the_project_removed_and_undone() {
 
     assert!(execute(&mut s, "swatch.add", &json!({})).is_err(), "a colour is required");
     assert!(execute(&mut s, "swatch.remove", &json!({"index": 2})).is_err(), "no such swatch");
-    while s.doc.project.swatches.len() < texturecraft_core::MAX_SWATCHES {
+}
+
+#[test]
+fn a_project_keeps_as_many_swatches_as_the_user_adds() {
+    let mut s = session();
+    // well past the 64 swatches an earlier version allowed
+    let wanted = 100;
+    for _ in 0..wanted {
         execute(&mut s, "swatch.add", &json!({"color": "#336699"})).unwrap();
     }
-    assert!(execute(&mut s, "swatch.add", &json!({"color": "#336699"})).is_err(), "the list is capped");
+    assert_eq!(s.doc.project.swatches.len(), wanted, "the list is not capped");
 }

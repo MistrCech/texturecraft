@@ -4,6 +4,9 @@ const BEGIN_GROUP: u32 = 200u;
 const END_GROUP: u32 = 201u;
 const DISPLAY_CHANNELS: u32 = 21u;
 const PASSTHROUGH_GROUP: u32 = 0xffffffffu;
+// A BEGIN_GROUP's ids.w bit beside its END_GROUP's operation: a flatten probe draws the folder
+// whole, its mask counting as 1 (OPEN_GROUP in gpu_composite_groups.rs)
+const OPEN_GROUP: u32 = 0x80000000u;
 
 struct MaterialValues {
     base: vec3<f32>,

@@ -5,8 +5,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[lints]
-workspace = true
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: only
+# `src/pipeline_cache.rs` opts in with `#[allow(unsafe_code)]` (wgpu's pipeline cache constructor
+# is unsafe), and its one `unsafe` block carries a `// SAFETY:` comment.
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+needless_range_loop = "allow"
+field_reassign_with_default = "allow"
 
 [features]
 # Other crates' tests: `Headless::for_tests` shares one device and its compiled pipelines per
@@ -29,7 +39,9 @@ serde = { workspace = true }
 craft-material-graph-wgpu = { workspace = true }
 texturecraft-bake = { workspace = true }
 texturecraft-paint = { workspace = true }
+dirs = "7"
 pollster = "0.4"
+tempfile = "3"
 
 # The browser's WebGPU resolves error scopes later: their results are awaited on the page.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

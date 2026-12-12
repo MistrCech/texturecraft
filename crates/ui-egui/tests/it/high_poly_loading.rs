@@ -100,7 +100,7 @@ fn a_high_poly_that_finishes_after_the_list_changed_joins_the_list_as_it_is() {
 
     session.add_high_poly_bytes("part.obj", TRIANGLE_OBJ.as_bytes().to_vec()).unwrap();
 
-    assert_eq!(session.apply_high_poly_load(load), "2_part.obj", "the name is made unique against the list of now");
+    assert_eq!(session.apply_high_poly_load(load).unwrap(), "2_part.obj", "the name is made unique against the list of now");
     assert_eq!(session.doc.bake_meshes.merged_high().unwrap().mesh.triangle_count(), 2, "both meshes bake");
 }
 

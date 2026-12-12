@@ -1,4 +1,6 @@
-use super::{IntoParallelRefIterator, ParallelIterator};
+use rayon::prelude::*;
+
+use crate::gpu_memory::upload_budget::UploadBudget;
 
 #[derive(Clone, Copy)]
 pub(super) enum RgbaEncoding {
@@ -10,18 +12,28 @@ pub(super) enum RgbaEncoding {
 }
 
 impl RgbaEncoding {
-    pub(super) fn for_texels(rgba: &[[f32; 4]]) -> Self {
+    pub(super) fn for_texels(rgba: &[[f32; 4]], budget: Option<&UploadBudget>) -> Result<Self, String> {
+        // Check for a changed owner every 64 KiB, including inside either parallel scan
+        const TEXELS_PER_CHUNK: usize = (64 << 10) / size_of::<[f32; 4]>();
         let exact = |v: f32, scale: f32| {
             let integer = (v * scale).round();
             integer >= 0.0 && integer <= scale && (v == integer / scale || v == integer * (1.0 / scale))
         };
-        if rgba.par_iter().all(|pixel| pixel.iter().all(|&v| exact(v, 255.0))) {
+        let fits = |scale| {
+            rgba.par_chunks(TEXELS_PER_CHUNK)
+                .all(|chunk| !budget.is_some_and(UploadBudget::is_cancelled) && chunk.iter().all(|pixel| pixel.iter().all(|&v| exact(v, scale))))
+        };
+        let encoding = if fits(255.0) {
             Self::Bytes
-        } else if rgba.par_iter().all(|pixel| pixel.iter().all(|&v| exact(v, 65535.0))) {
+        } else if fits(65535.0) {
             Self::Shorts
         } else {
             Self::Floats
+        };
+        if let Some(budget) = budget {
+            budget.check()?;
         }
+        Ok(encoding)
     }
 
     pub(super) fn planes(self) -> usize {

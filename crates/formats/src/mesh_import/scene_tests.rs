@@ -327,7 +327,7 @@ fn fbx_vertex_colors_reach_the_mesh_and_high_polys() {
 
 /// [`scene`] with a diffuse color on Red and an embedded diffuse texture on Blue.
 #[test]
-fn fbx_camera_models_are_capped_during_import() {
+fn fbx_camera_models_are_not_capped_during_import() {
     let mut nodes = scene(false);
     let objects = nodes.iter_mut().find(|node| node.name == "Objects").unwrap();
     for id in 100..199 {
@@ -335,7 +335,7 @@ fn fbx_camera_models_are_capped_during_import() {
     }
 
     let raw = fbx::read(&binary_fbx(&nodes, 7500, true)).unwrap();
-    assert_eq!(raw.cameras.len(), MAX_CAMERAS);
+    assert!(raw.cameras.len() > 64, "more cameras than the 64 an import once kept: {}", raw.cameras.len());
 }
 
 fn textured_scene(png: &[u8]) -> Vec<N> {
@@ -705,6 +705,7 @@ fn random_scene_corruptions(selected_fixture: usize) {
             if fixture != selected_fixture {
                 continue;
             }
+
             if let Err(e) = import_mesh_bytes(name, &b) {
                 assert!(!e.to_string().contains("parser failed"), "{name}: a parser panicked");
             }

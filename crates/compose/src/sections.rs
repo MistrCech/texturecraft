@@ -106,6 +106,7 @@ fn contrasted(value: f32, contrast: f32) -> f32 {
     if 2.0 * half_range < GeneratorGlobal::MIN_RANGE {
         return if value > 0.5 + FULL_CONTRAST_STEP_OFFSET { 1.0 } else { 0.0 };
     }
+
     ((value - (0.5 - half_range)) / (2.0 * half_range)).clamp(0.0, 1.0)
 }
 

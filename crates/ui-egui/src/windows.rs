@@ -111,6 +111,12 @@ pub(crate) fn ask_to_save(app: &mut TextureCraftApp, then: crate::state::Unsaved
 /// brings the window back so it can be answered. A close nothing holds open goes ahead through the platform's own
 /// quit.
 pub(crate) fn close_requested(app: &mut TextureCraftApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.paint_release.pending() {
+        app.quit_after_stroke = Some(app.session.project_id);
+        return true;
+    }
+
     // An open stroke may contain unsaved changes
     if app.session.stroke_active()
         && let Err(error) = app.session.end_stroke()
@@ -784,6 +790,7 @@ pub fn open_path(app: &mut TextureCraftApp, path: &str) {
         crate::import_ui::ask(app, texturecraft_engine::import_cmds::ImportTask::path(path));
         return;
     }
+
     if app.run("file.open", json!({"path": path})).is_some() {
         remember(app, path);
         app.ui.mode = Mode::Painting;

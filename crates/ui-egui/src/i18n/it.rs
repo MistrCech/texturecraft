@@ -617,7 +617,7 @@ pub const TABLE: &[(&str, &str)] = &[
         "I valori parziali della maschera seguono l'altezza del livello: le parti alte appaiono per prime",
     ),
     ("Passthrough", "Pass-through"),
-    ("Paste as instance", "Incolla come istanza"),
+    ("Paste layer as instance", "Incolla come istanza"),
     ("Paste effect", "Incolla effetto"),
     ("Paste layer(s)", "Incolla livello/i"),
     ("Path", "Tracciato"),

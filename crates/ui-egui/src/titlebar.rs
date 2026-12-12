@@ -142,6 +142,7 @@ pub fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
         });
         return;
     }
+
     egui::Panel::top("menu_bar").show_separator_line(false).frame(egui::Frame::NONE.fill(tk.chrome)).show(ui, |ui| {
         let bar = craft_ui::shell::TitleBar::new()
             .show(ui, |ui, _| {
@@ -214,6 +215,7 @@ fn resize_zones(ui: &mut Ui) {
     if maximized(&ctx) || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
         return;
     }
+
     let w = ctx.content_rect();
     let zui = ui.new_child(egui::UiBuilder::new().layer_id(LayerId::new(Order::Foreground, Id::unique("titlebar_resize"))).max_rect(w));
     for (i, (r, dir, cursor)) in zones(w).into_iter().enumerate() {

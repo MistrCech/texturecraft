@@ -129,7 +129,7 @@ impl ShelfPreview {
             | ShelfPreview::Curvature { .. }
             | ShelfPreview::GeneratorSet { .. }
             | ShelfPreview::SmartMaterial(_) => None,
-            ShelfPreview::Filter(id) => Some(sphere_image(size, &preview::filter(id, size)?)),
+            ShelfPreview::Filter(id) => filter_image(id, size, crate::preview_device::current().as_deref(), None),
             ShelfPreview::Procedural(kind) => Some(procedural_image(*kind, size)),
             ShelfPreview::Alpha(alpha) => Some(alpha_image(alpha, size)),
             ShelfPreview::Brush(preset) => Some(stroke_preview(&preset.applied(&BrushSettings::default()), size, None)),
@@ -143,6 +143,24 @@ impl ShelfPreview {
             }
             ShelfPreview::Image(_, image) => Some(image_preview(image, size)),
             ShelfPreview::Environment(name) => Some(environment_image(name, size)),
+        }
+    }
+}
+
+pub(crate) fn filter_image(
+    id: &str,
+    size: usize,
+    device: Option<&dyn texturecraft_engine::composite_device::CompositeDevice>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<ColorImage> {
+    match preview::filter_with_cancel(id, size, device, cancel) {
+        Ok(samples) => Some(sphere_image(size, &samples?)),
+        Err(error) => {
+            if !cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                crate::preview_device::report_error(id, &error);
+            }
+
+            None
         }
     }
 }
@@ -258,7 +276,7 @@ mod tests {
             samples.iter().flatten().all(|sample| sample.base.into_iter().chain([sample.metallic, sample.roughness, sample.height]).all(f32::is_finite))
         };
         assert!(finite(preview::material(MATERIALS[0].id, BIG_PX).unwrap_or_default()));
-        assert!(finite(preview::filter(FILTERS[0].id, BIG_PX).unwrap_or_default()));
+        assert!(finite(preview::filter(FILTERS[0].id, BIG_PX, None).unwrap().unwrap_or_default()));
         assert!(ShelfPreview::SmartMask("edges_sharp").image(BIG_PX).is_none(), "smart masks need the baked orb");
         assert!(ShelfPreview::SmartMaterial("steel_painted_worn").image(BIG_PX).is_none(), "smart materials need the baked orb");
     }

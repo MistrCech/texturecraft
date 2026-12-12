@@ -1,14 +1,11 @@
 //! Reading files out of a zip archive held in memory (a downloaded texture pack).
 //!
 //! Entry names are only labels here, never joined to a path. Declared sizes can lie, so every
-//! read goes through a limit; the number of entries listed is capped.
+//! read goes through a limit.
 
 mod zip_files;
 
 pub use zip_files::ZipFiles;
-
-/// Maximum number of archive entries indexed for a texture pack.
-pub const MAX_ENTRIES: u64 = 4096;
 
 #[cfg(test)]
 mod tests {
@@ -37,14 +34,15 @@ mod tests {
     }
 
     #[test]
-    fn excessive_entry_count_is_rejected_before_indexing() {
+    fn entry_count_is_not_capped() {
+        // Above the 4096 entries a texture pack once allowed
         let names: Vec<String> = (0..4097).map(|index| format!("{index}.png")).collect();
         let entries: Vec<(&str, &[u8])> = names.iter().map(|name| (name.as_str(), b"".as_slice())).collect();
         let bytes = make(&entries);
 
-        let result = ZipFiles::open(bytes);
+        let mut archive = ZipFiles::open(bytes).unwrap();
 
-        assert!(matches!(result, Err(crate::FormatError::TooLarge(_))));
+        assert_eq!(archive.list(usize::MAX).len(), names.len());
     }
 
     #[test]

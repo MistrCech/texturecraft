@@ -5,12 +5,12 @@
 use glam::{Vec2, Vec3, Vec4};
 use rayon::prelude::*;
 
-use crate::Mesh;
+use crate::{GeomError, Mesh};
 
 /// Texel not covered by any triangle.
 pub const NO_TRI: u32 = u32::MAX;
 
-const BAND: u32 = 32;
+const BAND_ROWS: u32 = 32;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UvGBuffer {
@@ -22,6 +22,8 @@ pub struct UvGBuffer {
     pub bary: Vec<[f32; 2]>,
     /// Covers past the first on texels where any cover has the texel center strictly inside (overlapping UVs; an edge two neighbours share is no overlap)
     pub overlaps: u32,
+    /// Whether a painted texel can refer to distinct surfaces, including disconnected edges.
+    pub shared_surfaces: bool,
 }
 
 /// Interpolated surface attributes at a texel.
@@ -47,48 +49,87 @@ const MIN_DOUBLE_AREA: f32 = 1e-12;
 /// How far outside a triangle (as a share of its double area) a texel center may sit and still count as covered, so shared edges leave no gaps
 const EDGE_TOLERANCE: f32 = 1e-6;
 
+fn filled_vec<T: Clone>(value: T, count: usize) -> Result<Vec<T>, std::collections::TryReserveError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(count)?;
+    values.resize(count, value);
+
+    Ok(values)
+}
+
 impl UvGBuffer {
-    /// Rasterize the triangles of material `material` at `width × height`
+    /// Rasterize the triangles of material `material` at `width × height`. Fixed small sizes only:
+    /// a size the user chooses goes through [`UvGBuffer::try_new`], which reports a lack of memory
     pub fn new(mesh: &Mesh, material: usize, width: u32, height: u32) -> UvGBuffer {
+        Self::try_new(mesh, material, width, height).unwrap_or_else(|_| {
+            let texels = (width.max(1) as usize).saturating_mul(height.max(1) as usize);
+            std::alloc::handle_alloc_error(std::alloc::Layout::array::<[f32; 2]>(texels).unwrap_or(std::alloc::Layout::new::<Self>()))
+        })
+    }
+
+    /// [`UvGBuffer::new`] that fails with [`GeomError::OutOfMemory`] instead of aborting when the
+    /// texel buffers do not fit in memory
+    pub fn try_new(mesh: &Mesh, material: usize, width: u32, height: u32) -> crate::Result<UvGBuffer> {
         let (width, height) = (width.max(1), height.max(1));
+        let out_of_memory = || GeomError::OutOfMemory { width, height };
+
+        // The byte count is checked by `try_reserve_exact`; the texel count must not wrap (32-bit usize)
+        let texel_count = (width as usize).checked_mul(height as usize).ok_or_else(out_of_memory)?;
+        let tri = filled_vec(NO_TRI, texel_count).map_err(|_| out_of_memory())?;
+        let bary = filled_vec([0.0f32; 2], texel_count).map_err(|_| out_of_memory())?;
+
+        Self::rasterize(mesh, material, width, height, tri, bary).map_err(|_| out_of_memory())
+    }
+
+    /// Rasterize into cleared triangle and barycentric buffers, returning working allocation failures to the caller.
+    fn rasterize(
+        mesh: &Mesh,
+        material: usize,
+        width: u32,
+        height: u32,
+        mut tri: Vec<u32>,
+        mut bary: Vec<[f32; 2]>,
+    ) -> Result<UvGBuffer, std::collections::TryReserveError> {
         let size = Vec2::new(width as f32, height as f32);
-        let corner_uvs = |triangle: usize| {
-            let [first, second, third] = mesh.tri(triangle)?;
-            Some([*mesh.uvs.get(first)?, *mesh.uvs.get(second)?, *mesh.uvs.get(third)?])
-        };
+        let corner_uvs = |[first, second, third]: [usize; 3]| Some([*mesh.uvs.get(first)?, *mesh.uvs.get(second)?, *mesh.uvs.get(third)?]);
 
         // Sort triangles into bands of rows so each band rasterizes on its own thread
-        let mut bands: Vec<Vec<u32>> = vec![Vec::new(); height.div_ceil(BAND) as usize];
+        let mut bands = filled_vec(Vec::new(), height.div_ceil(BAND_ROWS) as usize)?;
         for triangle in mesh.triangles_of(material) {
-            let Some(uvs) = corner_uvs(triangle) else { continue };
+            let Some(uvs) = mesh.tri(triangle).and_then(corner_uvs) else { continue };
             let top = (uvs.iter().map(|uv| uv.y).fold(f32::INFINITY, f32::min) * size.y).floor().max(0.0) as i64;
             let bottom = (uvs.iter().map(|uv| uv.y).fold(f32::NEG_INFINITY, f32::max) * size.y).ceil().min(size.y) as i64;
             if bottom <= top || !uvs.iter().all(|uv| uv.is_finite()) {
                 continue;
             }
 
-            let (first_band, last_band) = ((top / BAND as i64) as usize, ((bottom - 1).max(0) / BAND as i64) as usize);
+            let (first_band, last_band) = ((top / BAND_ROWS as i64) as usize, ((bottom - 1).max(0) / BAND_ROWS as i64) as usize);
             for band in bands.iter_mut().take(last_band + 1).skip(first_band) {
+                band.try_reserve(1)?;
                 band.push(triangle as u32);
             }
         }
 
-        let texel_count = width as usize * height as usize;
-        let mut tri = vec![NO_TRI; texel_count];
-        let mut bary = vec![[0.0f32; 2]; texel_count];
-        let band_texels = (BAND * width) as usize;
-        let overlaps: u32 = tri
+        let band_texels = height.min(BAND_ROWS) as usize * width as usize;
+        let (overlaps, shared_surfaces) = tri
             .par_chunks_mut(band_texels)
             .zip(bary.par_chunks_mut(band_texels))
+            .zip(bands.par_iter())
             .enumerate()
-            .map(|(band_index, (band_tri, band_bary))| {
+            .map(|(band_index, ((band_tri, band_bary), triangles))| -> Result<_, std::collections::TryReserveError> {
+                if triangles.is_empty() {
+                    return Ok((0, false));
+                }
+
                 // Keep cover counts and strict interiors independent of triangle order
-                let mut covers = vec![0u32; band_tri.len()];
-                let mut strict_cover = vec![false; band_tri.len()];
-                let first_row = band_index as u32 * BAND;
-                let band_rows = (band_tri.len() as u32) / width;
-                for &triangle in bands.get(band_index).map(Vec::as_slice).unwrap_or(&[]) {
-                    let Some(uvs) = corner_uvs(triangle as usize) else { continue };
+                let mut covers = filled_vec(0u32, band_tri.len())?;
+                let mut shared_surfaces = false;
+                let mut strict_cover = filled_vec(false, band_tri.len())?;
+                let first_row = band_index as u32 * BAND_ROWS;
+                let band_rows = (band_tri.len() / width as usize) as u32;
+                for &triangle in triangles {
+                    let Some(vertices) = mesh.tri(triangle as usize) else { continue };
+                    let Some(uvs) = corner_uvs(vertices) else { continue };
                     let [a, b, c] = uvs.map(|uv| uv * size);
                     let double_area = edge(a, b, c);
                     if double_area.abs() < MIN_DOUBLE_AREA {
@@ -109,27 +150,41 @@ impl UvGBuffer {
                                 continue;
                             }
 
-                            let index = ((y - first_row) * width + x) as usize;
+                            let index = (y - first_row) as usize * width as usize + x as usize;
                             let (Some(slot), Some(slot_bary), Some(cover_count), Some(strict)) =
                                 (band_tri.get_mut(index), band_bary.get_mut(index), covers.get_mut(index), strict_cover.get_mut(index))
                             else {
                                 continue;
                             };
 
-                            *cover_count += 1;
+                            *cover_count = cover_count.saturating_add(1);
                             *strict |= weights.iter().all(|weight| *weight > tolerance);
+                            if !shared_surfaces && *cover_count > 1 {
+                                // At an indexed edge or vertex, every contributing corner also belongs to the owner
+                                shared_surfaces = *strict
+                                    || mesh.tri(*slot as usize).is_some_and(|previous| {
+                                        vertices.iter().zip(weights).any(|(vertex, weight)| weight > tolerance && !previous.contains(vertex))
+                                    });
+                            }
+
                             *slot = triangle;
                             *slot_bary = [weights[1] * inverse_area, weights[2] * inverse_area];
                         }
                     }
                 }
 
-                // Every cover past the first overlaps, unless all of them only touch the texel center with an edge (neighbours sharing it)
-                covers.iter().zip(&strict_cover).filter(|(_, strict)| **strict).map(|(count, _)| count.saturating_sub(1)).sum::<u32>()
-            })
-            .sum();
+                // Every repeated cover with a strict interior already marked the band as shared
+                if !shared_surfaces {
+                    return Ok((0, false));
+                }
 
-        UvGBuffer { width, height, tri, bary, overlaps }
+                let overlaps =
+                    covers.iter().zip(&strict_cover).filter(|(_, strict)| **strict).map(|(count, _)| count.saturating_sub(1)).fold(0u32, u32::saturating_add);
+                Ok((overlaps, shared_surfaces))
+            })
+            .try_reduce(|| (0u32, false), |(count, shared), (other_count, other_shared)| Ok((count.saturating_add(other_count), shared || other_shared)))?;
+
+        Ok(UvGBuffer { width, height, tri, bary, overlaps, shared_surfaces })
     }
 
     pub fn covered(&self, i: usize) -> bool {
@@ -150,6 +205,7 @@ impl UvGBuffer {
         if t == NO_TRI {
             return None;
         }
+
         let [b1, b2] = *self.bary.get(i)?;
         surface_at(mesh, t, b1, b2)
     }
@@ -199,6 +255,7 @@ mod tests {
         let gbuffer = UvGBuffer::new(&grid, 0, 512, 512);
         assert_eq!(gbuffer.covered_count(), 512 * 512);
         assert_eq!(gbuffer.overlaps, 0);
+        assert!(!gbuffer.shared_surfaces);
     }
 
     #[test]

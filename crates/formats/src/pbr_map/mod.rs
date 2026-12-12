@@ -87,6 +87,7 @@ fn tokens(stem: &str) -> Vec<String> {
             last.push_str(&t);
             continue;
         }
+
         joined.push(t);
     }
     joined
@@ -214,6 +215,7 @@ pub fn classify(name: &str) -> std::result::Result<Detected, &'static str> {
     if packed_end.is_some_and(|end| pair.is_none_or(|(index, _)| end >= index) && single.is_none_or(|(index, _, _)| end >= *index)) {
         return done(MapKind::PackedOrm, 4);
     }
+
     match (pair, single) {
         (Some((pair_index, kind)), Some((single_index, _, _))) if pair_index >= *single_index => done(kind, 3),
         (Some((_, kind)), None) => done(kind, 3),

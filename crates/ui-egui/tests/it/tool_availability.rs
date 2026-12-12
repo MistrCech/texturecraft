@@ -50,7 +50,16 @@ fn shelf_button_selected(harness: &Harness<'_, TextureCraftApp>, label: &str) ->
 }
 
 fn shows_text(harness: &Harness<'_, TextureCraftApp>, text: &str) -> bool {
-    harness.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(found) if found.galley.text() == text))
+    // A cached paint chunk (egui's `Shape::PaintChunk`) or a `Shape::Vec` holds its text inside it.
+    fn has(shape: &egui::Shape, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(found) => found.galley.text() == text,
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| has(s, text)),
+            egui::Shape::PaintChunk(shapes) => shapes.iter().any(|clipped| has(&clipped.shape, text)),
+            _ => false,
+        }
+    }
+    harness.output().shapes.iter().any(|shape| has(&shape.shape, text))
 }
 
 #[test]

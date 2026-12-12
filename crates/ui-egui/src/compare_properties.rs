@@ -1,18 +1,16 @@
 //! Properties of a compare mask: its channel, both sources and their operator, constant, tolerance, hardness and histograms
 
-use std::sync::Arc;
-
 use egui::{Align2, Color32, FontId, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use serde_json::json;
 use texturecraft_engine::core::{CompareOp, CompareSource, Layer, LayerId};
 
 use crate::TextureCraftApp;
 use crate::compare_settings::CompareSettings;
-use crate::histogram_cache::{HISTOGRAM_BUCKETS, cached_histogram};
 use crate::i18n::{n_, tr};
 use crate::levels_editor::{GRID_FRACTIONS, HISTOGRAM_HEIGHT};
 use crate::property_sheet::PropertySheet;
 use crate::theme::{AXIS_COLORS, Tokens};
+use texturecraft_engine::{HistogramRequest, PanelHistogram};
 
 /// Air the tallest bucket keeps under the well's top
 const HISTOGRAM_HEADROOM: f32 = 4.0;
@@ -86,8 +84,14 @@ pub(crate) fn compare_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: 
         if sheet.band(tr("Source histograms"), true, None, None).open {
             // A constant has no spread: it shows as a line at its value in its side's colour
             let constants = [left, right].map(|side| (side == CompareSource::Constant).then_some(constant));
-            let histograms = if constants.contains(&None) { histogram_counts(app, sheet.ui, effect_id) } else { None };
-            sheet.embed(|ui| source_histograms(ui, histograms.as_deref(), constants));
+            let histograms = if constants.contains(&None)
+                && let Some(PanelHistogram::Compare(counts)) = app.histograms.show(&app.session, sheet.ui, HistogramRequest::Compare(effect_id))
+            {
+                Some(counts)
+            } else {
+                None
+            };
+            sheet.embed(|ui| source_histograms(ui, histograms, constants));
         }
     });
 }
@@ -157,10 +161,4 @@ fn spread_mesh(well: Rect, bins: &[u32], tallest: f32, tint: Color32) -> Mesh {
         }
     }
     mesh
-}
-
-/// What the two sides of compare mask `effect_id` read
-fn histogram_counts(app: &TextureCraftApp, ui: &Ui, effect_id: LayerId) -> Option<Arc<[Vec<u32>; 2]>> {
-    let key = egui::Id::unique(("compare_histograms", effect_id.0));
-    cached_histogram(ui, "compare_histograms_owner", key, app.session.revision, || app.session.compare_histograms(effect_id, HISTOGRAM_BUCKETS))
 }

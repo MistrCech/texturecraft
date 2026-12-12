@@ -3,10 +3,13 @@
 
 use serde_json::{Value, json};
 use texturecraft_formats::sanitize_resource_name;
-use texturecraft_paint::text::render_text;
+use texturecraft_paint::text::{MAX_TEXELS_PER_EM, MIN_TEXELS_PER_EM, render_text};
 
 use crate::commands::{CommandSpec, always, bad, color_param, f32p, strp};
 use crate::{Result, Session, cmd};
+
+// A text image is imported as a resource image, so it fits the largest one
+const _: () = assert!(texturecraft_paint::text::MAX_TEXT_SIDE == texturecraft_formats::MAX_IMAGE_SIZE);
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -97,6 +100,7 @@ fn font_bytes(family: Option<&str>, style: Option<&str>) -> Result<(std::borrow:
     if let Some((_, bytes)) = built_in.iter().find(|(name, _)| family.is_some_and(|f| is(f, name))) {
         return Ok((std::borrow::Cow::Borrowed(bytes), 0));
     }
+
     #[cfg(not(target_arch = "wasm32"))]
     {
         let faces = installed();
@@ -115,6 +119,7 @@ fn font_bytes(family: Option<&str>, style: Option<&str>) -> Result<(std::borrow:
             if size > MAX_FONT_BYTES {
                 return Err(bad("resource.text", format!("{} is too large", face.path.display())));
             }
+
             let bytes = std::fs::read(&face.path).map_err(|e| bad("resource.text", format!("cannot read {}: {e}", face.path.display())))?;
             return Ok((std::borrow::Cow::Owned(bytes), face.index));
         }
@@ -129,8 +134,6 @@ fn font_bytes(family: Option<&str>, style: Option<&str>) -> Result<(std::borrow:
 
 fn add_text(session: &mut Session, params: &Value) -> Result<Value> {
     const DEFAULT_TEXELS_PER_EM: f32 = 256.0;
-    const MIN_TEXELS_PER_EM: f32 = 8.0;
-    const MAX_TEXELS_PER_EM: f32 = 1024.0;
     const MAX_LABEL_CHARS: usize = 32;
 
     let command = "resource.text";

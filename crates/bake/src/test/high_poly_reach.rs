@@ -71,7 +71,8 @@ fn a_vertex_is_missed_exactly_when_the_bake_ray_misses_it() {
             let reach = HighPolyReach::new(&request).unwrap();
             let extent = crate::MeshExtent::of(request.mesh).unwrap();
             let frame = crate::cage::RayFrame::new(&request, extent).unwrap();
-            let context = BakeContext::with_frame(&request, extent, &frame);
+            let sources = crate::map::Source::of_request(&request);
+            let context = BakeContext::with_frame(&request, extent, &frame, &sources);
 
             for (vertex, vertex_reach) in reach.vertices.iter().enumerate() {
                 let (vertex_reach, missed) = (vertex_reach.unwrap(), reach.missed(vertex, max_frontal, max_rear).unwrap());
@@ -178,7 +179,8 @@ fn matching_by_mesh_name_misses_the_parts_with_another_name() {
     let reach = HighPolyReach::new(&request).unwrap();
     let extent = crate::MeshExtent::of(request.mesh).unwrap();
     let frame = crate::cage::RayFrame::new(&request, extent).unwrap();
-    let context = BakeContext::with_frame(&request, extent, &frame);
+    let sources = crate::map::Source::of_request(&request);
+    let context = BakeContext::with_frame(&request, extent, &frame, &sources);
     let (_, high_keys) = transfer_keys(&request);
 
     for (vertex, vertex_reach) in reach.vertices.iter().enumerate() {

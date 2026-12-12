@@ -28,16 +28,23 @@ pub struct ProjectorDepth {
 }
 
 /// The smallest grid cell across and up, so a flat view still divides
-const MIN_CELL_SIZE: f32 = 1e-6;
+pub const MIN_CELL_SIZE: f32 = 1e-6;
 
 /// A cell centre this close outside a triangle's edge (as a share of its area) still counts as inside, so shared edges leave no gaps
-const EDGE_TOLERANCE: f32 = 1e-6;
+pub const EDGE_TOLERANCE: f32 = 1e-6;
 
 mod depth_grid;
+mod grid_setup;
 
 pub use depth_grid::DepthGrid;
+pub use grid_setup::GridSetup;
 
 impl ProjectorDepth {
+    /// The bytes its grid holds
+    pub(crate) fn bytes(&self) -> usize {
+        self.front.len().saturating_mul(size_of::<[f32; 3]>())
+    }
+
     /// The grid as `cover` reads it.
     pub fn grid(&self) -> DepthGrid<'_> {
         DepthGrid {
@@ -54,13 +61,20 @@ impl ProjectorDepth {
     }
 
     /// The depth maps of a fill's symmetry copies (one per copy, None where a copy sees nothing),
-    /// sharing one grid's storage and raster budget as the CPU evaluator does.
+    /// sharing one grid's storage as the CPU evaluator does.
     pub fn build_copies(view: ProjectorView, mesh: &Mesh, symmetry: &FillSymmetry, center: Vec3, radius: f32) -> Vec<Option<ProjectorDepth>> {
         let copies = FillCopies::new(symmetry, center, center, radius);
         let count = symmetry.copies() as usize;
-        let grid_side = (GRID_SIDE * GRID_SIDE / count).isqrt();
-        let cell_budget = CELL_BUDGET / count;
-        (0..count).map(|index| Self::build_for_copy(view, mesh, Some(copies.copy(index as u32)), grid_side, cell_budget)).collect()
+        let grid_side = copy_grid_side(count);
+        (0..count).map(|index| Self::build_for_copy(view, mesh, Some(copies.copy(index as u32)), grid_side)).collect()
+    }
+
+    /// What [`Self::build_copies`] rasterizes per copy, at its grid side
+    pub fn copy_setups(view: ProjectorView, mesh: &Mesh, symmetry: &FillSymmetry, center: Vec3, radius: f32) -> Vec<Option<GridSetup>> {
+        let copies = FillCopies::new(symmetry, center, center, radius);
+        let count = symmetry.copies() as usize;
+        let grid_side = copy_grid_side(count);
+        (0..count).map(|index| GridSetup::new(view, mesh, Some(copies.copy(index as u32)), grid_side)).collect()
     }
 
     /// Build the depth map of a borrowed mesh, if the projection uses depth culling.
@@ -69,54 +83,35 @@ impl ProjectorDepth {
         Self::build(view, mesh).map(Arc::new)
     }
 
-    /// Rasterize the mesh in this view, using a coarser grid when the cell budget requires one.
+    /// Rasterize the mesh in this view on the full grid.
     pub fn build(view: ProjectorView, mesh: &Mesh) -> Option<ProjectorDepth> {
-        Self::build_for_copy(view, mesh, None, GRID_SIDE, CELL_BUDGET)
+        Self::build_for_copy(view, mesh, None, GRID_SIDE)
     }
 
-    /// [`Self::build`] for one copy of a fill (`copy` places the mesh), on a grid of at most `grid_side` cells across within `cell_budget` cell visits.
-    pub fn build_for_copy(view: ProjectorView, mesh: &Mesh, copy: Option<FillCopy>, mut grid_side: usize, cell_budget: usize) -> Option<Self> {
-        let projected: Vec<_> = mesh.positions.iter().map(|&point| view.local(copy.map_or(point, |copy| copy.point(point)))).collect();
-        let (min, max) = projected
-            .iter()
-            .flatten()
-            .fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(lo, hi), view_point| (lo.min(view_point.truncate()), hi.max(view_point.truncate())));
-        if min.x > max.x || min.y > max.y {
+    /// [`Self::build`] for one copy of a fill (`copy` places the mesh), on a grid of `grid_side` cells across.
+    pub fn build_for_copy(view: ProjectorView, mesh: &Mesh, copy: Option<FillCopy>, grid_side: usize) -> Option<Self> {
+        if grid_side == 0 {
             return None;
         }
 
-        // The one-cell fallback can always afford one visit per triangle
-        let cell_budget = cell_budget.max(mesh.triangle_count());
-        let nearness_unit = view.unit();
-        while grid_side > 0 {
-            let cell = ((max - min) / grid_side as f32).max(Vec2::splat(MIN_CELL_SIZE));
-            let front = vec![[f32::NEG_INFINITY, 0.0, 0.0]; grid_side * grid_side];
-            let mut depth = ProjectorDepth { view, origin: min, grid_side, cell, nearness_unit, front };
-            let mut remaining = cell_budget;
-            let mut triangles = mesh.indices.as_chunks::<3>().0.iter().filter_map(|indices| {
-                let [a, b, c] = indices.map(|index| projected.get(index as usize).copied().flatten());
-                Some([a?, b?, c?])
-            });
-
-            if triangles.all(|triangle| depth.raster(triangle, &mut remaining)) {
-                return Some(depth);
-            }
-
-            // Discard any partial grid before retrying the whole mesh
-            grid_side /= 2;
+        let setup = GridSetup::new(view, mesh, copy, grid_side)?;
+        let front = vec![[f32::NEG_INFINITY, 0.0, 0.0]; grid_side * grid_side];
+        let mut depth = ProjectorDepth { view, origin: setup.origin, grid_side, cell: setup.cell, nearness_unit: setup.nearness_unit, front };
+        for triangle in setup.triangles(mesh) {
+            depth.raster(triangle);
         }
 
-        None
+        Some(depth)
     }
 
-    /// Keep `triangle` where it is nearer than what a cell holds; false once the cell budget runs out
-    fn raster(&mut self, triangle: [Vec3; 3], budget: &mut usize) -> bool {
+    /// Keep `triangle` where it is nearer than what a cell holds
+    fn raster(&mut self, triangle: [Vec3; 3]) {
         let [a, b, c] = triangle;
         let (edge_ab, edge_ac) = (b - a, c - a);
         let determinant = edge_ab.x * edge_ac.y - edge_ab.y * edge_ac.x;
         if !determinant.is_finite() || determinant.abs() < MIN_SCREEN_AREA {
             // An edge-on triangle covers no cells
-            return true;
+            return;
         }
 
         let slope = Vec2::new((edge_ab.z * edge_ac.y - edge_ac.z * edge_ab.y) / determinant, (edge_ab.x * edge_ac.z - edge_ac.x * edge_ab.z) / determinant)
@@ -128,9 +123,6 @@ impl ProjectorDepth {
         let first_cell = |position: f32| (position - 0.5).ceil().clamp(0.0, self.grid_side as f32) as usize;
         let end_cell = |position: f32| ((position - 0.5).floor() + 1.0).clamp(0.0, self.grid_side as f32) as usize;
         let (x0, x1, y0, y1) = (first_cell(lo.x), end_cell(hi.x), first_cell(lo.y), end_cell(hi.y));
-        let cells = x1.saturating_sub(x0).saturating_mul(y1.saturating_sub(y0));
-        let Some(left) = budget.checked_sub(cells) else { return false };
-        *budget = left;
 
         let area = edge(pa, pb, pc);
         for y in y0..y1 {
@@ -151,8 +143,6 @@ impl ProjectorDepth {
                 }
             }
         }
-
-        true
     }
 
     /// How much depth culling with `hardness` leaves of a projection at world point `p`: 0 behind the surface nearest the projector, 1 on it or where nothing is in front
@@ -196,23 +186,25 @@ fn edge(a: Vec2, b: Vec2, q: Vec2) -> f32 {
 /// Cells across and up the grid
 pub const GRID_SIDE: usize = 512;
 
-/// A triangle flatter than this on screen is seen edge on
-const MIN_SCREEN_AREA: f32 = 1e-12;
+/// Cells across and up each copy's grid when `count` symmetry copies share one grid's storage
+pub fn copy_grid_side(count: usize) -> usize {
+    (GRID_SIDE * GRID_SIDE / count.max(1)).isqrt()
+}
 
-/// Cell visits available at each resolution before large overlapping triangles require a coarser grid.
-pub const CELL_BUDGET: usize = 256 * GRID_SIDE * GRID_SIDE;
+/// A triangle flatter than this on screen is seen edge on
+pub const MIN_SCREEN_AREA: f32 = 1e-12;
 
 /// Steepest surface slope kept, in nearness per view unit
-const MAX_SLOPE: f32 = 1e4;
+pub const MAX_SLOPE: f32 = 1e4;
 
 /// How far behind the nearest surface a point may sit and keep everything, in mesh radii
-const BIAS: f32 = 0.002;
+pub const BIAS: f32 = 0.002;
 
 /// Most the slope adds to the bias, in mesh radii
-const MAX_SLOPE_BIAS: f32 = 0.05;
+pub const MAX_SLOPE_BIAS: f32 = 0.05;
 
 /// How far behind the nearest surface culling fades out at hardness 0, in mesh radii
-const FADE: f32 = 0.1;
+pub const FADE: f32 = 0.1;
 
 #[cfg(test)]
 mod tests {
@@ -259,6 +251,7 @@ mod tests {
         let Some(crate::fill_depth::FillDepth::Copies(maps)) = crate::fill_depth::FillDepth::build(&mesh, (view, Some((symmetry, Vec3::ZERO, 1.0)))) else {
             panic!("symmetry builds one map per copy")
         };
+
         for (built, expected) in copies.iter().zip(maps.iter()) {
             assert_eq!(built.as_ref().map(|depth| depth.front.clone()), expected.as_ref().map(|depth| depth.front.clone()));
         }
@@ -305,22 +298,17 @@ mod tests {
         assert_eq!(depth.cover(Vec3::new(1.0, 1.0, -0.5), 1.0), 0.0);
     }
 
+    /// A mesh of many large overlapping triangles keeps the full grid, as the GPU raster does
     #[test]
-    fn raster_budget_fallback_accounts_for_the_last_triangle() {
+    fn many_overlapping_triangles_keep_the_full_grid() {
         let mut mesh = two_squares(0.5, -0.5);
-        let rear_triangles = [4, 5, 6, 4, 6, 7];
-        let front_triangles = [0, 1, 2, 0, 2, 3];
-        mesh.indices = rear_triangles.repeat(CELL_BUDGET / (GRID_SIDE * GRID_SIDE));
-        mesh.indices.extend(front_triangles);
-        let projection = planar_z(true, 1.0);
-        let behind = Vec3::new(0.5, 0.3, -0.5);
+        mesh.indices = [4, 5, 6, 4, 6, 7].repeat(300);
+        mesh.indices.extend([0, 1, 2, 0, 2, 3]);
 
-        let front_last = ProjectorDepth::of(&mesh, mesh.bounds(), &projection).unwrap();
-        mesh.indices.rotate_right(front_triangles.len());
-        let front_first = ProjectorDepth::of(&mesh, mesh.bounds(), &projection).unwrap();
+        let depth = ProjectorDepth::of(&mesh, mesh.bounds(), &planar_z(true, 1.0)).unwrap();
 
-        assert_eq!(front_last.cover(behind, 1.0), 0.0);
-        assert_eq!(front_last.cover(behind, 1.0), front_first.cover(behind, 1.0));
+        assert_eq!(depth.grid_side, GRID_SIDE);
+        assert_eq!(depth.cover(Vec3::new(0.5, 0.3, -0.5), 1.0), 0.0, "the front square drawn last still culls");
     }
 
     #[test]

@@ -17,7 +17,9 @@ use craft_host::target::ShellInfo;
 use craft_host::{AppInfo, Host};
 use craft_keymap::Overrides;
 use craft_ui::fonts::{I18nScripts, SystemFonts, UiFonts};
-use craft_ui::runtime::commands::{ChromeCommand, CommandInput, CommandSet as _, EditCommands, NavCommand, QuitCommand};
+#[cfg(not(target_arch = "wasm32"))]
+use craft_ui::runtime::commands::EditCommands;
+use craft_ui::runtime::commands::{ChromeCommand, CommandInput, CommandSet as _, NavCommand, QuitCommand};
 use craft_ui::runtime::env::{RootEnv, Scale};
 use craft_ui::runtime::focus::{EditSet, KeyUse};
 use craft_ui::runtime::frame::{ChromeToggle, FrameInput, FrameOutput};
@@ -230,10 +232,17 @@ mod tests {
         let layers = |h: &Harness<'_, TextureCraftApp>| h.state().session.doc.project.layers.len();
         let before = layers(&h);
 
+        let (release, hold) = crate::paint_release::tests::held(h.state().session.project_id, 1);
+        h.state_mut().paint_release = release;
         let mut output = FrameOutput::default();
         output.fired.push(fired(EditCommands::Copy));
         h.state_mut().frame_input(&ctx, output, 1.0);
         h.run_steps(3);
+
+        assert!(h.state().session.clipboard.is_none(), "floating Copy must wait for the pending paint");
+        drop(hold);
+        h.run_steps(3);
+
         assert!(h.state().session.clipboard.is_some(), "the fired Copy copied the layer");
         assert_eq!(layers(&h), before);
 
@@ -241,6 +250,7 @@ mod tests {
         output.fired.push(fired(EditCommands::Paste));
         h.state_mut().frame_input(&ctx, output, 1.0);
         h.run_steps(3);
+
         assert_eq!(layers(&h), before + 1, "the fired Paste pasted the layer once");
     }
 }

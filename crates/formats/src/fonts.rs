@@ -15,8 +15,7 @@ pub struct FontFace {
     pub index: u32,
 }
 
-/// Files and faces visited at most (a font folder is never this large, a wrong one may be).
-const MAX_FILES: usize = 20_000;
+/// Faces read at most from one font collection file
 const MAX_FACES_PER_FILE: u32 = 64;
 const MAX_NAME_TABLE: u32 = 1 << 20;
 
@@ -55,19 +54,18 @@ pub fn font_folders() -> (Vec<PathBuf>, Vec<PathBuf>) {
 }
 
 /// Font files under `dir` (a few levels deep).
-fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect(dir: &Path, depth: usize, fonts: &mut Vec<PathBuf>) {
+    const MAX_FOLDER_DEPTH: usize = 4;
+
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for e in entries.flatten() {
-        if out.len() >= MAX_FILES {
-            return;
-        }
-        let path = e.path();
-        match e.file_type() {
-            Ok(t) if t.is_dir() && depth < 4 => collect(&path, depth + 1, out),
-            Ok(t) if t.is_file() => {
-                let ext = path.extension().and_then(|x| x.to_str()).unwrap_or_default().to_ascii_lowercase();
-                if matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") {
-                    out.push(path);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() && depth < MAX_FOLDER_DEPTH => collect(&path, depth + 1, fonts),
+            Ok(file_type) if file_type.is_file() => {
+                let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_ascii_lowercase();
+                if matches!(extension.as_str(), "ttf" | "otf" | "ttc" | "otc") {
+                    fonts.push(path);
                 }
             }
             _ => {}

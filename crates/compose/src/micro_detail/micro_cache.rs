@@ -1,51 +1,50 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use super::cache_key::CacheKey;
 use super::cached_bytes::CachedBytes;
-use super::{CACHE_BYTES, CACHE_ENTRIES};
+use crate::cache_budget::Evict;
 
-/// Built maps by what they were built from, most recently used last
+mod micro_entry;
+
+use micro_entry::MicroEntry;
+
+/// Built maps by what they were built from, most recently used last; the cache ledger evicts them
 pub(super) struct MicroCache<T> {
-    entries: Mutex<Vec<(CacheKey, Arc<T>)>>,
+    entries: LazyLock<Arc<Mutex<Vec<MicroEntry<T>>>>>,
 }
 
-impl<T: CachedBytes> MicroCache<T> {
+impl<T: CachedBytes + Send + Sync + 'static> MicroCache<T> {
     pub(super) const fn new() -> MicroCache<T> {
-        MicroCache { entries: Mutex::new(Vec::new()) }
+        MicroCache { entries: LazyLock::new(Arc::default) }
     }
 
     /// The map built from `key`, built by `build` when missing (outside the lock: the build runs parallel work)
     pub(super) fn get_or_build(&self, key: CacheKey, build: impl FnOnce() -> T) -> Arc<T> {
-        let found = {
-            let mut entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            entries.retain(|(key, _)| key.map.strong_count() > 0);
-            entries.iter().position(|(cached, _)| *cached == key).map(|index| {
-                let entry = entries.remove(index);
-                let built = entry.1.clone();
-                entries.push(entry);
-                built
-            })
+        let (found, stale) = {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let stale: Vec<_> = entries.extract_if(.., |entry| entry.key.map.strong_count() == 0).collect();
+            let found = entries.iter().find(|entry| entry.key == key).map(|entry| {
+                entry.ticket.touch();
+                entry.built.clone()
+            });
+            (found, stale)
         };
+        drop(stale);
+
         if let Some(built) = found {
             return built;
         }
 
         let built = Arc::new(build());
-        let mut entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.retain(|(cached, _)| *cached != key);
-        entries.push((key, built.clone()));
-        let mut bytes = 0usize;
-        let keep = entries
-            .iter()
-            .rev()
-            .take_while(|(_, built)| {
-                bytes = bytes.saturating_add(built.bytes());
-                bytes <= CACHE_BYTES
-            })
-            .count()
-            .clamp(1, CACHE_ENTRIES);
-        let excess = entries.len().saturating_sub(keep);
-        entries.drain(..excess);
+        let owner: Weak<dyn Evict> = Arc::downgrade(&*self.entries) as Weak<dyn Evict>;
+        let replaced = {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let replaced = entries.iter().position(|entry| entry.key == key).map(|index| entries.remove(index));
+            entries.push(MicroEntry { key, built: built.clone(), ticket: crate::cache_budget::register(owner, built.bytes()) });
+            replaced
+        };
+        drop(replaced);
+        crate::cache_budget::trim();
         built
     }
 }

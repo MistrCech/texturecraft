@@ -3,7 +3,7 @@
 
 use texturecraft_geom::glam::{Vec2, Vec3, Vec4};
 
-use super::{RawMesh, check_triangles, check_vertices};
+use super::{RawMesh, check_vertices};
 use crate::{Result, malformed};
 
 const KIND: &str = "PLY";
@@ -48,7 +48,8 @@ enum Encoding {
 
 pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
     let (elements, enc, body_start) = header(bytes)?;
-    // Keep the strict app header grammar and mesh policy; delegate only wire scalars.
+
+    // Keep the strict app header grammar and mesh policy; delegate only wire scalars
     let encoding = match enc {
         Encoding::Ascii => SharedEncoding::Ascii,
         Encoding::Le => SharedEncoding::Little,
@@ -58,28 +59,32 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
     let mut body = Rows::new(&shared_header, bytes);
     let mut raw = RawMesh::default();
     let (mut normals, mut uvs, mut colors) = (Vec::new(), Vec::new(), Vec::new());
-    // Elements may appear in any order, so take the vertex count from the header.
+
+    // Elements may appear in any order, so take the vertex count from the header
     let nverts: usize = elements.iter().filter(|e| e.name == "vertex").map(|e| e.count).fold(0, usize::saturating_add);
-    // The shared ASCII reader counts the delimiter after a value as read; the previous reader
-    // left it in the remaining bytes. Only an element without properties can notice the difference.
+
+    // The shared ASCII reader consumes the trailing delimiter
     let ascii_slack = usize::from(enc == Encoding::Ascii);
     for el in &elements {
-        // An element without properties reads nothing, so its rows are skipped. Its count stays
-        // bounded by the bytes left, as the previous reader counted them.
+        // Skip propertyless rows while preserving the previous byte bound
         if el.props.is_empty() {
             if el.count > body.remaining().saturating_add(ascii_slack) {
                 return Err(malformed(KIND, format!("element \"{}\" claims {} items but the file is too short", el.name, el.count)));
             }
-            // A vertex element still needs positions, as below.
+
+            // A vertex element still needs positions, as below
             if el.name == "vertex" {
                 return Err(malformed(KIND, "vertices have no x, y, z"));
             }
+
             continue;
         }
-        // Every item takes at least one byte, so the count can never exceed what is left.
+
+        // Every item takes at least one byte, so the count can never exceed what is left
         if el.count > body.remaining() {
             return Err(malformed(KIND, format!("element \"{}\" claims {} items but the file is too short", el.name, el.count)));
         }
+
         let find = |names: &[&str]| el.props.iter().position(|p| p.list.is_none() && names.contains(&p.name.as_str()));
         let (px, py, pz) = (find(&["x"]), find(&["y"]), find(&["z"]));
         let (nx, ny, nz) = (find(&["nx"]), find(&["ny"]), find(&["nz"]));
@@ -93,6 +98,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
             if px.is_none() || py.is_none() || pz.is_none() {
                 return Err(malformed(KIND, "vertices have no x, y, z"));
             }
+
             check_vertices(el.count)?;
             raw.positions.reserve(el.count);
         }
@@ -113,6 +119,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
                         if !(0.0..=MAX_FACE_VERTICES as f64).contains(&len) {
                             return Err(malformed(KIND, format!("bad list length {len}")));
                         }
+
                         poly.clear();
                         for _ in 0..len as usize {
                             let v = body.value(p.ty).map_err(|e| malformed(KIND, e.to_string()))?;
@@ -120,11 +127,11 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
                                 if !(0.0..nverts as f64).contains(&v) {
                                     return Err(malformed(KIND, format!("face index {v} out of range")));
                                 }
+
                                 poly.push(v as u32);
                             }
                         }
                         if face_list == Some(k) && poly.len() >= 3 {
-                            check_triangles(raw.triangle_count(), poly.len() - 2)?;
                             raw.polygon("Default", "", &poly);
                         }
                     }
@@ -137,11 +144,11 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
                     normals.push(Vec3::new(g(nx), g(ny), g(nz)));
                 }
                 if has_uv {
-                    // PLY texture coordinates follow OpenGL (origin bottom-left).
+                    // PLY texture coordinates follow OpenGL (origin bottom-left)
                     uvs.push(Vec2::new(g(tu), 1.0 - g(tv)));
                 }
                 if has_color {
-                    // Integer channels are normalized by their type's maximum; floats are 0..1.
+                    // Integer channels are normalized by their type's maximum; floats are 0..1
                     let c = |i: Option<usize>, default: f32| match i.and_then(|i| el.props.get(i)) {
                         Some(p) => g(i) / color_scale(p.ty),
                         None => default,
@@ -155,6 +162,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
     raw.normals = (normals.len() == n).then_some(normals);
     raw.uvs = (uvs.len() == n).then_some(uvs);
     raw.colors = (colors.len() == n).then_some(colors);
+
     Ok(raw)
 }
 
@@ -171,6 +179,7 @@ fn header(bytes: &[u8]) -> Result<(Vec<Element>, Encoding, usize)> {
     if !bytes.starts_with(b"ply") {
         return Err(malformed(KIND, "missing \"ply\" signature"));
     }
+
     let mut pos = 0usize;
     let mut enc = None;
     let mut elements: Vec<Element> = Vec::new();

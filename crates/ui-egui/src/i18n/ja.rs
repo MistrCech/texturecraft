@@ -602,7 +602,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Parallax occlusion (height channel)", "視差オクルージョン (ハイトチャンネル)"),
     ("Partial mask values follow the layer's height: high parts show first", "中間のマスク値はレイヤーのハイトに従い、高い部分から表示されます"),
     ("Passthrough", "通過"),
-    ("Paste as instance", "インスタンスとして貼り付け"),
+    ("Paste layer as instance", "インスタンスとして貼り付け"),
     ("Paste effect", "エフェクトを貼り付け"),
     ("Paste layer(s)", "レイヤーを貼り付け"),
     ("Path", "パス"),

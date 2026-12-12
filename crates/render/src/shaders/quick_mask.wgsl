@@ -1,5 +1,6 @@
 struct QuickMaskParams {
-    size: u32,
+    // The aux texture's width and height
+    size: vec2<u32>,
     inverted: u32,
     erase: u32,
     opacity: f32,

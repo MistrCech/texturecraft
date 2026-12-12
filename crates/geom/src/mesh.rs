@@ -4,11 +4,29 @@ use glam::{Vec2, Vec3, Vec4};
 
 use crate::{GeomError, Result};
 
+mod welded_face;
+mod welded_normal;
+
 /// An edge by the bits of its two end positions, the lower one first
 type EdgePositions = ([u32; 3], [u32; 3]);
 
 /// Normals closer than about one degree are the same normal: the edge between them is smooth
 const SAME_NORMAL_MIN_COSINE: f32 = 0.9998;
+
+fn area_direction(area: Vec3) -> Option<Vec3> {
+    let squared_length = area.length_squared();
+    if squared_length.is_normal() {
+        return Some(area * squared_length.sqrt().recip());
+    }
+
+    // A finite area can be representable even when its squared length is not
+    let scale = area.abs().max_element();
+    if scale == 0.0 || !scale.is_finite() {
+        return None;
+    }
+
+    (area / scale).try_normalize()
+}
 
 /// A contiguous index range drawn with one material.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,8 +74,6 @@ pub struct Mesh {
 const QUAD_FIRST_MARK: u8 = 0b100;
 const QUAD_SECOND_MARK: u8 = 0b001;
 
-/// Hard cap on mesh size accepted from files (triangles).
-pub const MAX_TRIANGLES: usize = 20_000_000;
 /// Largest UV coordinate a mesh may carry (UDIM tiles stop at 10 columns; this is far beyond any
 /// real layout). Texel lookups turn UVs into integers, which a UV like 1e30 would overflow.
 pub const MAX_UV: f32 = 1.0e6;
@@ -76,6 +92,7 @@ impl Mesh {
         if self.positions.is_empty() {
             return (Vec3::ZERO, Vec3::ZERO);
         }
+
         self.positions.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), p| (lo.min(*p), hi.max(*p)))
     }
 
@@ -187,13 +204,14 @@ impl Mesh {
 
     /// Material of triangle `t`.
     pub fn material_of(&self, t: usize) -> Option<usize> {
-        let idx = (t * 3) as u32;
-        self.submeshes.iter().find(|s| idx >= s.start && idx < s.start.saturating_add(s.count)).map(|s| s.material)
+        // Compared as usize like `triangles_of`, so a range that ends past u32::MAX keeps its triangles
+        let offset = t.checked_mul(3)?;
+        self.submeshes.iter().find(|s| offset >= s.start as usize && offset - (s.start as usize) < s.count as usize).map(|s| s.material)
     }
 
     /// Triangle index range belonging to material `m` (all submeshes of that material).
     pub fn triangles_of(&self, m: usize) -> impl Iterator<Item = usize> + '_ {
-        self.submeshes.iter().filter(move |s| s.material == m).flat_map(|s| (s.start / 3) as usize..((s.start + s.count) / 3) as usize)
+        self.submeshes.iter().filter(move |s| s.material == m).flat_map(|s| s.start as usize / 3..(s.start as usize + s.count as usize) / 3)
     }
 
     /// Check that attribute arrays agree and every index is in range.
@@ -208,32 +226,42 @@ impl Mesh {
                 self.tangents.len()
             )));
         }
+
         if !self.colors.is_empty() && self.colors.len() != n {
             return Err(GeomError::Invalid(format!("{} vertex colors for {n} vertices", self.colors.len())));
         }
+
         if !self.indices.len().is_multiple_of(3) {
             return Err(GeomError::Invalid("index count is not a multiple of 3".into()));
         }
-        if self.triangle_count() > MAX_TRIANGLES {
-            return Err(GeomError::Invalid(format!("mesh has more than {MAX_TRIANGLES} triangles")));
+
+        // Triangle numbers are u32 with the largest marking "no triangle"
+        if self.triangle_count() >= crate::NO_TRI as usize {
+            return Err(GeomError::Invalid(format!("mesh has {} triangles, more than a triangle number can hold", self.triangle_count())));
         }
+
         if let Some(bad) = self.indices.iter().find(|i| **i as usize >= n) {
             return Err(GeomError::Invalid(format!("index {bad} out of range ({n} vertices)")));
         }
+
         if self.positions.iter().any(|p| !p.is_finite()) {
             return Err(GeomError::Invalid("mesh has non-finite positions".into()));
         }
+
         if self.normals.iter().any(|n| !n.is_finite()) {
             return Err(GeomError::Invalid("mesh has non-finite normals".into()));
         }
+
         if self.uvs.iter().any(|uv| !uv.is_finite() || uv.x.abs() > MAX_UV || uv.y.abs() > MAX_UV) {
             return Err(GeomError::Invalid(format!("mesh has non-finite UVs or UVs beyond ±{MAX_UV}")));
         }
+
         for s in &self.submeshes {
             if s.start as usize + s.count as usize > self.indices.len() || s.material >= self.materials.len().max(1) {
                 return Err(GeomError::Invalid(format!("submesh {} is out of range", s.name)));
             }
         }
+
         Ok(())
     }
 
@@ -254,20 +282,42 @@ impl Mesh {
         self.normals = normals.into_iter().map(|v| v.try_normalize().unwrap_or(Vec3::Y)).collect();
     }
 
-    /// Area-weighted smooth normals over welded positions, so UV and material seams do not split shading.
+    /// Area-weighted smooth normals over welded positions, separating opposite-facing shells so
+    /// UV and material seams smooth without cancelling double-sided geometry.
     pub fn smooth_normals(&self) -> Vec<Vec3> {
         let welded_vertices = crate::unwrap::weld_ids(&self.positions);
-        let mut normals = vec![Vec3::ZERO; self.positions.len()];
-        for triangle in self.indices.as_chunks::<3>().0 {
-            let p = |i: u32| self.positions.get(i as usize).copied().unwrap_or_default();
-            let face = (p(triangle[1]) - p(triangle[0])).cross(p(triangle[2]) - p(triangle[0]));
-            for v in triangle {
-                if let Some(accumulated) = welded_vertices.get(*v as usize).and_then(|welded| normals.get_mut(*welded as usize)) {
-                    *accumulated += face;
-                }
+        let welded_count = welded_vertices.iter().max().map_or(0, |&last| last as usize + 1);
+
+        let face_at = |triangle: [u32; 3]| {
+            let corners = triangle.map(|index| index as usize);
+            let [Some(a), Some(b), Some(c)] = corners.map(|index| self.positions.get(index)) else { return None };
+
+            Some((corners, welded_face::triangle_area([*a, *b, *c])))
+        };
+
+        let triangles = self.indices.as_chunks::<3>().0;
+
+        if welded_count != self.vertex_count() {
+            return welded_normal::smooth_welded_normals(&self.positions, &welded_vertices, welded_count, triangles, face_at);
+        }
+
+        // With one source index per weld, the normal only needs its own incident faces
+        let mut vertex_normals = vec![Vec3::ZERO; self.vertex_count()];
+        for (corners, face) in triangles.iter().copied().filter_map(face_at) {
+            if !face.is_finite() {
+                continue;
+            }
+
+            for index in corners {
+                vertex_normals[index] += face;
             }
         }
-        welded_vertices.iter().map(|welded| normals.get(*welded as usize).and_then(|normal| normal.try_normalize()).unwrap_or(Vec3::Y)).collect()
+
+        for normal in &mut vertex_normals {
+            *normal = area_direction(*normal).unwrap_or(Vec3::Y);
+        }
+
+        vertex_normals
     }
 
     /// Replace normals with [`Mesh::smooth_normals`] on this mesh.
@@ -286,6 +336,7 @@ impl Mesh {
         if !self.diagonals.contains(&QUAD_FIRST_MARK) || !(0..triangles).any(|t| self.quad_at(t).is_some()) {
             return Vec::new();
         }
+
         let mut faces = Vec::with_capacity(triangles);
         let mut t = 0;
         while t < triangles {
@@ -294,6 +345,7 @@ impl Mesh {
                 t += 2;
                 continue;
             }
+
             let c = |k: usize| self.indices.get(t * 3 + k).copied().unwrap_or(0);
             faces.push(TangentFace { corners: [c(0), c(1), c(2), 0], count: 3 });
             t += 1;
@@ -310,15 +362,18 @@ impl Mesh {
         if self.diagonals.get(t).copied()? != QUAD_FIRST_MARK || self.diagonals.get(t + 1).copied()? != QUAD_SECOND_MARK {
             return None;
         }
+
         let a = self.indices.get(t * 3..t * 3 + 3)?;
         let b = self.indices.get(t * 3 + 3..t * 3 + 6)?;
         if a[0] != b[0] || a[2] != b[1] {
             return None;
         }
+
         let corners = [a[0], a[1], a[2], b[2]];
         if (1..4).any(|i| corners[..i].contains(&corners[i])) {
             return None;
         }
+
         let point = |c: usize| self.positions.get(corners[c] as usize).copied();
         let (p0, p1, p2, p3) = (point(0)?, point(1)?, point(2)?, point(3)?);
         let points = [p0, p1, p2, p3];
@@ -327,6 +382,7 @@ impl Mesh {
         if (1..4).any(|i| points[..i].contains(&points[i])) {
             return None;
         }
+
         let area = |p: Vec3, q: Vec3, r: Vec3| (q - p).cross(r - p).length_squared() > 0.0;
         if area(p0, p1, p2) && area(p0, p2, p3) && corners.iter().all(|&c| self.uvs.get(c as usize).is_some_and(|uv| uv.is_finite())) {
             Some(corners)
@@ -489,8 +545,25 @@ impl Mesh {
         i
     }
 
+    /// [`Mesh::append`] that refuses, changing nothing, when the vertices or indices together are
+    /// more than `u32` indices and submesh offsets can address
+    pub fn try_append(&mut self, other: &Mesh) -> Result<()> {
+        let addressable = |held: usize, added: usize| held.checked_add(added).is_some_and(|total| u32::try_from(total).is_ok());
+        if !addressable(self.positions.len(), other.positions.len()) || !addressable(self.indices.len(), other.indices.len()) {
+            return Err(GeomError::Invalid(format!(
+                "{} more vertices and {} more indices are more than one mesh can address",
+                other.positions.len(),
+                other.indices.len()
+            )));
+        }
+
+        self.append(other);
+        Ok(())
+    }
+
     /// Append `other`, offsetting indices; its submeshes keep their material indices shifted by
-    /// this mesh's material count.
+    /// this mesh's material count. Both together must stay addressable by `u32` (see
+    /// [`Mesh::try_append`] for meshes from files).
     pub fn append(&mut self, other: &Mesh) {
         let base = self.positions.len() as u32;
         let ibase = self.indices.len() as u32;
@@ -533,7 +606,8 @@ impl Mesh {
         if let Some(bad) = indices.iter().find(|&&i| i as usize >= positions.len()) {
             return Err(GeomError::Invalid(format!("index {bad} out of range ({} vertices)", positions.len())));
         }
-        let count = indices.len() as u32;
+
+        let count = u32::try_from(indices.len()).map_err(|_| GeomError::Invalid(format!("{} indices, more than a submesh can hold", indices.len())))?;
         let mut m = Mesh {
             normals: normals.unwrap_or_default(),
             uvs,
@@ -550,6 +624,7 @@ impl Mesh {
         }
         m.compute_tangents();
         m.validate()?;
+
         Ok(m)
     }
 }
@@ -580,21 +655,26 @@ impl mikktspace::Geometry for Mikk<'_> {
     fn num_faces(&self) -> usize {
         if self.faces.is_empty() { self.mesh.indices.len() / 3 } else { self.faces.len() }
     }
+
     fn num_vertices_of_face(&self, face: usize) -> usize {
         self.faces.get(face).map_or(3, |f| f.count)
     }
+
     fn position(&self, face: usize, vert: usize) -> [f32; 3] {
         self.mesh.positions.get(self.vi(face, vert)).copied().unwrap_or_default().to_array()
     }
+
     fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
         self.mesh.normals.get(self.vi(face, vert)).copied().unwrap_or(Vec3::Y).to_array()
     }
+
     fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
         // MikkTSpace expects OpenGL texture coordinates (v up); our UVs are glTF (v down). With
         // v flipped, the bitangent `cross(N, T) * w` points up the image, as glTF requires.
         let uv = self.mesh.uvs.get(self.vi(face, vert)).copied().unwrap_or_default();
         [uv.x, 1.0 - uv.y]
     }
+
     fn set_tangent_encoded(&mut self, tangent: [f32; 4], face: usize, vert: usize) {
         let i = self.vi(face, vert);
         if let Some(t) = self.mesh.tangents.get_mut(i) {
@@ -640,8 +720,23 @@ mod tests {
         for t in &m.tangents {
             assert!((t.truncate() - Vec3::X).length() < 1e-4, "{t:?}");
         }
+
         assert_eq!(m.material_of(1), Some(0));
         assert_eq!(m.triangles_of(0).collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn material_of_finds_triangles_of_a_range_that_ends_past_u32_max() {
+        let submesh = |material, start, count| SubMesh { name: String::new(), material, start, count };
+        let near_end = u32::MAX - 3;
+        let mesh = Mesh { submeshes: vec![submesh(1, 0, 3), submesh(5, near_end, 9)], ..Mesh::default() };
+        let first_triangle = near_end as usize / 3;
+
+        // The third triangle starts past u32::MAX and must not wrap onto the first submesh
+        assert_eq!([0, 1, 2].map(|i| mesh.material_of(first_triangle + i)), [Some(5); 3]);
+        assert_eq!(mesh.material_of(first_triangle + 3), None);
+        assert_eq!(mesh.material_of(0), Some(1));
     }
 
     #[test]
@@ -763,18 +858,23 @@ mod tests {
         fn num_faces(&self) -> usize {
             1
         }
+
         fn num_vertices_of_face(&self, _face: usize) -> usize {
             4
         }
+
         fn position(&self, _face: usize, vert: usize) -> [f32; 3] {
             self.mesh.positions[vert].to_array()
         }
+
         fn normal(&self, _face: usize, vert: usize) -> [f32; 3] {
             self.mesh.normals[vert].to_array()
         }
+
         fn tex_coord(&self, _face: usize, vert: usize) -> [f32; 2] {
             [self.mesh.uvs[vert].x, 1.0 - self.mesh.uvs[vert].y]
         }
+
         fn set_tangent_encoded(&mut self, tangent: [f32; 4], _face: usize, vert: usize) {
             self.out[vert] = Vec4::from_array(tangent);
         }
@@ -991,6 +1091,321 @@ mod tests {
             m.compute_tangents();
             assert_eq!(m.tangents.len(), 2);
             assert!(m.tangents.iter().all(|t| t.is_finite()), "{:?}", m.tangents);
+        }
+    }
+
+    #[test]
+    fn smooth_normals_keeps_opposite_faces_on_double_sided_geometry() {
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y];
+        let corner_uvs = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y];
+        let front = [0, 1, 2, 0, 2, 3];
+
+        // The reverse side can use either diagonal across the card
+        for back in [[4, 6, 5, 4, 7, 6], [4, 7, 5, 5, 7, 6]] {
+            let indices = front.into_iter().chain(back).collect();
+            let mut card = Mesh::from_parts(corners.repeat(2), None, corner_uvs.repeat(2), indices, "Card").unwrap();
+
+            card.compute_smooth_normals();
+
+            for normal in &card.normals[..4] {
+                assert!((*normal - Vec3::Z).length() < 1e-5, "front side should face +Z: {normal:?}");
+            }
+            for normal in &card.normals[4..] {
+                assert!((*normal + Vec3::Z).length() < 1e-5, "back side should face -Z: {normal:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_normals_preserve_thin_face_direction_with_or_without_welds() {
+        // The cross product survives only when the products retain their low bits
+        let mut mesh =
+            Mesh { positions: vec![Vec3::ZERO, Vec3::new(4096.0, 4097.0, 0.0), Vec3::new(8191.0, 8193.0, 0.0)], indices: vec![0, 1, 2], ..Mesh::default() };
+
+        let unique_normals = mesh.smooth_normals();
+        mesh.positions.push(Vec3::ZERO);
+        let welded_normals = mesh.smooth_normals();
+
+        for (&unique, &welded) in unique_normals.iter().zip(&welded_normals) {
+            assert!(welded.dot(Vec3::Z) > 0.999, "welded normal: {welded:?}");
+            assert!(unique.dot(welded) > 0.999, "unique normal {unique:?} should match {welded:?}");
+        }
+    }
+
+    #[test]
+    fn smooth_normals_keep_a_thin_card_split_across_different_diagonals() {
+        let u = Vec3::new(4096.0, 4097.0, 0.0);
+        let v = Vec3::new(4095.0, 4096.0, 1.0);
+        let mesh = Mesh { positions: [Vec3::ZERO, u, u + v, v].repeat(2), indices: vec![0, 1, 2, 0, 2, 3, 4, 7, 5, 5, 7, 6], ..Mesh::default() };
+        let front = Vec3::new(u.y, -u.x, 1.0).normalize();
+
+        let normals = mesh.smooth_normals();
+
+        for (corner, &normal) in normals.iter().enumerate() {
+            let expected = if corner < 4 { front } else { -front };
+            assert!(normal.abs_diff_eq(expected, 1e-5), "corner {corner}: {normal:?}");
+        }
+    }
+
+    #[test]
+    fn smooth_normals_keep_a_translated_card_split_across_different_diagonals() {
+        let across = Vec3::new(1.0, 0.1, 0.1);
+        let up = Vec3::new(0.1, 1.0, 0.1);
+        let front = across.cross(up).normalize();
+        let corners = [Vec3::ZERO, across, across + up, up].map(|corner| Vec3::splat(1000.0) + corner);
+        let mut card = Mesh { positions: corners.repeat(2), indices: vec![0, 1, 2, 0, 2, 3, 4, 7, 5, 5, 7, 6], ..Mesh::default() };
+
+        for _ in 0..4 {
+            let normals = card.smooth_normals();
+
+            for (corner, &normal) in normals.iter().enumerate() {
+                let expected = if corner < 4 { front } else { -front };
+                assert!(normal.dot(expected) > 0.999, "corner {corner}: {normal:?}");
+            }
+
+            card.indices.rotate_left(3);
+        }
+    }
+
+    #[test]
+    fn smooth_normals_keep_a_resolvable_nearly_closed_fold_smooth() {
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::X, Vec3::Y + Vec3::Z / 128.0];
+
+        // The gap remains representable even at the larger translation
+        for translation in [1000.0, 32768.0] {
+            let positions = corners.map(|corner| Vec3::splat(translation) + corner).to_vec();
+            let mut fold = Mesh { positions, indices: vec![0, 1, 2, 4, 3, 5], ..Mesh::default() };
+
+            for _ in 0..2 {
+                let normals = fold.smooth_normals();
+
+                for corner in [0, 1, 3, 4] {
+                    assert!(normals[corner].dot(Vec3::Y) > 0.999, "translation {translation}, hinge corner {corner}: {:?}", normals[corner]);
+                }
+
+                fold.indices.rotate_left(3);
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_normals_keep_card_sides_split_when_a_third_panel_comes_first() {
+        let mut mesh = Mesh {
+            positions: vec![
+                Vec3::ZERO,
+                Vec3::Y / 8.0,
+                Vec3::Z / 2.0,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec3::ZERO,
+                Vec3::Y / 2.0,
+                Vec3::X / 2.0,
+                (Vec3::X + Vec3::Y) / 2.0,
+            ],
+            indices: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 7, 5, 9, 8, 9, 4, 7, 9, 8],
+            ..Mesh::default()
+        };
+
+        for _ in 0..3 {
+            let normals = mesh.smooth_normals();
+
+            assert!(normals[3].dot(Vec3::Z) > 0.99, "front corner: {:?}", normals[3]);
+            assert!(normals[6].dot(-Vec3::Z) > 0.99, "back corner: {:?}", normals[6]);
+
+            mesh.indices[..9].rotate_left(3);
+        }
+    }
+
+    #[test]
+    fn smooth_normals_orient_a_disconnected_fold_using_both_panels() {
+        let mut mesh = Mesh {
+            positions: vec![
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec3::ZERO,
+                Vec3::Y,
+                -Vec3::Z,
+                Vec3::ZERO,
+                -Vec3::Z / 2.0,
+                Vec3::Y / 2.0,
+                Vec3::ZERO,
+                Vec3::Y / 2.0,
+                Vec3::X / 2.0,
+            ],
+            indices: (0..12).collect(),
+            ..Mesh::default()
+        };
+        let front = (Vec3::Z - Vec3::X).normalize();
+
+        for _ in 0..4 {
+            let normals = mesh.smooth_normals();
+
+            for corner in [0, 3] {
+                assert!(normals[corner].abs_diff_eq(front, 1e-5), "front corner {corner}: {:?}", normals[corner]);
+            }
+            for corner in [6, 9] {
+                assert!(normals[corner].abs_diff_eq(-front, 1e-5), "back corner {corner}: {:?}", normals[corner]);
+            }
+
+            mesh.indices.rotate_left(3);
+        }
+    }
+
+    #[test]
+    fn smooth_normals_count_each_copy_of_a_welded_face() {
+        let copies = 24;
+        let panel = copies * 3;
+        let back = panel + 3;
+        let mut positions = [Vec3::ZERO, Vec3::X, Vec3::Y].repeat(copies);
+        positions.extend([Vec3::ZERO, Vec3::Y, Vec3::Z, Vec3::ZERO, Vec3::Y, Vec3::X]);
+        let mesh = Mesh { indices: (0..positions.len() as u32).collect(), positions, ..Mesh::default() };
+        let front = (Vec3::Z * copies as f32 + Vec3::X).normalize();
+
+        let normals = mesh.smooth_normals();
+
+        for copy in 0..copies {
+            for corner in [copy * 3, copy * 3 + 2] {
+                assert!(normals[corner].abs_diff_eq(front, 1e-5), "copy corner {corner}: {:?}", normals[corner]);
+            }
+        }
+        for corner in [panel, panel + 1] {
+            assert!(normals[corner].abs_diff_eq(front, 1e-5), "panel corner {corner}: {:?}", normals[corner]);
+        }
+        for corner in [back, back + 1] {
+            assert!(normals[corner].abs_diff_eq(-Vec3::Z, 1e-5), "back corner {corner}: {:?}", normals[corner]);
+        }
+    }
+
+    #[test]
+    fn smooth_normals_separates_both_sides_of_a_bent_sheet_at_a_uv_seam() {
+        let rotation = glam::Quat::from_rotation_y(2.0);
+        let across = rotation * Vec3::X;
+        let hinge = Vec3::Y;
+        let up = rotation * Vec3::Z;
+        let corners = [Vec3::ZERO, across, hinge, Vec3::ZERO, hinge, up];
+        let mut sheet = Mesh { positions: corners.repeat(2), indices: vec![0, 1, 2, 3, 4, 5, 6, 8, 7, 9, 11, 10], ..Mesh::default() };
+
+        for _ in 0..2 {
+            let normals = sheet.smooth_normals();
+
+            for (front, back) in [(0, 6), (3, 9), (2, 8), (4, 10)] {
+                assert!(normals[front].dot(across) > 0.5 && normals[front].dot(up) > 0.5, "{normals:?}");
+                assert!((normals[front] + normals[back]).length() < 1e-5, "{normals:?}");
+            }
+
+            // Visit the perpendicular pair before the original anchor
+            sheet.indices.rotate_left(3);
+        }
+    }
+
+    #[test]
+    fn smooth_normals_do_not_change_when_incident_faces_split_an_index() {
+        let mut mesh = Mesh {
+            positions: vec![Vec3::ZERO, 3.0 * Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::X + 2.0 * Vec3::Z, -Vec3::Y, -Vec3::X + 2.0 * Vec3::Z],
+            indices: vec![0, 1, 2, 3, 4, 5, 3, 5, 6],
+            ..Mesh::default()
+        };
+
+        let joined = mesh.smooth_normals();
+
+        mesh.indices[6] = mesh.vertex_count() as u32;
+        mesh.positions.push(Vec3::ZERO);
+        let split = mesh.smooth_normals();
+
+        assert!(joined[0].dot(joined[3]) > 0.999, "{joined:?}");
+        for normal in [split[0], split[3], split[7]] {
+            assert!(normal.dot(joined[3]) > 0.999, "{split:?}");
+        }
+    }
+
+    #[test]
+    fn smooth_normals_use_incident_faces_when_an_index_is_shared_by_both_sides() {
+        let mesh = Mesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, -Vec3::X, 2.0 * Vec3::Y, Vec3::ZERO, Vec3::X, Vec3::Y],
+            indices: vec![0, 1, 2, 0, 3, 4, 5, 6, 7],
+            ..Mesh::default()
+        };
+
+        let normals = mesh.smooth_normals();
+
+        assert!(normals[0].dot(-Vec3::Z) > 0.999, "shared index follows its larger incident face");
+        assert!(normals[5].dot(Vec3::Z) > 0.999, "the separate front index still follows its own side");
+    }
+
+    #[test]
+    fn smooth_normals_keep_a_single_sided_tip_smooth_across_seams() {
+        let rim = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+
+        for height in [4.0, 4000.0] {
+            let apex = height * Vec3::Z;
+            let positions = (0..4).flat_map(|side| [apex, rim[side], rim[(side + 1) % 4]]).collect();
+            let mesh = Mesh { positions, indices: (0..12).collect(), ..Mesh::default() };
+
+            let normals = mesh.smooth_normals();
+
+            for normal in normals.iter().step_by(3) {
+                assert!(normal.dot(Vec3::Z) > 0.999, "split apex at height {height}: {normal:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_normals_keep_nonadjacent_faces_on_the_same_side_of_a_tip() {
+        let rim = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+        let apex = 4.0 * Vec3::Z;
+        let mut mesh =
+            Mesh { positions: (0..4).flat_map(|side| [apex, rim[side], rim[(side + 1) % 4]]).collect(), indices: (0..12).collect(), ..Mesh::default() };
+        let front = mesh.smooth_normals();
+
+        mesh.positions.extend_from_within(..);
+        mesh.indices.extend((12..24).step_by(3).flat_map(|corner| [corner, corner + 2, corner + 1]));
+        let double_sided = mesh.smooth_normals();
+
+        for (corner, expected) in front.iter().enumerate() {
+            assert!(double_sided[corner].abs_diff_eq(*expected, 1e-5), "front corner {corner}: {double_sided:?}");
+            assert!(double_sided[corner + front.len()].abs_diff_eq(-*expected, 1e-5), "back corner {corner}: {double_sided:?}");
+        }
+    }
+
+    #[test]
+    fn smooth_normals_separate_a_reverse_panel_perpendicular_to_the_first_face() {
+        let mut mesh = Mesh { positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::Y, Vec3::Z], indices: (0..6).collect(), ..Mesh::default() };
+        let fold = mesh.smooth_normals();
+
+        for corner in [0, 2, 3, 4] {
+            assert!(fold[corner].dot(Vec3::X) > 0.5 && fold[corner].dot(Vec3::Z) > 0.5, "ordinary fold: {fold:?}");
+        }
+
+        mesh.positions.extend([Vec3::ZERO, Vec3::Z, Vec3::Y]);
+        mesh.indices.extend(6..9);
+
+        for _ in 0..3 {
+            let double_sided = mesh.smooth_normals();
+
+            for (corner, expected) in fold.iter().enumerate() {
+                assert!(double_sided[corner].abs_diff_eq(*expected, 1e-5), "front corner {corner}: {double_sided:?}");
+            }
+            for normal in &double_sided[6..] {
+                assert!(normal.dot(-Vec3::X) > 0.999, "reverse panel: {double_sided:?}");
+            }
+
+            mesh.indices.rotate_left(3);
+        }
+    }
+
+    #[test]
+    fn smooth_normals_preserve_face_contributions_at_different_scales() {
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+
+        for scale in [4e-12, 1e10] {
+            let positions = corners.map(|vertex| vertex * scale).to_vec();
+            let mesh = Mesh { positions, indices: vec![0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1], ..Mesh::default() };
+
+            let normals = mesh.smooth_normals();
+
+            assert!(normals.iter().all(|normal| normal.abs_diff_eq(Vec3::Z, 1e-5)), "{normals:?}");
         }
     }
 }

@@ -349,6 +349,7 @@ impl<'a> IconButton<'a> {
         if !valid {
             return response;
         }
+
         let visuals = self.style.visuals(self.selected, response.hovered(), response.is_pointer_button_down_on());
         let stroke = bounded_stroke(visuals.stroke, rect);
         if visuals.fill != Color32::TRANSPARENT {

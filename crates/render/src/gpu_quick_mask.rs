@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use texturecraft_texel::{TILE, TileImage};
-use wgpu::util::DeviceExt;
 
 mod quick_mask_alpha;
 mod quick_mask_gpu;
@@ -12,10 +11,10 @@ pub use quick_mask_alpha::QuickMaskAlpha;
 pub(crate) use quick_mask_gpu::QuickMaskGpu;
 pub use quick_mask_overlay::QuickMaskOverlay;
 
-fn coverage_texture(device: &wgpu::Device, size: u32) -> wgpu::Texture {
+fn coverage_texture(device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("tc_quick_mask_coverage"),
-        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -25,31 +24,78 @@ fn coverage_texture(device: &wgpu::Device, size: u32) -> wgpu::Texture {
     })
 }
 
-fn upload_coverage(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, mask: &TileImage) -> wgpu::TextureView {
-    let texture = coverage_texture(device, size);
-    let (width, height) = (mask.width(), mask.height());
-    let mut coverage = vec![0u16; (size * size) as usize];
-    for (tx, ty) in mask.allocated() {
-        let Some(tile) = mask.tile(tx, ty) else { continue };
+fn upload_coverage(device: &wgpu::Device, queue: &wgpu::Queue, extent: (u32, u32), mask: &TileImage) -> wgpu::TextureView {
+    let texture = coverage_texture(device, extent);
+    if let Some((origin, size, coverage)) = coverage_pixels(extent, mask) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { origin, ..texture.as_image_copy() },
+            bytemuck::cast_slice(&coverage),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.width * 2), rows_per_image: None },
+            size,
+        );
+    }
+    texture.create_view(&Default::default())
+}
 
-        // Only visit samples in allocated tiles. Their source position matches the CPU overlay
-        let first_x = (tx * TILE * size).div_ceil(width);
-        let last_x = (((tx + 1) * TILE).min(width) * size).div_ceil(width);
-        let first_y = (ty * TILE * size).div_ceil(height);
-        let last_y = (((ty + 1) * TILE).min(height) * size).div_ceil(height);
-        for y in first_y..last_y {
-            let row = y * height / size % TILE;
-            for x in first_x..last_x {
-                let column = x * width / size % TILE;
-                coverage[(y * size + x) as usize] = tile[(row * TILE + column) as usize];
+fn coverage_pixels(extent: (u32, u32), mask: &TileImage) -> Option<(wgpu::Origin3d, wgpu::Extent3d, Vec<u16>)> {
+    let (columns, rows) = extent;
+    let (width, height) = (mask.width(), mask.height());
+    let mut tiles = mask.allocated();
+    let (first_x, first_y) = tiles.next()?;
+    let (min_x, min_y, max_x, max_y) =
+        tiles.fold((first_x, first_y, first_x, first_y), |(left, top, right, bottom), (x, y)| (left.min(x), top.min(y), right.max(x), bottom.max(y)));
+
+    // Use wide products because a UDIM atlas can span many full-resolution blocks
+    let edge = |tile: u32, source: u32, display: u32| {
+        ((u64::from(tile) * u64::from(TILE)).min(u64::from(source)) * u64::from(display)).div_ceil(u64::from(source)) as u32
+    };
+    let sample = |pixel: u32, source: u32, display: u32| (u64::from(pixel) * u64::from(source) / u64::from(display)) as u32 % TILE;
+    let origin = wgpu::Origin3d { x: edge(min_x, width, columns), y: edge(min_y, height, rows), z: 0 };
+    let size = wgpu::Extent3d { width: edge(max_x + 1, width, columns) - origin.x, height: edge(max_y + 1, height, rows) - origin.y, depth_or_array_layers: 1 };
+    if size.width == 0 || size.height == 0 {
+        return None;
+    }
+
+    // The new texture is zero outside the painted region
+    let mut coverage = vec![0u16; size.width as usize * size.height as usize];
+    for (tile_x, tile_y) in mask.allocated() {
+        let Some(tile) = mask.tile(tile_x, tile_y) else { continue };
+        let left = edge(tile_x, width, columns);
+        let right = edge(tile_x + 1, width, columns);
+        for y in edge(tile_y, height, rows)..edge(tile_y + 1, height, rows) {
+            let offset = (y - origin.y) as usize * size.width as usize + (left - origin.x) as usize;
+            let row = sample(y, height, rows) as usize * TILE as usize;
+            let destination = &mut coverage[offset..offset + (right - left) as usize];
+            if columns == width {
+                destination.copy_from_slice(&tile[row..row + destination.len()]);
+            } else {
+                for (value, x) in destination.iter_mut().zip(left..right) {
+                    *value = tile[row + sample(x, width, columns) as usize];
+                }
             }
         }
     }
-    queue.write_texture(
-        texture.as_image_copy(),
-        bytemuck::cast_slice(&coverage),
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 2), rows_per_image: None },
-        wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-    );
-    texture.create_view(&Default::default())
+    Some((origin, size, coverage))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tall_udim_masks_the_correct_display_texel() {
+        let size = (8192, 819200);
+        let extent = crate::aux_extent(size, crate::set_shift(size, 0, 8192));
+        let mut mask = TileImage::new(size.0, size.1, 1);
+        let display_y = extent.1 - 1;
+        let source_y = (u64::from(display_y) * u64::from(size.1) / u64::from(extent.1)) as u32;
+        mask.set(0, source_y, &[u16::MAX]);
+
+        let (origin, region, pixels) = coverage_pixels(extent, &mask).unwrap();
+
+        let pixel = (display_y - origin.y) as usize * region.width as usize;
+        assert_eq!(origin.x, 0);
+        assert_eq!(pixels[pixel], mask.get(0, source_y)[0]);
+        assert_eq!(pixels.iter().filter(|&&alpha| alpha != 0).count(), 1);
+    }
 }

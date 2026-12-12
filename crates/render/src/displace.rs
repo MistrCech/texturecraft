@@ -30,6 +30,7 @@ pub fn displaced(mesh: &Mesh, sets: &[TraceSet]) -> Option<Mesh> {
     if !sets.iter().any(|s| s.height_strength != 0.0 && s.composite.channels.contains_key(&Channel::Height)) {
         return None;
     }
+
     let verts = subdivide::vertices(mesh);
     let draws: Vec<Draw> = if mesh.submeshes.is_empty() {
         vec![(0, u32::try_from(mesh.indices.len()).ok()?, 0)]
@@ -88,6 +89,7 @@ impl Heights {
         if s.height_strength == 0.0 || !s.composite.channels.contains_key(&Channel::Height) {
             return None;
         }
+
         let (w0, h0) = (s.composite.resolution.max(1), s.composite.height.max(1));
         let mip = (w0 as f32 * spacing).max(1.0).log2().floor().clamp(0.0, 6.0) as u32;
         let k = 1u32 << mip;
@@ -117,6 +119,7 @@ impl Heights {
         if !(fx.is_finite() && fy.is_finite()) {
             return 0.0;
         }
+
         // Past one texel outside, every lookup clamps to the same edge texel, so clamping the
         // position first changes no result but keeps `x0 + 1` far from overflowing: a huge finite
         // UV saturates the `as isize` cast, and isize is 32 bits on wasm32.

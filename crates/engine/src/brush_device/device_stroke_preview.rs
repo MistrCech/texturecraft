@@ -10,5 +10,8 @@ pub struct DeviceStrokePreview<'a> {
     pub opacity: f32,
     /// The Eraser: the stroke scales the target's paint and coverage down instead of painting.
     pub erase: bool,
+    /// A clone or smudge: the stroke paints the values its device carries in place of `values`
+    /// or the mask gray.
+    pub pickup: bool,
     pub stroke: &'a dyn DeviceStroke,
 }

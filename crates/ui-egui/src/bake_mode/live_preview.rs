@@ -290,24 +290,21 @@ fn first_drag_size(map: BakedMap) -> BakeResolution {
     }
 }
 
-/// The preview bakes' own thread pool, a thread short of the cores, so the UI's parallel work never waits behind a preview; None where no pool can start
+/// The preview bakes' own thread pool, the worker threads less the cores kept for the UI, so the UI's parallel work never waits behind a preview; None where no pool can start
 #[cfg(not(target_arch = "wasm32"))]
-fn preview_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1).max(1));
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|index| format!("texturecraft-map-preview-{index}")).build();
-        if let Err(error) = &pool {
-            log::warn!("map previews share the global thread pool: {error}");
-        }
-        pool.ok()
-    })
-    .as_ref()
+fn preview_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    // Built again when Cores kept for the UI changes, so applied settings take effect at the next preview
+    static POOL: texturecraft_engine::formats::file_work::FileWorkPool = texturecraft_engine::formats::file_work::FileWorkPool::new("texturecraft-map-preview");
+    let pool = POOL.get();
+    if pool.is_none() {
+        log::warn!("map previews share the global thread pool: no preview pool could start");
+    }
+    pool
 }
 
 /// Web builds have no threads: the preview bakes on the UI thread
 #[cfg(target_arch = "wasm32")]
-fn preview_pool() -> Option<&'static rayon::ThreadPool> {
+fn preview_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
     None
 }
 

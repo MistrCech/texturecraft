@@ -5,7 +5,6 @@
 
 use bytemuck::{Pod, Zeroable};
 use texturecraft_compose::curvature_sizes::LEVEL_RADII;
-use wgpu::util::DeviceExt;
 
 use crate::gpu_trace::{entry, storage};
 

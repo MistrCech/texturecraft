@@ -50,6 +50,7 @@ fn parameters<T: Default + Serialize>(
         *parameters = T::default();
         return Some(json!({"maps": {map_key: {"parameters": parameters}}}));
     }
+
     None
 }
 

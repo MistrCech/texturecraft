@@ -33,7 +33,6 @@ type Faces = &'static [(&'static str, &'static str)];
 
 fn main() {
     let catalogs = i18n_build::embed();
-    deflate_assets();
     println!("cargo::rerun-if-env-changed=CRAFT_FONTS_DIR");
     println!("cargo::rerun-if-env-changed=CRAFT_FONTS_REQUIRED");
     let mut src = String::from("pub static CRAFT_FONTS: &[CraftFont] = &[\n");
@@ -171,32 +170,4 @@ fn subset(font: &FontRef, unicodes: &IntSet<u32>) -> Result<Vec<u8>, String> {
 fn out_name(file: &str, suffix: &str) -> String {
     let flat: String = file.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
     format!("craft-font-{flat}{suffix}")
-}
-
-/// The files a web build embeds deflated (the wasm is under a download budget): the icon font and the studio
-/// environment, from this crate's directory to the name they have under `OUT_DIR` (`name.deflate`). The other builds
-/// include the files themselves.
-const DEFLATED_ASSETS: &[(&str, &str)] =
-    &[("../../vendor/egui-phosphor/res/Phosphor.ttf", "Phosphor.ttf"), ("../../assets/hdr/studio_small_09_512.hdr", "studio_small_09_512.hdr")];
-
-/// Writes [`DEFLATED_ASSETS`] under `OUT_DIR` for the web build.
-fn deflate_assets() {
-    if !std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32") {
-        return;
-    }
-
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
-    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    for (source, name) in DEFLATED_ASSETS {
-        let source = manifest.join(source);
-        println!("cargo::rerun-if-changed={}", source.display());
-        let target = out.join(format!("{name}.deflate"));
-        let written = std::fs::read(&source)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| i18n_build::deflate(&bytes))
-            .and_then(|d| std::fs::write(&target, d).map_err(|e| e.to_string()));
-        if let Err(e) = written {
-            println!("cargo::error={}: {e}", source.display());
-        }
-    }
 }

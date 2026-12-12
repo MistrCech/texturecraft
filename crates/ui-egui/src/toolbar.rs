@@ -14,6 +14,8 @@ use crate::state::{Mode, ViewLayout};
 use crate::theme::{GUTTER, Tokens, card};
 use crate::widgets::{bar_slider, drawn_icon_button, icon_button, icon_button_without_tooltip, icon_dropdown_button, icon_dropdown_button_width};
 
+mod cache_status;
+
 const BAR_SPACING: f32 = 10.0;
 const COMPACT_BAR_SPACING: f32 = 4.0;
 const BAR_SEPARATOR_WIDTH: f32 = 6.0;
@@ -653,13 +655,11 @@ pub fn status_bar(app: &mut TextureCraftApp, ui: &mut egui::Ui) {
                 } else if let Some(msg) = app.session.log.last() {
                     ui.label(RichText::new(&msg.message).size(11.0).color(tk.text_dim));
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let gpu = app.gpu.as_ref().map(|g| g.adapter.as_str()).unwrap_or(tr("no GPU"));
-                    ui.label(
-                        RichText::new(trf("Version: {version} ({gpu})", &[("version", &texturecraft_engine::VERSION), ("gpu", &gpu)]))
-                            .size(11.0)
-                            .color(tk.text_dim),
-                    );
+
+                let id = ui.make_persistent_id("cache_status");
+                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                ui.scope_builder(egui::UiBuilder::new().scope_id(id).layout(layout), |ui| {
+                    cache_status::show(app, ui, tk);
                 });
             });
         });

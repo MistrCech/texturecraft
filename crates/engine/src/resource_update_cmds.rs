@@ -236,7 +236,7 @@ fn compare_with_file(
     (status, None)
 }
 
-/// Compare without allocating a second copy of the resource. Read to the checked end to detect I/O errors and growth.
+/// Compare without allocating a second copy of the resource. A file of the stored length is read to its end to detect I/O errors and growth.
 #[cfg(not(target_arch = "wasm32"))]
 fn file_matches(path: &std::path::Path, stored: &[u8]) -> Result<bool> {
     use std::io::{ErrorKind, Read};
@@ -244,15 +244,17 @@ fn file_matches(path: &std::path::Path, stored: &[u8]) -> Result<bool> {
     const CMD: &str = "resource.status";
     const CHUNK_BYTES: usize = 32 * 1024;
     let read_error = |error| bad(CMD, format!("cannot read {}: {error}", path.display()));
-    let too_large = || bad(CMD, format!("{} is too large (limit {} bytes)", path.display(), crate::resource_cmds::MAX_BYTES));
+    let grew = || bad(CMD, format!("{} grew while it was compared", path.display()));
     let mut file = crate::resource_cmds::open_resource_file(CMD, path)?;
     let len = file.metadata().map_err(read_error)?.len();
-    if len > crate::resource_cmds::MAX_BYTES as u64 {
-        return Err(too_large());
+
+    // Another length is another file: nothing to read (growth only matters to a file that may match)
+    if len != stored.len() as u64 {
+        return Ok(false);
     }
 
     let mut chunk = [0; CHUNK_BYTES];
-    let mut equal = len == stored.len() as u64;
+    let mut equal = true;
     for start in (0..len as usize).step_by(CHUNK_BYTES) {
         let end = (start + CHUNK_BYTES).min(len as usize);
         let part = &mut chunk[..end - start];
@@ -264,7 +266,7 @@ fn file_matches(path: &std::path::Path, stored: &[u8]) -> Result<bool> {
     }
 
     if file.read(&mut [0]).map_err(read_error)? > 0 {
-        return Err(too_large());
+        return Err(grew());
     }
 
     Ok(equal)

@@ -213,6 +213,7 @@ fn unique_name(s: &Session, base: &str) -> String {
     if !taken(base) {
         return base.to_string();
     }
+
     (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap_or_default()
 }
 
@@ -318,6 +319,7 @@ fn bookmark(s: &mut Session, slot: usize) -> Result<Value> {
     if slot >= s.doc.project.cameras.len() {
         return Err(bad("camera.bookmark", "no saved camera in that slot (see camera.list)"));
     }
+
     select(s, &json!({ "index": slot }))
 }
 

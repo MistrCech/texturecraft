@@ -104,6 +104,7 @@ fn the_big_preview_renders_after_a_rest_but_not_during_a_sweep() {
         if big_preview_ready(&mut h, first) || start.elapsed() > WORKER_TIMEOUT {
             break;
         }
+
         h.run_steps(1);
         std::thread::sleep(Duration::from_millis(10));
     }

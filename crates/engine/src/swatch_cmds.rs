@@ -1,7 +1,6 @@
 //! The project's colour swatches: the row under the colour picker, saved with the project
 
 use serde_json::{Value, json};
-use texturecraft_core::MAX_SWATCHES;
 
 use crate::commands::{CommandSpec, always, bad, color_param, u64p};
 use crate::{Result, Session, cmd};
@@ -25,9 +24,6 @@ fn list(session: &Session) -> Value {
 /// Adds `color` (clamped to 0..1) after the project's last swatch
 fn add(session: &mut Session, params: &Value) -> Result<Value> {
     let color = color_param("swatch.add", params, "color")?.ok_or_else(|| bad("swatch.add", "`color` is required: [r, g, b] or \"#rrggbb\""))?;
-    if session.doc.project.swatches.len() >= MAX_SWATCHES {
-        return Err(bad("swatch.add", format!("a project keeps at most {MAX_SWATCHES} swatches; remove one first")));
-    }
 
     let color = color.map(|part| part.clamp(0.0, 1.0));
     session.edit("Add swatch", |session| {

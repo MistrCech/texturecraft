@@ -92,6 +92,7 @@ pub(crate) fn checker_field(inp: &Inputs, geometry: u64, checker: &UvCheckerPara
         let (width, height) = (gbuf.width, gbuf.height);
         let island_colors = if checker.random_colors { island_colors(inp, seed) } else { HashMap::new() };
         let distances = (checker.border_width > 0.0).then(|| border_distances(gbuf, (width, height), block));
+        let grid = inp.tile_grid();
         let border_width_texels_2k = checker.border_width * BORDER_TEXELS_PER_WIDTH_2K;
         let light = checker.checker_color.map(linear_to_srgb);
         let border = checker.border_color.map(linear_to_srgb);
@@ -112,7 +113,7 @@ pub(crate) fn checker_field(inp: &Inputs, geometry: u64, checker: &UvCheckerPara
                 let color = if on_border {
                     border
                 } else {
-                    let uv = texel_coords(inp, x, y).uv;
+                    let uv = texel_coords(inp, grid, x, y).uv;
                     let light = island_colors.get(&triangle).copied().unwrap_or(light);
                     let at = (uv.x.rem_euclid(1.0) * REFERENCE_TILE_TEXELS, uv.y.rem_euclid(1.0) * REFERENCE_TILE_TEXELS);
                     checker_color(checker, light, at, texels_2k)

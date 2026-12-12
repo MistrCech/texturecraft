@@ -37,14 +37,17 @@ pub use alpha_params::AlphaParams;
 pub use brush::{Alignment, BrushAlpha, BrushSettings, FULL_TURN_DEGREES, MAX_RADIAL_COPIES, Shape, StampBlending, Symmetry, image_alpha, pressure_scale};
 pub use commit::{ChannelTexels, CommitSource, Staging, TexelFn, commit_coverage, commit_layer, commit_layer_texels, commit_mask, commit_mask_texels};
 pub use jitter::SeededJitter;
-pub use path::{CurveSpot, Lasso, SpaceCurve, SpacePiece, spline, spline_segments, spline_segments_with_corners, spline_with_corners};
-pub use pickup::{Pickup, PickupMode, smudge_in_place};
+pub use path::{
+    CurveSpot, Lasso, SpaceCurve, SpacePiece, spline, spline_segments, spline_segments_3d_stream, spline_segments_stream, spline_segments_with_corners,
+    spline_with_corners,
+};
+pub use pickup::{CloneSource, PICKUP_SOURCE_REFUSED, Pickup, PickupMode, SmudgeLane, SmudgeSource, smudge_in_place};
 pub use raster::{
-    Facing, RasterCtx, Reach, StrokeCanvas, UvStamp, fill_coverage, fill_triangles, footprint, footprint_uv, rasterize, rasterize_uv, surface_reach,
-    triangle_scan_texels,
+    Facing, RasterCtx, Reach, StrokeCanvas, UvStamp, fill_coverage, fill_coverage_surfaces, fill_triangle_surfaces, fill_triangles, footprint, footprint_uv,
+    non_owner_covers, rasterize, rasterize_uv, surface_reach,
 };
 pub use ribbon::{Ribbon, RibbonTiling, rasterize_ribbon, rasterize_ribbon_at};
 pub use stamp_source::StampSource;
 pub use stencil::ViewStencil;
-pub use stroke::{PickCtx, Stamp, Stroke, SurfaceHit, pick, pick_filtered};
-pub use visibility::{EyeDepth, screen_point};
+pub use stroke::{PickCtx, Stamp, Stroke, SurfaceHit, nearest_surface_filtered, pick, pick_filtered};
+pub use visibility::{DepthRaster, EyeDepth, screen_point};

@@ -9,9 +9,12 @@ pub enum SettingsPage {
     General,
     Shortcuts,
     Libraries,
+    /// AI agents in the open window: shown on the desktop.
+    Agents,
 }
 
 impl SettingsPage {
+    /// The pages every build shows; [`SettingsPage::Agents`] follows them where it is shown.
     pub const ALL: [SettingsPage; 3] = [SettingsPage::General, SettingsPage::Shortcuts, SettingsPage::Libraries];
 
     pub fn label(self) -> &'static str {
@@ -19,6 +22,7 @@ impl SettingsPage {
             SettingsPage::General => n_("General"),
             SettingsPage::Shortcuts => n_("Shortcuts"),
             SettingsPage::Libraries => n_("Libraries"),
+            SettingsPage::Agents => n_("AI Agents"),
         }
     }
 
@@ -27,6 +31,7 @@ impl SettingsPage {
             SettingsPage::General => ic::GEAR,
             SettingsPage::Shortcuts => ic::KEYBOARD,
             SettingsPage::Libraries => ic::GRID_FOUR,
+            SettingsPage::Agents => ic::ROBOT,
         }
     }
 }

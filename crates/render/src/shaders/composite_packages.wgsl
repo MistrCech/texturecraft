@@ -121,7 +121,7 @@ fn stack_at_second(effect: Operation, pixel: vec2<u32>) -> vec3<f32> {
 // An own-mask view reads channel defaults while the lit material is being prepared
 var<private> reading_own_layer: bool = false;
 
-// Set by layer_mask while it evaluates the lit layer's first mask (params.mask_view)
+// Select the alternate field slots while evaluating the lit layer's first mask
 var<private> mask_view_active: bool = false;
 
 // Prepare This Layer content before the mask to avoid inlining content in mask evaluation
@@ -141,7 +141,7 @@ fn this_layer_content(effect: Operation, texel: LayerTexel) -> vec4<f32> {
     return vec4(select(vec3(0.0), field.rgb / coverage, coverage > 1e-5), coverage);
 }
 
-// Share the base-content call site for an effect's image input
+// Share the layer_source call site for an effect's image input
 var<private> effect_input_cache: vec4<f32> = vec4(0.0);
 
 // Scalar effects read the first component of the registered image input

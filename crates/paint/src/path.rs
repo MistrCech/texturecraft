@@ -3,6 +3,7 @@
 //! ([`SpaceCurve`]): cubic pieces sampled by their length, walked in steps and searched for the point nearest a texel,
 //! for strokes laid along a path on the surface (dabs, or a band: [`crate::ribbon`]).
 
+use std::ops::{Add, Mul, Sub};
 use texturecraft_geom::glam::{Vec2, Vec3};
 
 /// Most samples per curve segment.
@@ -30,34 +31,85 @@ pub fn spline_segments(points: &[Vec2], closed: bool, step: f32) -> Vec<Vec<Vec2
 
 /// [`spline_segments`] with corner points as in [`spline_with_corners`]
 pub fn spline_segments_with_corners(points: &[Vec2], corners: &[bool], closed: bool, step: f32) -> Vec<Vec<Vec2>> {
-    segment_samples(points, corners, closed, step).map(Iterator::collect).collect()
+    spline_segments_stream(points, corners, closed, step).map(Iterator::collect).collect()
+}
+
+/// [`spline_segments_with_corners`] streamed one segment at a time: a segment's samples are
+/// computed only when that segment's iterator is consumed, so a caller that needs just one
+/// representation per segment does not build the others
+pub fn spline_segments_stream<'a>(
+    points: &'a [Vec2],
+    corners: &'a [bool],
+    closed: bool,
+    step: f32,
+) -> impl Iterator<Item = impl Iterator<Item = Vec2> + 'a> + 'a {
+    segment_samples(points, corners, closed, step)
+}
+
+/// [`spline_segments_stream`] through points in 3D, sampled about every `step` world units
+pub fn spline_segments_3d_stream<'a>(
+    points: &'a [Vec3],
+    corners: &'a [bool],
+    closed: bool,
+    step: f32,
+) -> impl Iterator<Item = impl Iterator<Item = Vec3> + 'a> + 'a {
+    segment_samples(points, corners, closed, step)
+}
+
+/// A curve point in any space: 2D (screen pixels, texels) or 3D (world units)
+trait CurvePoint: Copy + Default + Add<Output = Self> + Sub<Output = Self> + Mul<f32, Output = Self> {
+    fn length(self) -> f32;
+}
+
+impl CurvePoint for Vec2 {
+    fn length(self) -> f32 {
+        self.length()
+    }
+}
+
+impl CurvePoint for Vec3 {
+    fn length(self) -> f32 {
+        self.length()
+    }
 }
 
 /// Stream samples so a flat curve does not allocate and retain every segment alongside its output
-fn segment_samples<'a>(points: &'a [Vec2], corners: &'a [bool], closed: bool, step: f32) -> impl Iterator<Item = impl Iterator<Item = Vec2> + 'a> + 'a {
-    let n = points.len();
-    let wrap = move |i: isize| if closed { i.rem_euclid(n as isize) } else { i.clamp(0, n as isize - 1) };
-    let at = move |i: isize| points.get(wrap(i) as usize).copied().unwrap_or_default();
-    let corner = move |i: isize| corners.get(wrap(i) as usize).copied().unwrap_or(false);
-    let step = if step.is_finite() && step > 1e-6 { step } else { 1.0 };
-    let segments = if n < 2 {
+fn segment_samples<'a, P: CurvePoint>(
+    points: &'a [P],
+    corners: &'a [bool],
+    closed: bool,
+    step: f32,
+) -> impl Iterator<Item = impl Iterator<Item = P> + 'a> + 'a {
+    let point_count = points.len() as isize;
+    let wrap = move |index: isize| {
+        if closed { index.rem_euclid(point_count) } else { index.clamp(0, point_count - 1) }
+    };
+    let at = move |index: isize| points.get(wrap(index) as usize).copied().unwrap_or_default();
+    let corner = move |index: isize| corners.get(wrap(index) as usize).copied().unwrap_or(false);
+
+    // Small meshes can need tiny world-space steps
+    let step = if step.is_finite() && step > 0.0 { step } else { 1.0 };
+    let segment_count = if point_count < 2 {
         0
     } else if closed {
-        n
+        point_count
     } else {
-        n - 1
-    } as isize;
-    (0..segments).map(move |s| {
-        let (p1, p2) = (at(s), at(s + 1));
+        point_count - 1
+    };
 
-        // A corner ends its run: the neighbour beyond it is replaced by the corner itself
-        let p0 = if corner(s) { p1 } else { at(s - 1) };
-        let p3 = if corner(s + 1) { p2 } else { at(s + 2) };
-        let k = ((p2 - p1).length() / step).ceil().clamp(1.0, MAX_SEGMENT_SAMPLES) as usize;
-        (1..=k).map(move |j| {
-            let t = j as f32 / k as f32;
+    (0..segment_count).map(move |index| {
+        let (start, end) = (at(index), at(index + 1));
+
+        // Duplicate the corner in place of the neighbor beyond it to end the smooth run
+        let previous = if corner(index) { start } else { at(index - 1) };
+        let next = if corner(index + 1) { end } else { at(index + 2) };
+        let sample_count = ((end - start).length() / step).ceil().clamp(1.0, MAX_SEGMENT_SAMPLES) as usize;
+
+        (1..=sample_count).map(move |sample| {
+            let t = sample as f32 / sample_count as f32;
             let (t2, t3) = (t * t, t * t * t);
-            0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
+            (start * 2.0 + (end - previous) * t + (previous * 2.0 - start * 5.0 + end * 4.0 - next) * t2 + (start * 3.0 - previous - end * 3.0 + next) * t3)
+                * 0.5
         })
     })
 }
@@ -83,6 +135,7 @@ impl Lasso {
         if !(p.x >= self.lo.x && p.y >= self.lo.y && p.x <= self.hi.x && p.y <= self.hi.y) {
             return 0.0;
         }
+
         let mut inside = false;
         let mut d2 = f32::MAX;
         for (a, b) in self.poly.iter().zip(self.poly.iter().cycle().skip(1)) {
@@ -293,6 +346,18 @@ impl CurveSearch<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 3D curve on a small mesh samples at its tiny world-space step instead of one sample
+    #[test]
+    fn a_tiny_world_step_still_samples_the_curve() {
+        let points = [Vec3::ZERO, Vec3::new(2e-5, 1e-5, 0.0), Vec3::new(4e-5, 0.0, 0.0)];
+        let step = 1e-7;
+
+        let samples_per_segment: Vec<_> = spline_segments_3d_stream(&points, &[], false, step).map(Iterator::count).collect();
+
+        assert_eq!(samples_per_segment.len(), points.len() - 1);
+        assert!(samples_per_segment.iter().all(|&count| count > 1), "each segment is refined: {samples_per_segment:?}");
+    }
 
     #[test]
     fn spline_passes_through_the_points() {

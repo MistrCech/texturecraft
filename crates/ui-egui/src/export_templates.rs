@@ -867,10 +867,10 @@ pub fn load_library(app: &mut TextureCraftApp, storage: Option<&dyn eframe::Stor
         app.session.log.warnings(texturecraft_engine::log::LIBRARY_SOURCE, skipped.into_iter().map(|w| format!("Export template skipped: {w}")));
     }
     #[cfg(target_arch = "wasm32")]
-    for preset in storage.and_then(|s| eframe::get_value::<Vec<ExportPreset>>(s, STORAGE_KEY)).unwrap_or_default() {
-        if let Err(error) = app.session.export_presets.restore(preset) {
-            app.session.log.warnings(texturecraft_engine::log::LIBRARY_SOURCE, [format!("Export template skipped: {error}")]);
-        }
+    {
+        let saved = storage.and_then(|s| eframe::get_value::<Vec<ExportPreset>>(s, STORAGE_KEY)).unwrap_or_default();
+        let skipped = app.session.export_presets.restore_all(saved);
+        app.session.log.warnings(texturecraft_engine::log::LIBRARY_SOURCE, skipped.into_iter().map(|error| format!("Export template skipped: {error}")));
     }
 }
 

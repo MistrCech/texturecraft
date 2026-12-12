@@ -123,14 +123,33 @@ impl GeneratorFieldsGpu {
         Self { kernels: None, empty, built: BTreeMap::new() }
     }
 
+    /// Drop the kernels so the next build makes them anew: an allocation that failed while they
+    /// were made left an invalid buffer in them
+    pub(crate) fn forget_kernels(&mut self) {
+        self.kernels = None;
+    }
+
     /// Drop the fields of texture sets from `count` on
     pub(crate) fn retain_texture_sets(&mut self, count: usize) {
         self.built.retain(|&(ts, _), _| ts < count);
     }
 
+    /// The material and mask arrays retained for one texture set or capture.
+    pub(crate) fn cached_bytes(&self, ts: usize) -> u64 {
+        self.built
+            .range((ts, false)..=(ts, true))
+            .map(|(_, built)| {
+                let array = built.6.texture();
+                array.format().theoretical_memory_footprint(array.size())
+            })
+            .sum()
+    }
+
     /// Drop the fields of texture set `ts`
-    pub(crate) fn release(&mut self, ts: usize) {
-        self.built.retain(|&(built, _), _| built != ts);
+    pub(crate) fn release(&mut self, ts: usize) -> bool {
+        let material = self.built.remove(&(ts, false)).is_some();
+        let mask = self.built.remove(&(ts, true)).is_some();
+        material || mask
     }
 
     /// Drop the fields whose mesh or UV coverage is gone

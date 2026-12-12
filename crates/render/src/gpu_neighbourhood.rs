@@ -9,7 +9,6 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use texturecraft_core::{ChannelKind, Filter, HighpassSpace};
-use wgpu::util::DeviceExt;
 
 #[path = "gpu_neighbourhood_box.rs"]
 pub(crate) mod box_family;
@@ -24,6 +23,12 @@ const LINE_WORKGROUP: u32 = 64;
 const APPLY_WORKGROUP: u32 = 8;
 const BOX_PASSES: usize = 3;
 
+/// Independent sliding windows keep both axes parallel even on a wide, shallow band.
+fn box_groups(width: u32, height: u32, vertical: bool, radius: u32) -> [u32; 2] {
+    let (length, lines) = if vertical { (height, width) } else { (width, height) };
+    [lines.div_ceil(LINE_WORKGROUP), length.div_ceil(radius.max(32))]
+}
+
 /// P4: the box family (wrap, Highpass space and alpha, Pixelate alpha, gradient pre-blur, Glow,
 /// Drop Shadow, Mask Outline).
 pub(crate) const BOX_KINDS: Range<u32> = 16..24;
@@ -36,9 +41,15 @@ pub(crate) const WHOLE_SET_KINDS: Range<u32> = 48..56;
 
 mod budget;
 mod budget_guard;
+#[cfg(not(target_arch = "wasm32"))]
+mod filter_compile_state;
+#[cfg(not(target_arch = "wasm32"))]
+mod filter_pipelines;
 mod kind;
 mod neighbourhood_filter;
 mod neighbourhood_gpu;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use filter_pipelines::FilterPipelines;
 mod neighbourhood_region;
 mod params;
 mod stage_inputs;

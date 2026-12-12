@@ -284,8 +284,8 @@ const EFFECT_OPACITY_WIDTH: f32 = 36.0;
 const EFFECT_REMOVE_WIDTH: f32 = 17.0;
 /// Hover tint of alternating layer rows
 const ALTERNATE_LAYER_SHADE: f32 = 0.45;
-/// Maximum layer-tree nesting shown by the dock
-const MAX_LAYER_TREE_DEPTH: usize = 12;
+/// Layer-tree nesting shown by the dock: every level a project can hold
+const MAX_LAYER_TREE_DEPTH: usize = texturecraft_engine::core::project::MAX_DEPTH;
 
 /// Width of the drop indicators: the line above a row and the outline round it or its mask
 const DROP_STROKE: f32 = 2.0;
@@ -403,6 +403,10 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), row_height));
     let row = ui.interact(rect, ui.scope_id().with(("layer_row", layer.id.0)), Sense::click_and_drag());
     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, highlighted, &layer.name));
+
+    // Add bitmap mask's texture picker, opened from the empty mask slot or the context menus
+    let picker = ui.make_persistent_id(("bitmap_mask_picker", layer.id.0));
+
     if app.layer_panel.reveal == Some(layer.id) {
         app.layer_panel.reveal = None;
         row.scroll_to_me(None);
@@ -520,7 +524,7 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
         }
     }
 
-    thumbnail_context_menu(ui, &content_response, content_label, &layer.name, content_target, |ui| layer_context_menu(app, ui, layer, true));
+    thumbnail_context_menu(ui, &content_response, content_label, &layer.name, content_target, |ui| layer_context_menu(app, ui, layer, true, picker));
     effect_stack_thumbnail(app, &painter, &tokens, &content_response, content_stack);
 
     x = thumbnail.right() + THUMBNAIL_SPACING;
@@ -582,7 +586,11 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
         if !mask_enabled {
             painter.line_segment([mask_rect.left_top(), mask_rect.right_bottom()], Stroke::new(HIDDEN_STRIKE_WIDTH, tokens.danger));
         }
-        thumbnail_context_menu(ui, &mask_response, mask_label, &layer.name, mask_target, |ui| mask_management_menu(app, ui, layer, true));
+        thumbnail_context_menu(ui, &mask_response, mask_label, &layer.name, mask_target, |ui| {
+            mask_management_menu(app, ui, layer, true);
+            ui.separator();
+            crate::layer_toolbar::effect_menu_items(app, ui, layer, false, true);
+        });
         effect_stack_thumbnail(app, &painter, &tokens, &mask_response, mask_stack);
         ui.ctx().accesskit_node_builder(mask_response.id, |node| node.set_description(if mask_enabled { tr("Mask on") } else { tr("Mask off") }));
 
@@ -604,9 +612,7 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
         if slot.hovered() {
             painter.text(mask_rect.center(), egui::Align2::CENTER_CENTER, ic::PLUS, egui::FontId::proportional(EYE_FONT_SIZE), tokens.text);
         }
-        let picker = ui.make_persistent_id(("bitmap_mask_picker", layer.id.0));
         egui::Popup::menu(&slot).show(|ui| crate::layer_toolbar::mask_slot_menu(app, ui, layer, picker));
-        crate::layer_toolbar::bitmap_picker(app, &row, picker, layer.id);
     }
 
     x = mask_rect.right() + THUMBNAIL_GAP;
@@ -768,7 +774,8 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
         }
         Some(Asset::Alpha(_) | Asset::Texture(_)) | None => {}
     }
-    row.context_menu(|ui| layer_context_menu(app, ui, layer, false));
+    row.context_menu(|ui| layer_context_menu(app, ui, layer, false, picker));
+    crate::layer_toolbar::bitmap_picker(app, &row, picker, layer.id);
 }
 
 /// Expose the thumbnail as a focusable control and use the same popup for pointer and keyboard.
@@ -810,7 +817,7 @@ fn content_glyph(p: &egui::Painter, tk: &Tokens, thumb: Rect, layer: &Layer) {
             let c = match f.source(Channel::BaseColor) {
                 Source::Uniform(v) => v,
                 Source::Procedural { low, high, .. } => [(low[0] + high[0]) * 0.5, (low[1] + high[1]) * 0.5, (low[2] + high[2]) * 0.5],
-                Source::Image { .. } | Source::Anchor { .. } | Source::Graph(_) => [0.5; 3],
+                Source::Image { .. } | Source::ImageTiles { .. } | Source::Anchor { .. } | Source::Graph(_) => [0.5; 3],
             };
             crate::thumbs::paint_sphere(p, thumb.center(), thumb.width() * 0.34, c);
         }
@@ -1198,6 +1205,7 @@ fn geometry_mask_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer) {
     if parts.len() < 2 {
         return;
     }
+
     let lid = layer.id.0;
     let shown = layer.geometry_mask.as_ref().and_then(|m| m.parts()).unwrap_or(parts.as_slice());
     // The mask holds one restriction: editing parts would replace a UV-tile one
@@ -1325,7 +1333,8 @@ const CONTEXT_MENU_MIN_WIDTH: f32 = 230.0;
 const TAG_SWATCH_SIZE: f32 = 16.0;
 const TAG_SWATCH_RADIUS: f32 = 2.0;
 
-fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, content_thumbnail: bool) {
+/// `picker`: the row's Add bitmap mask texture picker
+fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, content_thumbnail: bool, picker: egui::Id) {
     let tokens = Tokens::get(ui.ctx());
     ui.set_min_width(CONTEXT_MENU_MIN_WIDTH);
     let layer_id = layer.id.0;
@@ -1353,6 +1362,11 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
 
     run(app, ui, tr("Add white mask"), "mask.add.white", json!({"layer": layer_id}), layer.mask.is_none());
     run(app, ui, tr("Add black mask"), "mask.add.black", json!({"layer": layer_id}), layer.mask.is_none());
+    if ui.button(tr("Add bitmap mask")).clicked() {
+        crate::resource_picker::toggle(ui.ctx(), picker);
+        ui.close();
+    }
+
     run(app, ui, tr("Add mask with color selection"), "mask.add.colorSelection", json!({"layer": layer_id}), true);
     run(app, ui, tr("Add mask with height combination"), "mask.add.heightCombination", json!({"layer": layer_id}), true);
     if !content_thumbnail {
@@ -1366,6 +1380,10 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
     ui.separator();
     let flatten = if layer.is_group() { tr("Flatten folder") } else { tr("Flatten layer") };
     run(app, ui, flatten, "layer.flatten", json!({"layer": layer_id}), true);
+    let project = &app.session.doc.project;
+    let source = project.content_layer(layer.id).map_or(layer.id, |source| source.id);
+    let instanced = !texturecraft_engine::layer_ops::instances_of(project, source).is_empty();
+    run(app, ui, tr("Flatten all instances"), "layer.flattenInstances", json!({"layer": layer_id}), instanced);
     #[cfg(not(target_arch = "wasm32"))]
     if ui.button(tr("Create smart material")).clicked() {
         let file = crate::library_dir().join(format!("{}.tcmat", texturecraft_engine::formats::sanitize_resource_name(&layer.name)));
@@ -1391,7 +1409,7 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
     };
     run(app, ui, tr("Paste effect"), "effect.paste", params, paste_effect);
     let paste_instance = crate::menus::enabled(app, "layer.pasteInstance");
-    run(app, ui, tr("Paste as instance"), "layer.pasteInstance", json!({}), paste_instance);
+    run(app, ui, tr("Paste layer as instance"), "layer.pasteInstance", json!({}), paste_instance);
     run(app, ui, tr("Duplicate layer(s)"), "layer.duplicate", json!({"layer": layer_id}), true);
     let many_sets = app.session.set_count() > 1;
     run(app, ui, tr("Instantiate across texture sets"), "layer.instantiateAll", json!({"layer": layer_id}), many_sets);
@@ -1420,7 +1438,7 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
     });
     if !content_thumbnail || has_content_stack {
         ui.separator();
-        crate::layer_toolbar::effect_menu_items(app, ui, layer, content_thumbnail);
+        crate::layer_toolbar::effect_menu_items(app, ui, layer, content_thumbnail, false);
     }
 }
 
@@ -1459,6 +1477,19 @@ fn mask_management_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, m
     if ui.add_enabled(mask_on, egui::Button::new(tr("Export mask to file..."))).clicked() {
         export_mask_file(app, layer);
         ui.close();
+    }
+
+    let can_paste = app.session.mask_clipboard.is_some();
+    for (label, command, enabled) in [(tr("Copy mask"), "mask.copy", has_mask), (tr("Paste mask"), "mask.paste", can_paste)] {
+        let mut button = egui::Button::new(label);
+        if let Some(shortcut) = crate::keymap::shortcut_of(&app.ui.keymap, command) {
+            button = button.shortcut_text(shortcut);
+        }
+        if ui.add_enabled(enabled, button).clicked() {
+            app.run("layer.select", json!({"layer": layer_id, "target": target}));
+            app.run(command, json!({"layer": layer_id}));
+            ui.close();
+        }
     }
     if ui.add_enabled(mask_on, egui::Button::new(tr("Copy mask to clipboard"))).clicked() {
         copy_mask(app, ui.ctx(), layer.id);
@@ -2573,6 +2604,10 @@ fn effect_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, effe
                 Source::Procedural { pattern, .. } => tr(pattern.kind.label()).to_string(),
                 Source::Image { name, .. } => trf("Image: {name}", &[("name", name)]),
                 Source::Graph(graph) => trf("Graph: {name}", &[("name", &graph.name)]),
+                Source::ImageTiles { tiles, .. } => {
+                    let first = tiles.values().next().cloned().unwrap_or_default();
+                    trf("Image: {name}", &[("name", &first)])
+                }
             };
 
             let (rect, source_response) = ui.allocate_exact_size(vec2(ui.available_width(), crate::placed_fill_slot::SLOT_HEIGHT), Sense::click());
@@ -2590,7 +2625,7 @@ fn effect_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, effe
             let tabs = || crate::fill_material_panel::source_tabs(&app.session, &anchors, Color32::from_gray(204), false);
             let picked = crate::resource_picker::show(&source_response, popup, &mut app.thumbs, current.as_ref(), current != Some(SourceChoice::Uniform), tabs);
             let anchor_channel = if let Source::Anchor { channel, .. } = source { *channel } else { Channel::Height };
-            let params = match picked.filter(|choice| current.as_ref() != Some(choice)) {
+            let params = match picked.filter(|choice| crate::fill_material_panel::replaces_source(source, current.as_ref(), choice)) {
                 Some(SourceChoice::Procedural(kind)) => Some(json!({"effect": id, "procedural": kind.label()})),
                 Some(SourceChoice::Image(image)) => Some(json!({"effect": id, "image": image})),
                 Some(SourceChoice::Uniform) => Some(json!({"effect": id, "value": 1.0})),
@@ -2632,7 +2667,7 @@ fn effect_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, effe
                     });
                     ui.label(RichText::new(tr("Colors read as gray. Add a levels or blur effect above to shape the result.")).color(tokens.text_dim));
                 }
-                Source::Image { .. } => {
+                Source::Image { .. } | Source::ImageTiles { .. } => {
                     projection_editor(app, ui, projection, "effect.set", &json!({"effect": id}), &format!("maskfill{id}"));
                 }
                 Source::Procedural { pattern, .. } => {

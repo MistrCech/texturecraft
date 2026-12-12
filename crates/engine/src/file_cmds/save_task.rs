@@ -48,14 +48,12 @@ impl SaveTask {
         drop(self.mesh);
 
         let path = Path::new(&self.target.path);
-        let replay_omitted = reservation.save_reporting(path, &self.archive, progress).map_err(fe)?;
+        match progress {
+            Some(progress) => reservation.save_with_progress(path, &self.archive, progress),
+            None => reservation.save(path, &self.archive),
+        }
+        .map_err(fe)?;
 
-        Ok(SaveOutput {
-            path: self.target.path,
-            project_id: self.target.project_id,
-            saved_revision: self.target.saved_revision,
-            adopt: self.target.adopt,
-            replay_omitted,
-        })
+        Ok(SaveOutput { path: self.target.path, project_id: self.target.project_id, saved_revision: self.target.saved_revision, adopt: self.target.adopt })
     }
 }

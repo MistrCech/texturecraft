@@ -58,10 +58,6 @@ const OCCLUSION_DEPTH_POWER: f32 = 1.0654;
 /// How dark a fully occluding horizon makes the occlusion (fitted)
 const OCCLUSION_STRENGTH: f32 = 0.3232;
 
-/// Most micro maps cached, and the bytes they may hold (the newest is kept whatever its size), like the curvature sizes they feed
-const CACHE_ENTRIES: usize = 8;
-const CACHE_BYTES: usize = 256 << 20;
-
 /// The UV of each texel's center in a `size` block, row by row
 fn block_uvs((width, height): (u32, u32)) -> impl Iterator<Item = [f32; 2]> {
     (0..height).flat_map(move |y| (0..width).map(move |x| [(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32]))

@@ -28,20 +28,22 @@ pub(crate) fn input_card(
 ) {
     let tokens = Tokens::get(sheet.ui.ctx());
     let input = slot.id();
+    let image_name = match source {
+        Some(Source::Image { name, .. }) => Some(name),
+        Some(Source::ImageTiles { tiles, .. }) => representative_tile(tiles, |name| app.session.images.contains_key(name)),
+        _ => None,
+    };
     let line = match (source, slot) {
         (None, GeneratorInputSlot::Map(map)) => trf("Mesh map: {map}", &[("map", &tr(baked_map_label(map)))]),
         (None, _) => tr("Empty").to_string(),
         (Some(Source::Uniform(_)), _) => tr("Uniform value").to_string(),
-        (Some(Source::Image { name, .. }), _) => trf("Image: {name}", &[("name", name)]),
+        (Some(Source::Image { .. } | Source::ImageTiles { .. }), _) => trf("Image: {name}", &[("name", &image_name.map_or("", String::as_str))]),
         (Some(Source::Anchor { anchor, channel, .. }), _) => anchor_label(app, *anchor, *channel),
         (Some(Source::Procedural { .. }), _) => tr("Procedural").to_string(),
         (Some(Source::Graph(graph)), _) => trf("Graph: {name}", &[("name", &graph.name)]),
     };
 
-    let image = match source {
-        Some(Source::Image { name, .. }) => app.session.images.get(name).map(|image| app.thumbs.image(sheet.ui.ctx(), name, image)),
-        _ => None,
-    };
+    let image = image_name.and_then(|name| app.session.images.get(name).map(|image| app.thumbs.image(sheet.ui.ctx(), name, image)));
     let baked = match slot {
         GeneratorInputSlot::Map(map) => app.session.doc.baked.get(&app.session.ts()).is_some_and(|baked| baked.maps.contains_key(&map)),
         _ => false,
@@ -49,7 +51,7 @@ pub(crate) fn input_card(
     let picture = |painter: &Painter, rect: Rect| {
         let gray = |value: f32| egui::Color32::from_gray((value.clamp(0.0, 1.0) * 255.0).round() as u8);
         match (source, slot) {
-            (Some(Source::Image { .. }), _) => match &image {
+            (Some(Source::Image { .. } | Source::ImageTiles { .. }), _) => match &image {
                 Some(texture) => {
                     painter.image(texture.id(), rect, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
                 }
@@ -108,7 +110,10 @@ pub(crate) fn input_card(
         tabs
     };
     let picked = resource_picker::show(&response.pick, popup, &mut app.thumbs, current.as_ref(), current.is_some(), tabs);
-    match picked.filter(|choice| Some(choice) != current.as_ref()) {
+    match picked.filter(|choice| match (source, &current) {
+        (Some(source), Some(current)) => crate::fill_material_panel::replaces_source(source, Some(current), choice),
+        _ => current.is_none(),
+    }) {
         Some(SourceChoice::Uniform) => {
             app.run("effect.set", json!({"effect": id, "input": input, "inputValue": slot.neutral()}));
         }
@@ -133,5 +138,23 @@ pub(crate) fn input_card(
     }
     if !in_card {
         sheet.close_card();
+    }
+}
+
+/// Pick the first loaded tile in UV order, falling back to the first assigned name.
+fn representative_tile(tiles: &std::collections::BTreeMap<u32, String>, loaded: impl Fn(&str) -> bool) -> Option<&String> {
+    tiles.values().find(|name| loaded(name)).or_else(|| tiles.values().next())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::representative_tile;
+
+    #[test]
+    fn a_udim_set_is_named_and_shown_by_the_same_tile() {
+        let tiles = [(1001, "unloaded.png".to_owned()), (1002, "loaded.png".to_owned())].into();
+
+        assert_eq!(representative_tile(&tiles, |name| name == "loaded.png").map(String::as_str), Some("loaded.png"));
+        assert_eq!(representative_tile(&tiles, |_| false).map(String::as_str), Some("unloaded.png"));
     }
 }

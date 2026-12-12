@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use texturecraft_geom::glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
-use super::{RawMesh, check_triangles, check_vertices};
+use super::{RawMesh, check_vertices};
 use crate::{FormatError, Result, malformed};
 
 const KIND: &str = "glTF";
@@ -20,17 +20,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
 }
 
 fn limits() -> craft_mesh::Limits {
-    craft_mesh::Limits {
-        max_vertices: super::MAX_VERTICES,
-        max_triangles: texturecraft_geom::MAX_TRIANGLES,
-        max_meshes: super::MAX_VERTICES,
-        max_parts: super::MAX_VERTICES,
-        max_materials: super::MAX_VERTICES,
-        max_depth: MAX_DEPTH,
-        max_nodes: MAX_NODE_VISITS,
-        max_data_bytes: super::MAX_MESH_FILE_BYTES as usize,
-        ..craft_mesh::Limits::default()
-    }
+    craft_mesh::Limits { max_depth: MAX_DEPTH, max_nodes: MAX_NODE_VISITS, ..super::mesh_reader_limits() }
 }
 
 fn convert_error(e: craft_mesh::Error) -> FormatError {
@@ -55,13 +45,14 @@ fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
         if visits > MAX_NODE_VISITS {
             return Err(FormatError::TooLarge(format!("the glTF scene has more than {MAX_NODE_VISITS} node instances")));
         }
+
         let Some(node) = scene.nodes.get(index) else {
             return Err(malformed(KIND, format!("node {index} does not exist")));
         };
+
         let m = parent * Mat4::from_cols_array(&node.transform.map(|v| v as f32));
         if let Some(cam_idx) = node.camera
             && let Some(cam) = scene.cameras.get(cam_idx)
-            && raw.cameras.len() < super::MAX_CAMERAS
         {
             let (fov, ortho_half_height) = match cam.projection {
                 craft_mesh::Projection::Perspective { yfov, .. } => (yfov.to_degrees() as f32, None),
@@ -87,6 +78,7 @@ fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
         if depth >= MAX_DEPTH {
             return Err(malformed(KIND, "the node hierarchy is nested too deeply (or cyclic)"));
         }
+
         stack.extend(node.children.iter().rev().map(|&c| (c, m, depth + 1)));
     }
     match attrs.uv_seen {
@@ -95,6 +87,7 @@ fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
         (false, true) => {}
     }
     raw.colors = attrs.color_seen.then_some(attrs.colors);
+
     Ok(raw)
 }
 
@@ -108,7 +101,6 @@ struct Attrs {
     colors: Vec<Vec4>,
     color_seen: bool,
     seen_materials: HashSet<String>,
-    triangles: usize,
 }
 
 fn add_part(
@@ -124,8 +116,6 @@ fn add_part(
     if tris.is_empty() {
         return Ok(());
     }
-    check_triangles(attrs.triangles, tris.len())?;
-    attrs.triangles += tris.len();
 
     let linear_transform = Mat3::from_mat4(transform);
     let normal_transform = linear_transform.inverse().transpose();
@@ -218,6 +208,7 @@ fn base_color(raw: &mut RawMesh, scene: &craft_mesh::Scene, material: &craft_mes
             raw.warnings.push(format!("the base color texture of {name} uses UV set {}; only the first is read", info.uv_set));
             return None;
         }
+
         scene.images.get(info.image).and_then(|im| im.data.clone())
     });
     if image.is_some() || factor != Vec4::ONE {

@@ -7,8 +7,6 @@ use egui::{
 };
 use egui_phosphor::regular as ic;
 
-use texturecraft_engine::core::MAX_SWATCHES;
-
 use super::slider::KNOB_RADIUS;
 use super::value_text_draft::ValueTextDraft;
 use super::{CONTROL_HEIGHT, CONTROL_RADIUS, GLYPH_SIZE, GLYPH_TARGET, PropertySheet, ROW_HEIGHT, SIDE_PADDING_POINTS, SMALL_TEXT_SIZE, TEXT_SIZE};
@@ -407,7 +405,7 @@ impl PropertySheet<'_> {
         self.ui.painter().text(pos2(self.left, caption.center().y), Align2::LEFT_CENTER, tr("Swatches"), semibold(SMALL_TEXT_SIZE), tokens.text);
         self.space(SWATCHES_CAPTION_AIR);
 
-        let count = swatches.len().min(MAX_SWATCHES);
+        let count = swatches.len();
         let pitch = SWATCH_CHIP + SWATCH_CHIP_GAP;
         let per_row = (((self.right - self.left + SWATCH_CHIP_GAP) / pitch).floor() as usize).max(1);
         let chips = count + 1;
@@ -420,9 +418,10 @@ impl PropertySheet<'_> {
         };
 
         let (mut applied, mut edit) = (None, None);
-        for (index, &color) in swatches.iter().take(MAX_SWATCHES).enumerate() {
+        for (index, &color) in swatches.iter().enumerate() {
             let chip = chip_at(index);
-            // Keyed by its colour too: a chip whose swatch moved (the list changed under an open menu) closes that menu
+
+            // Include the colour so moving a swatch closes its old menu
             let chip_id = self.next_id().with(color.map(f32::to_bits));
             let response = self.ui.interact(chip, chip_id, Sense::click());
             response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("#{}", hex(state.space.shown(color)))));
@@ -440,16 +439,15 @@ impl PropertySheet<'_> {
         }
 
         let add = chip_at(count);
-        let room = count < MAX_SWATCHES;
         let label = tr("Add swatch");
         let add_id = self.next_id();
-        let response = self.tip(self.ui.interact(add, add_id, if room { Sense::click() } else { Sense::hover() }), label);
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, room, label));
-        let (border, glyph) = if response.hovered() && room { (tokens.accent, tokens.text) } else { (tokens.field_border, tokens.text_dim) };
+        let response = self.tip(self.ui.interact(add, add_id, Sense::click()), label);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+        let (border, glyph) = if response.hovered() { (tokens.accent, tokens.text) } else { (tokens.field_border, tokens.text_dim) };
         let painter = self.ui.painter();
         painter.rect_stroke(add, CornerRadius::same(SWATCH_CHIP_RADIUS), Stroke::new(1.0, border), StrokeKind::Inside);
         painter.text(add.center(), Align2::CENTER_CENTER, ic::PLUS, FontId::proportional(PLUS_GLYPH_SIZE), glyph);
-        if room && response.clicked() {
+        if response.clicked() {
             edit = Some(SwatchEdit::Add(state.linear));
         }
         self.drawn(block.bottom());

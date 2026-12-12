@@ -38,6 +38,7 @@ mod platform {
         if !app_frame {
             return None;
         }
+
         let target = match cc.window_handle().ok()?.as_raw() {
             RawWindowHandle::Win32(h) => h.hwnd.get(),
             _ => return None,
@@ -77,6 +78,7 @@ mod platform {
         if without.raw() == style.raw() {
             return;
         }
+
         hwnd.set_style(without);
         let _ = hwnd.SetWindowPos(
             HwndPlace::None,
@@ -94,9 +96,11 @@ mod platform {
         if !hwnd.IsZoomed() {
             return;
         }
+
         let (Ok(r), Ok(mi)) = (hwnd.GetWindowRect(), hwnd.MonitorFromWindow(co::MONITOR::DEFAULTTONEAREST).GetMonitorInfo()) else {
             return;
         };
+
         let (m, w) = (mi.rcMonitor, mi.rcWork);
         let (rect, monitor, work) = ((r.left, r.top, r.right, r.bottom), (m.left, m.top, m.right, m.bottom), (w.left, w.top, w.right, w.bottom));
         // The taskbars are looked up (a few `FindWindowEx` calls) only while the window covers its
@@ -106,9 +110,11 @@ mod platform {
         else {
             return;
         };
+
         let (Some(width), Some(height)) = (right.checked_sub(left), bottom.checked_sub(top)) else {
             return;
         };
+
         // The frame moves while winit keeps the client rect on the work area: `NOCOPYBITS` and the
         // invalidation have the whole window drawn again instead of the old frame's pixels being
         // copied into the title bar.
@@ -133,6 +139,7 @@ mod platform {
                 let Ok(Some(tray)) = HWND::NULL.FindWindowEx(after.as_ref(), AtomStr::from_str(class), None) else {
                     break;
                 };
+
                 if let Ok(r) = tray.GetWindowRect() {
                     edges.extend(super::taskbar_edge((r.left, r.top, r.right, r.bottom), monitor));
                 }
@@ -174,6 +181,7 @@ fn clamped_rect(rect: Rect, monitor: Rect, work: Rect) -> Option<Rect> {
     if ml >= mr || mt >= mb || wl < ml || wt < mt || wr > mr || wb > mb || wl >= wr || wt >= wb {
         return None;
     }
+
     // On an edge with a taskbar, the offsets from the monitor and from the work area can both
     // look like a border, so only the edges without one are read.
     let border = [
@@ -194,6 +202,7 @@ fn clamped_rect(rect: Rect, monitor: Rect, work: Rect) -> Option<Rect> {
     {
         return None;
     }
+
     let corrected = (wl.checked_sub(border)?, wt.checked_sub(border)?, wr.checked_add(border)?, wb.checked_add(border)?);
     (corrected != rect).then_some(corrected)
 }
@@ -225,6 +234,7 @@ fn taskbar_edge(taskbar: Rect, monitor: Rect) -> Option<Edge> {
     if tl >= tr || tt >= tb || ml >= mr || mt >= mb || tr <= ml || tl >= mr || tb <= mt || tt >= mb {
         return None;
     }
+
     // The center and the distances are doubled, so nothing is rounded.
     let (cx, cy) = (tl + tr, tt + tb);
     [(Edge::Left, cx - 2 * ml), (Edge::Top, cy - 2 * mt), (Edge::Right, 2 * mr - cx), (Edge::Bottom, 2 * mb - cy)]
@@ -241,6 +251,7 @@ fn short_of_autohide_taskbars(rect: Rect, monitor: Rect, work: Rect, taskbars: &
     if !covers(rect, monitor) {
         return None;
     }
+
     let (mut l, mut t, mut r, mut b) = rect;
     for edge in taskbars {
         match edge {

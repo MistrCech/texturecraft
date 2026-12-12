@@ -19,6 +19,7 @@ use texturecraft_core::{Channel, Project};
 use texturecraft_geom::{Mesh, NO_TRI, UvGBuffer};
 use texturecraft_texel::linear_to_srgb;
 
+use crate::ImportError;
 use crate::resources::CacheImage;
 
 /// Mean difference at or below this many 8-bit steps counts as reproduced (rounding level).
@@ -97,7 +98,7 @@ pub struct SetScene<'a> {
 }
 
 /// Composites `channels` of the set (its stack as it stands).
-pub fn composite(scene: &SetScene, channels: &[Channel]) -> Option<(Composite, UvGBuffer)> {
+pub fn composite(scene: &SetScene, channels: &[Channel]) -> Result<(Composite, UvGBuffer), ImportError> {
     with_inputs(scene, |inp| {
         let (w, h) = (inp.gbuf.width, inp.gbuf.height);
         let mut out = Composite::with_size(channels, w, h);
@@ -107,14 +108,14 @@ pub fn composite(scene: &SetScene, channels: &[Channel]) -> Option<(Composite, U
 }
 
 /// Prepare the graph sources the editable project will use for its first view.
-pub fn prepare_graphs(scene: &SetScene) {
-    let _ = with_inputs(scene, prepare_texture_set_graphs);
+pub fn prepare_graphs(scene: &SetScene) -> Result<(), ImportError> {
+    with_inputs(scene, prepare_texture_set_graphs).map(|_| ())
 }
 
-fn with_inputs<T>(scene: &SetScene, run: impl FnOnce(&Inputs<'_>) -> T) -> Option<(T, UvGBuffer)> {
-    let set = scene.project.texture_set(scene.ts).ok()?;
+fn with_inputs<T>(scene: &SetScene, run: impl FnOnce(&Inputs<'_>) -> T) -> Result<(T, UvGBuffer), ImportError> {
+    let set = scene.project.texture_set(scene.ts).map_err(|error| ImportError::Invalid(error.to_string()))?;
     let (w, h) = set.size();
-    let gbuf = UvGBuffer::new(scene.mesh, set.material, w, h);
+    let gbuf = UvGBuffer::try_new(scene.mesh, set.material, w, h).map_err(|error| ImportError::Invalid(error.to_string()))?;
     let inp = Inputs {
         project: scene.project,
         ts: scene.ts,
@@ -128,7 +129,7 @@ fn with_inputs<T>(scene: &SetScene, run: impl FnOnce(&Inputs<'_>) -> T) -> Optio
         graphs: scene.graphs,
         bounds: scene.mesh.bounds(),
     };
-    Some((run(&inp), gbuf))
+    Ok((run(&inp), gbuf))
 }
 
 /// Our composite of `channel` against a stored result image of the same size, on the mesh's texels; `default` is what

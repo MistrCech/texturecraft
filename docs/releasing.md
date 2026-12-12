@@ -32,7 +32,7 @@ release push. An org admin completes the following setup for this repo:
    Those twelve (`APPLE_*` and `KEYCHAIN_PASSWORD`, `AZURE_*`) are all a signed release needs;
    `GITHUB_TOKEN` is provided by Actions.
 4. Add the repo to the org's **Default runner group** (Settings → Actions → Runner groups) for the
-   larger macOS runner (`macos-15-xlarge`). The FreeBSD release job runs its VM on `ubuntu-latest`.
+   larger macOS runner (`macos-15-xlarge`). The FreeBSD release job runs a FreeBSD 15.1 VM on `ubuntu-latest`. Prebuilt FreeBSD release archives target FreeBSD 15.1 or newer, not 14.x.
 
 ### 2. Set the version
 
@@ -108,7 +108,7 @@ All file names are `texturecraft-<version>-<platform>-<arch>.<ext>`, written to 
 | Windows x64, x86, arm64 | `-windows-<arch>.msi`, `-windows-<arch>-portable.zip` | `packaging/windows/package.ps1` |
 | Linux x86_64, aarch64 (Ubuntu 22.04, glibc 2.35) | `.AppImage` + `.AppImage.zsync`, `.deb`, `.rpm`, `.tar.gz` | `packaging/linux/package.sh` |
 | Flatpak x86_64, aarch64 | `-linux-<arch>.flatpak`, repackaged from the Linux tarball | `packaging/linux/flatpak-bundle.sh` |
-| FreeBSD x86_64 and aarch64 (aarch64 is cross-compiled in the x86_64 VM) | `-freebsd-<arch>.tar.gz` | `packaging/freebsd/package.sh` |
+| FreeBSD 15.1+ x86_64 and aarch64 (aarch64 is cross-compiled in the x86_64 VM) | `-freebsd-<arch>.tar.gz` | `packaging/freebsd/package.sh` |
 | Web | `texturecraft-web-<version>.zip` (trunk, `wasm-release` profile; hosting notes in `packaging/web/README.md`) | `packaging/web/package.sh` |
 
 Every desktop package ships both binaries, `texturecraft` and `texturecraft-cli` (on macOS the CLI
@@ -189,3 +189,15 @@ artwork and keep `ATTRIBUTION.md` in step. See `assets/app-icon/README.md`.
   turns cargo's stderr into an error, so there build with cargo first and pass `-SkipBuild`.
 - `.github/workflows/packaging-lint.yml` runs actionlint, shellcheck, the PowerShell parser and
   the desktop/AppStream/Flatpak validators on every change to `packaging/` or the workflows.
+
+## Flatpak OCI images
+
+The release run builds and signs the Flatpak OCI images but pushes no registry tag
+(`stage-flatpak-oci: true`, storytold/craft-common-actions#536). Publishing the draft starts the
+Release workflow's `flatpak-oci` job, which pushes the staged images to
+`ghcr.io/storytold/texturecraft` (`<version>-<arch>` and, for a stable version, `stable-<arch>`), so
+nothing reaches Flatpak users while the release is a draft. Publish in the GitHub UI or with `gh`
+as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `release` event. If
+the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
+set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
+so publish before then, or push to `release` again to rebuild the draft.

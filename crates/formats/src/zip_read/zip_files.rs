@@ -2,6 +2,9 @@ use std::io::Read as _;
 
 use crate::{FormatError, Result, malformed};
 
+/// Fixed part of a ZIP central directory file header, in bytes
+const CENTRAL_HEADER_BYTES: usize = 46;
+
 /// An opened archive.
 pub struct ZipFiles {
     archive: zip::ZipArchive<std::io::Cursor<Vec<u8>>>,
@@ -9,9 +12,9 @@ pub struct ZipFiles {
 
 impl ZipFiles {
     pub fn open(bytes: Vec<u8>) -> Result<ZipFiles> {
-        // Bound central-directory allocation before the ZIP decoder indexes entries
-        craft_zip::check_entry_count(&bytes, super::MAX_ENTRIES)
-            .map_err(|error| if error.is_limit() { FormatError::TooLarge(error.to_string()) } else { malformed("zip", error) })?;
+        // Every entry takes a central directory header, so the archive's size bounds how many it can hold
+        let possible_entries = (bytes.len() / CENTRAL_HEADER_BYTES) as u64;
+        craft_zip::check_entry_count(&bytes, possible_entries).map_err(|error| malformed("zip", error))?;
 
         let archive = crate::guard("zip", || zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| malformed("zip", e)))?;
         Ok(ZipFiles { archive })

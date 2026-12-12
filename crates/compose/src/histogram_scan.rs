@@ -18,6 +18,7 @@ pub(crate) fn histogram_scan(value: f32, position: f32, contrast: f32) -> f32 {
     if width <= f32::EPSILON {
         return if value >= low { 1.0 } else { 0.0 };
     }
+
     ((value - low) / width).clamp(0.0, 1.0)
 }
 

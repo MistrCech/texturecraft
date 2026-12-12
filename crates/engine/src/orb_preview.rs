@@ -2,10 +2,10 @@
 //! Presets use `mask.smart.apply`, materials use [`materials::apply`], both read back from the compositor
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use serde_json::json;
-use texturecraft_compose::ImageRes;
+use texturecraft_compose::{BakedMaps, ImageRes};
 use texturecraft_core::{
     BakeResolution, BakedMap, BlendMode, Channel, CurvatureMethod, EffectKind, Generator, GeneratorKind, KindControls, LayerId, MaskBackground, Procedural,
     ProceduralKind, Source,
@@ -14,6 +14,7 @@ use texturecraft_geom::glam::Vec3;
 use texturecraft_geom::primitives;
 use texturecraft_texel::TILE;
 
+use crate::composite_device::{CompositeDevice, CompositeJob};
 pub use crate::mask_preview_pixel::MaskPreviewPixel;
 pub use crate::material_preview_pixel::MaterialPreviewPixel;
 use crate::orb_camera::OrbCamera;
@@ -162,22 +163,41 @@ impl OrbPreview {
         Some(pixels)
     }
 
+    /// Composite the material previews on `device` (the GPU), or on the CPU with None
+    pub fn set_composite_device(&mut self, device: Option<Arc<dyn CompositeDevice>>) {
+        self.session.composite_device = device;
+    }
+
     /// Row-major `size²` pixels of built-in material `id`, with None outside the shape
-    /// Returns None for unknown materials or sizes outside 1..=[`MAX_PREVIEW_SIZE_PX`]
-    pub fn material(&mut self, id: &str, size: usize) -> Option<Vec<Option<MaterialPreviewPixel>>> {
+    /// Returns None for unknown materials or sizes outside 1..=[`MAX_PREVIEW_SIZE_PX`], and the
+    /// composite device's error when it reports one (the CPU does not composite it instead)
+    pub fn material(&mut self, id: &str, size: usize) -> std::result::Result<Option<Vec<Option<MaterialPreviewPixel>>>, String> {
+        self.material_with_cancel(id, size, None)
+    }
+
+    /// Render a smart material while its shelf is open.
+    pub fn material_with_cancel(
+        &mut self,
+        id: &str,
+        size: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> std::result::Result<Option<Vec<Option<MaterialPreviewPixel>>>, String> {
         if !valid_size(size) {
-            return None;
+            return Ok(None);
         }
 
         // Each material goes on the bare shape, not over the previous one
         (self.session.doc, self.session.selected) = self.bare.clone();
         let applied = materials::apply(&mut self.session, id);
+
         // Previews need no undo history; retaining snapshots grows memory across materials
         self.session.undo.clear();
-        applied.ok()?;
+        if applied.is_err() {
+            return Ok(None);
+        }
 
-        let camera = camera_for(&mut self.cameras, &self.session, size)?;
-        let values = material_at(&self.session, &camera.texels)?;
+        let Some(camera) = camera_for(&mut self.cameras, &self.session, size) else { return Ok(None) };
+        let Some(values) = material_at(&self.session, &camera.texels, cancel)? else { return Ok(None) };
 
         let sub_pixels = (SUPERSAMPLE * SUPERSAMPLE) as f32;
         let pixels = (0..size * size)
@@ -206,7 +226,7 @@ impl OrbPreview {
                 })
             })
             .collect();
-        Some(pixels)
+        Ok(Some(pixels))
     }
 }
 
@@ -225,12 +245,33 @@ fn pixel_hits(camera: &OrbCamera, size: usize, pixel: usize) -> impl Iterator<It
     })
 }
 
-/// The material values at `texels`, compositing only the tiles that hold them
-fn material_at(session: &Session, texels: &[(u32, u32)]) -> Option<Vec<Sample>> {
+/// The material values at `texels`: on the session's composite device unless it refuses the
+/// material, else on the CPU compositing only the tiles that hold them. The device's error is
+/// returned, not redone on the CPU.
+fn material_at(session: &Session, texels: &[(u32, u32)], cancel: Option<&AtomicBool>) -> std::result::Result<Option<Vec<Sample>>, String> {
+    if let Some(cache) = session.caches.get(SET) {
+        let empty = BakedMaps::default();
+        let job = CompositeJob {
+            project: &session.doc.project,
+            ts: SET,
+            pixels: &session.doc.pixels,
+            mesh: &session.mesh,
+            gbuf: &cache.gbuf,
+            baked: session.doc.baked.get(&SET).unwrap_or(&empty),
+            images: &session.images,
+            shift: 0,
+            padding: None,
+            cancel,
+        };
+        if let Some(samples) = crate::composite_device::samples(session.composite_device.as_deref(), &job, texels.iter().copied())? {
+            return Ok(Some(samples));
+        }
+    }
+
     let tiles: BTreeSet<(u32, u32)> = texels.iter().map(|(x, y)| (x / TILE, y / TILE)).collect();
     let tiles: Vec<(u32, u32)> = tiles.into_iter().collect();
 
-    session.with_inputs(SET, |inputs| {
+    Ok(session.with_inputs(SET, |inputs| {
         let mut composite = texturecraft_compose::Composite::new(&MATERIAL_CHANNELS, TEXTURE_PX);
         texturecraft_compose::composite_tiles(inputs, &mut composite, &tiles);
 
@@ -242,7 +283,7 @@ fn material_at(session: &Session, texels: &[(u32, u32)]) -> Option<Vec<Sample>> 
             })
             .collect();
         Some(samples)
-    })
+    }))
 }
 
 /// Cache one camera per preview size, evicting the least recently used view
@@ -302,7 +343,7 @@ mod tests {
         let stack_size = preview.session.doc.project.texture_set(SET).unwrap().stack.len();
         for size in [0, MAX_PREVIEW_SIZE_PX + 1, usize::MAX / 2 + 1, usize::MAX] {
             assert!(preview.mask("edges_sharp", size).is_none(), "size {size} should be rejected before rendering");
-            assert!(preview.material("steel_painted_worn", size).is_none(), "size {size} should be rejected before rendering");
+            assert!(preview.material("steel_painted_worn", size).unwrap().is_none(), "size {size} should be rejected before rendering");
             assert!(preview.cameras.is_empty(), "invalid sizes must not allocate a camera");
             assert!(preview.session.doc.project.layer(layer).unwrap().mask.is_none(), "invalid sizes must not apply a mask");
             assert_eq!(preview.session.doc.project.texture_set(SET).unwrap().stack.len(), stack_size, "invalid sizes must not apply a material");
@@ -383,7 +424,7 @@ mod tests {
         let mut preview = OrbPreview::new().unwrap();
         for material in materials::MATERIALS.iter().filter(|material| material.smart) {
             let id = material.id;
-            let pixels = preview.material(id, size).unwrap_or_else(|| panic!("{id}"));
+            let pixels = preview.material(id, size).unwrap().unwrap_or_else(|| panic!("{id}"));
             assert_eq!(pixels.len(), size * size, "{id}");
             assert!(pixels[0].is_none(), "{id}: the corners are outside the shape");
 
@@ -394,10 +435,10 @@ mod tests {
                 assert!(pixel.normal.is_finite() && pixel.coverage > 0.0, "{id}: {pixel:?}");
             }
         }
-        assert!(preview.material("nope", size).is_none());
+        assert!(preview.material("nope", size).unwrap().is_none());
 
         // Paint chipped at the edges shows the steel under it: the smart material is not its base
-        let (worn, steel) = (preview.material("steel_painted_worn", size).unwrap(), preview.material("steel", size).unwrap());
+        let (worn, steel) = (preview.material("steel_painted_worn", size).unwrap().unwrap(), preview.material("steel", size).unwrap().unwrap());
         let metallic_pixels = |pixels: &[Option<MaterialPreviewPixel>]| pixels.iter().flatten().filter(|pixel| pixel.sample.metallic > 0.5).count();
         let (worn_metallic, steel_metallic) = (metallic_pixels(&worn), metallic_pixels(&steel));
         assert!(worn_metallic > 0 && worn_metallic < steel_metallic / 2, "bare steel only at the worn edges: {worn_metallic} of {steel_metallic}");
@@ -406,7 +447,7 @@ mod tests {
         assert_ne!(base_colors(&worn), base_colors(&steel));
 
         // Each material starts from the bare orb: rendering another one in between changes nothing
-        preview.material("iron_rusted", size).unwrap();
-        assert_eq!(preview.material("steel_painted_worn", size).unwrap(), worn);
+        preview.material("iron_rusted", size).unwrap().unwrap();
+        assert_eq!(preview.material("steel_painted_worn", size).unwrap().unwrap(), worn);
     }
 }

@@ -65,14 +65,26 @@ fn cancel_undoes_the_changes_and_the_window_reopens_on_settings() {
 }
 
 #[test]
-fn closing_the_window_is_cancel() {
+fn closing_the_window_keeps_the_output_folder_and_cancels_other_edits() {
     let mut h = harness();
+    let folder = std::path::PathBuf::from(r"\\studio\projects\textures");
+    let selected = folder.clone();
+    h.state_mut().file_dialogs.set_override(Some(Box::new(move |_| texturecraft_ui_egui::file_dialogs::Answer::Paths(vec![selected.clone()]))));
+
+    click(&mut h, "Choose the output folder");
+    assert_eq!(h.state().ui.export.dir, folder.to_string_lossy());
+
     h.state_mut().ui.export.size = 2048;
     h.run_steps(3);
     h.get_by_role_and_label(egui::Role::Button, "Close window").click();
     h.run_steps(4);
+
     assert!(!h.state().ui.windows.export);
     assert_eq!(h.state().ui.export.size, 0);
+
+    h.state_mut().ui.windows.export = true;
+    h.run_steps(4);
+    assert_eq!(h.state().ui.export.dir, folder.to_string_lossy());
 }
 
 #[test]

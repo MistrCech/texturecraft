@@ -20,7 +20,7 @@ pub use bvh::{Bvh, Hit};
 pub use camera::{OrbitCamera, Ray};
 pub use gbuffer::{NO_TRI, Surface, UvGBuffer, surface_at};
 pub use glam;
-pub use mesh::{BaseColor, MAX_TRIANGLES, Mesh, SubMesh};
+pub use mesh::{BaseColor, Mesh, SubMesh};
 pub use triangle_partition::TrianglePartition;
 pub use uv_seam::UvSeam;
 pub use uv_seam_side::UvSeamSide;
@@ -29,6 +29,8 @@ pub use uv_seam_side::UvSeamSide;
 pub enum GeomError {
     #[error("invalid mesh: {0}")]
     Invalid(String),
+    #[error("Not enough memory for a {width} x {height} UV map")]
+    OutOfMemory { width: u32, height: u32 },
 }
 
 pub type Result<T> = std::result::Result<T, GeomError>;

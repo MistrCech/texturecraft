@@ -1,6 +1,6 @@
 use super::{
-    ARCHIVE_VERSION, ArchivedTarget, Journal, MAX_REPLAY_DABS, MAX_REPLAY_GEOMETRY_VISITS, MAX_REPLAY_TEXEL_VISITS, MAX_SAMPLES, MAX_STROKES, PaintPlacement,
-    RecordedMesh, RecordedPaint, RecordedTarget, ReplayArchive, ReplayBudget, ReplayScene, ResizeReplays, fingerprint, images, ordinary_set, output_of, set_of,
+    ARCHIVE_VERSION, ArchivedTarget, Journal, Packer, RecordedMesh, RecordedPaint, RecordedTarget, ReplayArchive, ReplayScene, ResizeReplays, fingerprint,
+    images, ordinary_set, output_of, set_of,
 };
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 use texturecraft_bake::Progress;
@@ -21,23 +21,15 @@ impl StrokeReplays {
     pub(crate) fn commit(
         &mut self,
         target: PaintTarget,
-        mut operation: Option<RecordedPaint>,
+        operation: Option<RecordedPaint>,
         before: &PixelStore,
         after: &PixelStore,
         mesh: &Arc<Mesh>,
         material: usize,
     ) -> bool {
         let prior = self.0.targets.get(&target);
-        if let Some(operation) = &mut operation
-            && self.0.samples.saturating_add(operation.placement.sample_weight()) > MAX_SAMPLES
-            && let PaintPlacement::Uv { dabs, .. } = &mut operation.placement
-        {
-            *dabs = None;
-        }
         let operation = operation.filter(|op| {
-            self.0.strokes < MAX_STROKES
-                && self.0.samples.saturating_add(op.placement.sample_weight()) <= MAX_SAMPLES
-                && op.valid()
+            op.valid()
                 && prior.map_or_else(
                     || images(target, before).all(|(_, img)| img.allocated_count() == 0),
                     |prior| prior.describes(target, before) && self.compatible_world(prior, mesh, material),
@@ -50,21 +42,13 @@ impl StrokeReplays {
         match operation {
             Some(operation) => {
                 let journal = Arc::make_mut(&mut self.0);
-                let weight = operation.placement.sample_weight();
                 let world_material = operation.placement.world_material();
                 if world_material.is_some() {
                     journal.world_mesh.get_or_insert_with(|| RecordedMesh::new(mesh));
                 }
-                let record = journal.targets.entry(target).or_insert_with(|| RecordedTarget {
-                    operations: Arc::default(),
-                    samples: 0,
-                    world_material: None,
-                    output: Vec::new(),
-                });
-                record.samples += weight;
+                let record =
+                    journal.targets.entry(target).or_insert_with(|| RecordedTarget { operations: Arc::default(), world_material: None, output: Vec::new() });
                 record.world_material = world_material.or(record.world_material);
-                journal.samples += weight;
-                journal.strokes += 1;
                 Arc::make_mut(&mut record.operations).push(Arc::new(operation));
                 record.output = output_of(target, after);
                 false
@@ -79,12 +63,11 @@ impl StrokeReplays {
 
     fn forget(&mut self, target: PaintTarget) {
         let journal = Arc::make_mut(&mut self.0);
-        if let Some(prior) = journal.targets.remove(&target) {
-            journal.strokes -= prior.operations.len();
-            journal.samples -= prior.samples;
-            if prior.world_material.is_some() && !journal.targets.values().any(|target| target.world_material.is_some()) {
-                journal.world_mesh = None;
-            }
+        if let Some(prior) = journal.targets.remove(&target)
+            && prior.world_material.is_some()
+            && !journal.targets.values().any(|target| target.world_material.is_some())
+        {
+            journal.world_mesh = None;
         }
     }
 
@@ -135,24 +118,8 @@ impl StrokeReplays {
         target.world_material.is_none_or(|expected| expected == material && self.0.world_mesh.as_ref().is_some_and(|recorded| recorded.matches(mesh)))
     }
 
-    pub(crate) fn prepare_resize(
-        &self,
-        project: &Project,
-        pixels: &PixelStore,
-        ts: usize,
-        size: (u32, u32),
-        scene: &ReplayScene<'_>,
-        progress: &Progress,
-    ) -> ResizeReplays {
+    pub(crate) fn prepare_resize(&self, project: &Project, pixels: &PixelStore, ts: usize, scene: &ReplayScene<'_>, progress: &Progress) -> ResizeReplays {
         let mut prepared = ResizeReplays::default();
-        let mut budget = ReplayBudget {
-            dabs: MAX_REPLAY_DABS,
-            texel_visits: MAX_REPLAY_TEXEL_VISITS,
-            geometry_visits: MAX_REPLAY_GEOMETRY_VISITS,
-            planning_geometry_visits: MAX_REPLAY_GEOMETRY_VISITS,
-            view: None,
-            cancel: &progress.cancel,
-        };
         for (&target, record) in &self.0.targets {
             if progress.cancel.load(Relaxed) {
                 break;
@@ -162,15 +129,7 @@ impl StrokeReplays {
                 continue;
             }
 
-            let mut remaining = budget;
-            if record.operations.iter().all(|operation| remaining.reserve(operation, size, scene)) {
-                budget = remaining;
-                prepared.replay.push((target, record.operations.clone()));
-            } else {
-                // A rejected trial refunds replay work, while its planning work already ran
-                budget.planning_geometry_visits = remaining.planning_geometry_visits;
-                prepared.deferred.push(target);
-            }
+            prepared.replay.push((target, record.operations.clone()));
         }
         prepared
     }
@@ -201,22 +160,29 @@ impl StrokeReplays {
                 targets.iter().any(|(_, _, _, has_world)| *has_world).then(|| self.0.world_mesh.as_ref().map(|state| (state.clone(), mesh.clone()))).flatten();
             StrokeReplayData::snapshot(move || {
                 let world_mesh = world_mesh.as_ref().map(|(state, mesh)| state.fingerprint(mesh));
+                let mut packer = Packer::default();
                 let targets = targets
                     .iter()
                     .map(|(target, operations, checkpoint, _)| ArchivedTarget {
                         target: (*target).into(),
                         raster: checkpoint.iter().map(|(channel, image)| (*channel, fingerprint(image))).collect(),
-                        operations: operations.iter().map(Arc::as_ref).collect(),
+                        operations: operations.iter().map(|operation| packer.pack(operation)).collect(),
                     })
                     .collect();
-                serde_json::to_vec(&ReplayArchive { version: ARCHIVE_VERSION, world_mesh, targets }).map_err(|error| FormatError::Invalid(error.to_string()))
+                packer.finish(ARCHIVE_VERSION, world_mesh, targets).map_err(|error| FormatError::Invalid(error.to_string()))
             })
         })
     }
 
     pub(crate) fn load(data: &StrokeReplayData, project: &Project, pixels: &PixelStore, mesh: &Arc<Mesh>) -> (Self, bool) {
-        let archive = data.bytes().ok().and_then(|bytes| serde_json::from_slice::<ReplayArchive<RecordedPaint>>(&bytes).ok());
-        let Some(archive) = archive.filter(|archive| (1..=ARCHIVE_VERSION).contains(&archive.version) && archive.targets.len() <= MAX_STROKES) else {
+        let archive = data.bytes().ok().and_then(|bytes| {
+            if super::replay_pack::is_packed(&bytes) {
+                super::replay_pack::unpack(&bytes)
+            } else {
+                serde_json::from_slice::<ReplayArchive<RecordedPaint>>(&bytes).ok()
+            }
+        });
+        let Some(archive) = archive.filter(|archive| (1..=ARCHIVE_VERSION).contains(&archive.version)) else {
             return (Self::default(), true);
         };
 
@@ -226,12 +192,8 @@ impl StrokeReplays {
         let mut ignored = false;
         for record in archive.targets {
             let target = record.target.into();
-            let strokes = record.operations.len();
-            let samples = record.operations.iter().map(|operation| operation.placement.sample_weight()).sum::<usize>();
             let world_material = record.operations.iter().find_map(|operation| operation.placement.world_material());
-            let acceptable = strokes != 0
-                && strokes <= MAX_STROKES - journal.strokes
-                && samples <= MAX_SAMPLES - journal.samples
+            let acceptable = !record.operations.is_empty()
                 && record.operations.iter().all(RecordedPaint::valid)
                 && !journal.targets.contains_key(&target)
                 && (world_material.is_none() || matching_mesh)
@@ -242,8 +204,6 @@ impl StrokeReplays {
                 continue;
             }
 
-            journal.strokes += strokes;
-            journal.samples += samples;
             if world_material.is_some() {
                 journal.world_mesh.get_or_insert_with(|| state.clone());
             }
@@ -251,7 +211,6 @@ impl StrokeReplays {
                 target,
                 RecordedTarget {
                     operations: Arc::new(record.operations.into_iter().map(Arc::new).collect()),
-                    samples,
                     world_material,
                     output: output_of(target, pixels),
                 },

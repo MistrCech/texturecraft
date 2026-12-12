@@ -30,6 +30,14 @@ impl Drop for LinkImport {
     }
 }
 
+impl LinkImport {
+    /// Wait for the worker (the app stops cooks first, so it answers at once) and drop its result,
+    /// which owns the RAM allowance until then
+    pub(super) fn release_result(self) {
+        drop(self.result.recv());
+    }
+}
+
 impl TextureCraftApp {
     pub(super) fn start_link_import(&mut self, path: &str, params: &Value) -> Option<Value> {
         if !self.link_imports.is_empty() || !self.link_cooks.is_empty() {

@@ -2,7 +2,7 @@ use super::curvature::Curvature;
 use super::sampling::{pack, splitmix64, tangent_normal};
 use super::{position_projection::PositionProjection, source::Source, traced::Traced, transfer::Transfer};
 use crate::cage::RayFrame;
-use crate::tracing::{ANY, Hemisphere, Query, Ray, RayKind, RayScene, TraceMesh};
+use crate::tracing::{ANY, Hemisphere, Query, Ray, RayKind, RayScene};
 use crate::{BakeError, BakeRequest, MeshExtent};
 use rayon::prelude::*;
 use texturecraft_core::{
@@ -11,13 +11,15 @@ use texturecraft_core::{
 use texturecraft_geom::{Hit, Surface, surface_at};
 
 const CURVATURE_CHUNK: usize = 1 << 15;
+/// Most rays traced in one curvature chunk, so a high ray count shrinks the chunk instead of growing its ray and hit buffers
+const CURVATURE_RAYS_PER_CHUNK: usize = 1 << 20;
 
 /// Height relative to the rays divides by the ray's length; this keeps a zero-length ray from dividing by zero
 const SHORTEST_RAY: f32 = 1e-20;
 
 pub(crate) struct BakeContext<'a> {
-    low: Source<'a>,
-    high: Option<Source<'a>>,
+    low: &'a Source<'a>,
+    high: Option<&'a Source<'a>>,
     ray_frame: &'a RayFrame<'a>,
     settings: &'a BakeSettings,
     frontal: f32,
@@ -31,9 +33,14 @@ pub(crate) struct BakeContext<'a> {
 }
 
 impl<'a> BakeContext<'a> {
-    pub(crate) fn with_frame(request: &BakeRequest<'a>, extent: MeshExtent, ray_frame: &'a RayFrame<'a>) -> Self {
+    pub(crate) fn with_frame(
+        request: &BakeRequest<'a>,
+        extent: MeshExtent,
+        ray_frame: &'a RayFrame<'a>,
+        sources: &'a (Source<'a>, Option<Source<'a>>),
+    ) -> Self {
         let settings = request.settings;
-        let (low, high) = Source::of_request(request);
+        let (low, high) = (&sources.0, sources.1.as_ref());
         let (mesh_scale, ray_epsilon) = (extent.scale, extent.ray_epsilon());
         let pass = |map: BakedMap, ray_settings: &RaySettings, kind: RayKind| {
             let half_angle_radians = (ray_settings.spread.clamp(0.0, 180.0) * 0.5).to_radians();
@@ -103,10 +110,6 @@ impl<'a> BakeContext<'a> {
         self.has_high() || self.curvature.is_enabled || self.ao.is_some() || self.bent.is_some() || self.thickness.is_some()
     }
 
-    pub(crate) fn trace_meshes(&self) -> Vec<TraceMesh<'_>> {
-        std::iter::once(&self.low).chain(&self.high).map(Source::trace).collect()
-    }
-
     pub(crate) fn transfer_ray(&self, surface: &Surface, barycentric: [f32; 2]) -> (Ray, f32) {
         let start = self.ray_frame.start(surface, barycentric);
         let origin = start.origin(surface.pos, self.frontal);
@@ -120,15 +123,15 @@ impl<'a> BakeContext<'a> {
 
     /// What the transfer ray that ran `front` to the low poly and `ray_length` in all brought back from the high poly
     pub(crate) fn transfer(&self, hit: Option<Hit>, front: f32, ray_length: f32) -> Option<Transfer> {
-        let (high, hit) = (self.high.as_ref()?, hit?);
+        let (high, hit) = (self.high?, hit?);
         let surface = surface_at(high.mesh, hit.tri, hit.u, hit.v)?;
         Some(Transfer { surface, bary: [hit.u, hit.v], t: hit.t, front, ray_length })
     }
 
     pub(crate) fn query(&self, transfer: Option<&Transfer>, low_surface: &Surface, seed: u64) -> Query {
-        let (source, surface, mesh) = match (&self.high, transfer) {
+        let (source, surface, mesh) = match (self.high, transfer) {
             (Some(high), Some(transfer_hit)) => (high, &transfer_hit.surface, 1),
-            _ => (&self.low, low_surface, 0),
+            _ => (self.low, low_surface, 0),
         };
         let seed_hash = splitmix64(seed);
         let rot = [(seed_hash >> 40) as f32 / (1u64 << 24) as f32, ((seed_hash >> 16) & 0xff_ffff) as f32 / (1u64 << 24) as f32];
@@ -144,7 +147,7 @@ impl<'a> BakeContext<'a> {
         let mut output = vec![0.5; samples.len()];
         let curvature = &self.curvature;
         for mesh in [0usize, 1] {
-            let Some(source) = (if mesh == 0 { Some(&self.low) } else { self.high.as_ref() }) else { continue };
+            let Some(source) = (if mesh == 0 { Some(self.low) } else { self.high }) else { continue };
             let tuning = if mesh == 0 { &curvature.low } else { &curvature.high };
             let chosen: Vec<(usize, &Surface, f32)> = samples
                 .par_iter()
@@ -166,39 +169,34 @@ impl<'a> BakeContext<'a> {
                     ANY
                 }
             };
-            let chunk_size = CURVATURE_CHUNK.min((1_048_576 / rays_per_sample).max(1));
+            let chunk_size = CURVATURE_CHUNK.min((CURVATURE_RAYS_PER_CHUNK / rays_per_sample).max(1));
             for chunk in chosen.chunks(chunk_size) {
                 let mut rays: Vec<Ray> = bytemuck::zeroed_vec(chunk.len() * rays_per_sample);
                 rays.par_chunks_mut(rays_per_sample)
                     .zip(chunk)
                     .for_each(|(output, (_, surface, texel))| curvature.rays(tuning, surface, *texel, key_for(surface), output));
                 let hits = scene.closest(mesh, &rays, false)?;
+                drop(rays);
+
                 let walls =
                     |chunk_index: usize| hits.get(chunk_index * rays_per_sample..chunk_index * rays_per_sample + curvature.wall_count).unwrap_or_default();
-                let grounds: Vec<Ray> = chunk
-                    .par_iter()
-                    .enumerate()
-                    .flat_map_iter(|(chunk_index, (_, surface, texel))| {
-                        let mut value = Vec::new();
-                        curvature.ground_rays(surface, *texel, key_for(surface), walls(chunk_index), &mut value);
-                        value
-                    })
-                    .collect();
+                let mut grounds = Vec::new();
+                let mut ground_offsets = Vec::with_capacity(chunk.len() + 1);
+                for (index, (_, surface, texel)) in chunk.iter().enumerate() {
+                    ground_offsets.push(grounds.len());
+                    curvature.ground_rays(surface, *texel, key_for(surface), walls(index), &mut grounds);
+                }
+                ground_offsets.push(grounds.len());
+
                 let ground_hits = scene.closest(mesh, &grounds, false)?;
-                let ground_offsets: Vec<usize> = (0..chunk.len())
-                    .scan(0, |first, chunk_index| {
-                        let offset = *first;
-                        *first += walls(chunk_index).iter().flatten().count();
-                        Some(offset)
-                    })
-                    .collect();
+                drop(grounds);
+
                 let values: Vec<(usize, f32)> = chunk
                     .par_iter()
-                    .zip(&ground_offsets)
+                    .zip(ground_offsets.par_windows(2))
                     .enumerate()
-                    .map(|(chunk_index, ((sample_index, surface, texel), first))| {
-                        let ground_count = walls(chunk_index).iter().flatten().count();
-                        let sample_ground_hits = ground_hits.get(*first..*first + ground_count).unwrap_or_default();
+                    .map(|(chunk_index, ((sample_index, surface, texel), offsets))| {
+                        let sample_ground_hits = ground_hits.get(offsets[0]..offsets[1]).unwrap_or_default();
                         let sample_hits = hits.get(chunk_index * rays_per_sample..(chunk_index + 1) * rays_per_sample).unwrap_or_default();
                         (*sample_index, curvature.value(tuning, source, surface, *texel, sample_hits, sample_ground_hits))
                     })
@@ -210,6 +208,7 @@ impl<'a> BakeContext<'a> {
                 }
             }
         }
+
         Ok(output)
     }
 
@@ -222,9 +221,9 @@ impl<'a> BakeContext<'a> {
         traced: &Traced,
         outputs: &mut [[f32; 3]],
     ) {
-        let (source, surface, source_barycentric) = match (&self.high, transfer) {
+        let (source, surface, source_barycentric) = match (self.high, transfer) {
             (Some(high), Some(hit)) => (high, &hit.surface, hit.bary),
-            _ => (&self.low, low_surface, barycentric),
+            _ => (self.low, low_surface, barycentric),
         };
 
         let missed = self.high.is_some() && transfer.is_none();

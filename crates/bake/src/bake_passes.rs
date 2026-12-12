@@ -1,19 +1,21 @@
-use crate::cage::RayFrame;
-use crate::map::BakeContext;
-use crate::tracing::{CpuTracer, Tracer};
-use crate::{BakeError, BakeOutput, BakeRequest, MeshExtent, Progress, RegionBake};
+mod bake_window;
+mod geometry;
+
+use crate::tracing::Tracer;
+use crate::{BakeError, BakeOutput, BakeRequest, Progress, RegionBake};
+pub(crate) use bake_window::BakeWindow;
+use geometry::Geometry;
 use std::sync::atomic::Ordering::Relaxed;
 use texturecraft_core::{BakeSettings, BakedMap};
 
-/// Map passes over one immutable request share the fitted cage and prepared skew.
 pub struct BakePasses<'a> {
     request: BakeRequest<'a>,
-    frame: Option<(MeshExtent, RayFrame<'a>)>,
+    geometry: Option<Geometry<'a>>,
 }
 
 impl<'a> BakePasses<'a> {
     pub fn new(request: BakeRequest<'a>) -> Self {
-        Self { request, frame: None }
+        Self { request, geometry: None }
     }
 
     /// Bake one selected map, including the CPU fallback used by a normal bake.
@@ -27,7 +29,6 @@ impl<'a> BakePasses<'a> {
         self.bake_map_in(map, progress, excluded_tiles, None, tracer)
     }
 
-    /// [`BakePasses::bake_map`] sampling only `region`'s texels, as [`crate::bake_tiles_in`] does
     pub fn bake_map_in(
         &mut self,
         map: BakedMap,
@@ -38,7 +39,54 @@ impl<'a> BakePasses<'a> {
     ) -> Result<BakeOutput, BakeError> {
         let mut settings = self.request.settings.clone();
         settings.maps.select([map]);
+
         self.run(&settings, progress, excluded_tiles, region, tracer, super::STRIP_TEXELS)
+    }
+
+    fn prepare(&mut self, excluded_tiles: &[(u32, u32)]) -> Result<&Geometry<'a>, BakeError> {
+        // Each pass borrows the same immutable meshes and cage paint
+        if self.geometry.is_none() {
+            super::validate_geometry(&self.request)?;
+        }
+
+        let (columns, rows) = self.request.tiles;
+        if excluded_tiles.iter().any(|&(column, row)| column >= columns || row >= rows) {
+            return Err(BakeError::Invalid("excluded UV tile lies outside the bake atlas".into()));
+        }
+
+        match self.geometry {
+            Some(ref geometry) => Ok(geometry),
+            None => Ok(self.geometry.insert(Geometry::new(&self.request)?)),
+        }
+    }
+
+    /// Yield finished maps in order and retain the scene only for this immutable request.
+    pub fn maps_in<'work>(
+        &'work mut self,
+        progress: &'work Progress,
+        excluded_tiles: &'work [(u32, u32)],
+        region: Option<RegionBake<'work>>,
+        tracer: Option<&'work dyn Tracer>,
+    ) -> Result<impl Iterator<Item = (BakedMap, Result<BakeOutput, BakeError>)> + 'work, BakeError> {
+        let original = self.request;
+        let mut maps = original.settings.maps.enabled().peekable();
+        let mut initial = original.settings.clone();
+        if let Some(&first) = maps.peek() {
+            initial.maps.select([first]);
+        }
+
+        validate_pass(&BakeRequest { settings: &initial, ..original }, progress)?;
+        let geometry = self.prepare(excluded_tiles)?;
+        let window = BakeWindow { excluded_tiles, region, strip_texels: super::STRIP_TEXELS };
+        let mut scene = None;
+
+        Ok(maps.map(move |map| {
+            let mut settings = original.settings.clone();
+            settings.maps.select([map]);
+            let request = BakeRequest { settings: &settings, ..original };
+            let result = validate_pass(&request, progress).and_then(|()| geometry.bake(&request, progress, window, tracer, &mut scene));
+            (map, result)
+        }))
     }
 
     pub(super) fn run(
@@ -50,36 +98,18 @@ impl<'a> BakePasses<'a> {
         tracer: Option<&dyn Tracer>,
         strip_texels: usize,
     ) -> Result<BakeOutput, BakeError> {
-        if progress.cancel.load(Relaxed) {
-            return Err(BakeError::Cancelled);
-        }
-
         let request = BakeRequest { settings, ..self.request };
-        super::validate(&request)?;
-        if excluded_tiles.iter().any(|(column, row)| *column >= request.tiles.0 || *row >= request.tiles.1) {
-            return Err(BakeError::Invalid("excluded UV tile lies outside the bake atlas".into()));
-        }
+        validate_pass(&request, progress)?;
+        let geometry = self.prepare(excluded_tiles)?;
 
-        // Validate each pass separately so earlier maps can finish before a later map fails
-        let (extent, frame) = match &mut self.frame {
-            Some(geometry) => geometry,
-            None => {
-                let extent = MeshExtent::of(request.mesh)?;
-                self.frame.insert((extent, RayFrame::new(&self.request, extent)?))
-            }
-        };
-        let context = BakeContext::with_frame(&request, *extent, frame);
-        let bake = |tracer: &dyn Tracer| super::bake_prepared(&request, &context, progress, strip_texels, tracer, excluded_tiles, region);
-        match tracer {
-            Some(tracer) => match bake(tracer) {
-                Err(BakeError::Tracer(error)) => {
-                    let mut output = bake(&CpuTracer)?;
-                    output.tracer = format!("CPU ({} unavailable: {error})", tracer.name());
-                    Ok(output)
-                }
-                result => result,
-            },
-            None => bake(&CpuTracer),
-        }
+        geometry.bake(&request, progress, BakeWindow { excluded_tiles, region, strip_texels }, tracer, &mut None)
     }
+}
+
+fn validate_pass(request: &BakeRequest, progress: &Progress) -> Result<(), BakeError> {
+    if progress.cancel.load(Relaxed) {
+        return Err(BakeError::Cancelled);
+    }
+
+    super::validate_settings(request)
 }

@@ -116,9 +116,6 @@ const SOURCE_MODE_SHIFT: u32 = 8;
 const SOURCE_TILED: u32 = 1 << 10;
 const READ_COUNT_SHIFT: u32 = 16;
 
-/// Samples along a slope blur at most (`LINE_SAMPLES` in eval.rs).
-const LINE_SAMPLES: u32 = 24;
-
 /// Where a Mirror and a Transform stage keep their atlas block's side in `extra` (`params.extra[1].x`
 /// and `.w` in the WGSL file): a UV tile atlas's tile can fill only part of its block (P8).
 const MIRROR_BLOCK: usize = 4;
@@ -424,7 +421,7 @@ fn source_warp(stage: StageInputs, warp: &SourceWarp) -> NeighbourhoodFilter {
 fn source_slope_blur(stage: StageInputs, slope: &SourceSlopeBlur) -> NeighbourhoodFilter {
     let resolution = stage.resolution;
     let reach = slope.move_texels(resolution);
-    let reads = slope.samples((reach.ceil() as u32).clamp(1, LINE_SAMPLES));
+    let reads = slope.samples(texturecraft_compose::eval::line_reads(reach));
     let blending = match slope.blending {
         SlopeBlending::Blur => 0,
         SlopeBlending::Min => 1,

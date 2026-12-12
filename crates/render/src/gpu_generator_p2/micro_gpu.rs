@@ -1,9 +1,10 @@
+use crate::buffer_init::BufferInit as _;
+use crate::cached_pipelines::CachedPipelines as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use bytemuck::Zeroable;
 use texturecraft_core::LayerId;
-use wgpu::util::DeviceExt;
 
 use super::super::CompositeProgram;
 use super::capture_layout::CaptureLayout;
@@ -19,9 +20,6 @@ use super::slot_data::SlotData;
 use super::{LINE_WORKGROUP, WORKGROUP, block_groups, dispatch, single_blocks, texture};
 use crate::gpu_curvature::CurvatureLevels;
 use crate::gpu_trace::{entry, storage};
-
-// Bound one map array independently of the per-pass buffers and baked textures
-const MAX_MICRO_MAP_BYTES: u64 = 256 << 20;
 
 /// The micro detail passes, and each texture set's last maps
 pub(crate) struct MicroGpu {
@@ -96,7 +94,7 @@ impl MicroGpu {
         });
         let module = device.create_shader_module(wgpu::include_wgsl!("../shaders/generator_p2_micro.wgsl"));
         let pipeline = |name| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
                 module: &module,
@@ -122,8 +120,13 @@ impl MicroGpu {
         self.cache.retain(|&set, _| set < count);
     }
 
-    pub(crate) fn release(&mut self, set: usize) {
-        self.cache.remove(&set);
+    pub(crate) fn release(&mut self, set: usize) -> bool {
+        self.cache.remove(&set).is_some()
+    }
+
+    /// Bytes of texture set `set`'s cached maps
+    pub(crate) fn cached_bytes(&self, set: usize) -> u64 {
+        self.cache.get(&set).map_or(0, |entry| entry.bytes)
     }
 
     pub(crate) fn release_unused(&mut self) {
@@ -184,7 +187,8 @@ impl MicroGpu {
 
         // Anchor heights change with the stack below them, which the key does not see
         if captures.is_empty() {
-            gpu.cache.insert(ts, MicroCache { key, maps: maps.clone() });
+            let bytes = extent.into_iter().map(u64::from).product::<u64>() * size_of::<f32>() as u64;
+            gpu.cache.insert(ts, MicroCache { key, maps: maps.clone(), bytes });
         }
         Ok(Some(maps))
     }
@@ -320,7 +324,7 @@ impl MicroGpu {
         for (((index, _), set), extent) in maps.bakes.iter().zip(sets).zip(&extents) {
             let header_row = row + extent.height;
             directory[*index] = header_row;
-            let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let params = device.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_micro_levels_params"),
                 contents: bytemuck::bytes_of(&[row, header_row, 0, 0]),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -359,7 +363,7 @@ impl MicroGpu {
         fields: &dyn FieldBuffers,
         (maps_out, bake, maps_in, bake_out, capture): (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView),
     ) -> wgpu::BindGroup {
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_micro_params"),
             contents: bytemuck::bytes_of(params),
             usage: wgpu::BufferUsages::UNIFORM,
@@ -385,11 +389,6 @@ fn map_extent(limits: &wgpu::Limits, width: u32, rows: u32, requests: usize) -> 
     let layers = (requests * 2) as u32;
     if width.max(height) > limits.max_texture_dimension_2d || layers > limits.max_texture_array_layers {
         return Err("Micro Details exceed the GPU texture dimensions.".into());
-    }
-
-    let bytes = u64::from(width) * u64::from(height) * u64::from(layers) * size_of::<f32>() as u64;
-    if bytes > MAX_MICRO_MAP_BYTES.min(limits.max_buffer_size) {
-        return Err("Micro Details exceed the GPU map memory budget.".into());
     }
 
     Ok([width, height, layers])
@@ -426,14 +425,17 @@ fn levels_pipelines(device: &wgpu::Device, vec4s: u32) -> (wgpu::BindGroupLayout
     let source = format!("const LAYOUT_VEC4S: u32 = {vec4s}u;\n{}", include_str!("../shaders/generator_p2_levels.wgsl"));
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_micro_levels"), source: wgpu::ShaderSource::Wgsl(source.into()) });
     let pipeline = |name| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(name),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some(name),
-            compilation_options: Default::default(),
-            cache: None,
-        })
+        device.cached_compute_variant(
+            wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+            vec4s,
+        )
     };
     let (copy, header) = (pipeline("copy_levels"), pipeline("write_header"));
     (layout, copy, header)
@@ -448,5 +450,22 @@ fn capture_layout(program: &CompositeProgram, captures: &[(LayerId, wgpu::Textur
     match program.udim_layout.as_ref().filter(|layout| layout.scaled) {
         Some(layout) => CaptureLayout { working, block: layout.block, scales: layout.scales.clone(), columns: layout.grid.cols },
         None => CaptureLayout { working, block: 1, scales: Vec::new(), columns: 1 },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_extent;
+
+    /// 8K maps for two micro details fit a desktop adapter; only its array layers refuse more
+    #[test]
+    fn micro_maps_take_what_the_device_limits_allow() {
+        let limits = wgpu::Limits { max_texture_dimension_2d: 16384, max_texture_array_layers: 4, ..wgpu::Limits::default() };
+
+        let two = map_extent(&limits, 8192, 8192, 2);
+        let three = map_extent(&limits, 8192, 8192, 3);
+
+        assert_eq!(two, Ok([8192, 8193, 4]));
+        assert!(three.is_err(), "six layers exceed the adapter's four");
     }
 }

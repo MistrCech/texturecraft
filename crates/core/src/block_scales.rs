@@ -54,6 +54,12 @@ impl BlockScales {
         Some([(origin[0] + local[0]) * block / working_size.0 as f32, (origin[1] + local[1]) * block / working_size.1 as f32])
     }
 
+    /// The block side in texels, the blocks across and each block's scale in row order (no
+    /// scales when every tile fills its block), for samplers outside this crate
+    pub fn layout(&self) -> (u32, u32, &[f32]) {
+        (self.block, self.cols, &self.scales)
+    }
+
     /// The scale at atlas texel (x, y)
     pub fn at(&self, x: u32, y: u32) -> f32 {
         let (bx, by) = (x / self.block.max(1), y / self.block.max(1));

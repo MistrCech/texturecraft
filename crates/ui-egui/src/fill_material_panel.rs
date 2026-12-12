@@ -181,6 +181,7 @@ pub(crate) fn source_line(app: &TextureCraftApp, source: &Source) -> String {
             Some(alpha) => format!("{} · {}", tr(&alpha.label), tr("alpha")),
             None => format!("{name} · {}", tr("image")),
         },
+        Source::ImageTiles { tiles, .. } => format!("{} · {}", tiles.values().next().map_or("", String::as_str), tr("image")),
         Source::Anchor { anchor, .. } => {
             let name = app.session.doc.project.effect(*anchor).map_or_else(|| tr("missing").to_owned(), |(_, effect)| effect.name.clone());
             format!("{} · {name}", tr("Anchor"))
@@ -249,7 +250,7 @@ pub(crate) fn source_card(
         source_tabs(&app.session, &anchors, shown_color(uniform), true)
     };
     let picked = resource_picker::show(&slot.pick, popup, &mut app.thumbs, current.as_ref(), reveal, tabs);
-    if let Some(choice) = picked.filter(|choice| current.as_ref() != Some(choice)) {
+    if let Some(choice) = picked.filter(|choice| replaces_source(&source, current.as_ref(), choice)) {
         pick_source(app, sheet.ui.ctx(), slot_of, choice, &set);
     }
     if slot.clear {
@@ -277,7 +278,7 @@ pub(crate) fn source_card(
     match source {
         Source::Uniform(value) => uniform_rows(app, sheet, slot_of, value, &set),
         Source::Procedural { pattern, low, high, .. } => procedural_rows(app, sheet, slot_of, &pattern, [low, high], slot.reset, &set),
-        Source::Image { normal_format, .. } if slot_of.kind() == ChannelKind::NormalMap => {
+        Source::Image { normal_format, .. } | Source::ImageTiles { normal_format, .. } if slot_of.kind() == ChannelKind::NormalMap => {
             if sheet.fold(tr("Attributes"), None, false) {
                 let formats = [tr("OpenGL"), tr("DirectX")];
                 let chosen = usize::from(normal_format == NormalFormat::DirectX);
@@ -289,7 +290,7 @@ pub(crate) fn source_card(
         Source::Anchor { anchor, channel, .. } if slot_of == SourceSlot::Grayscale && !crate::dock::anchor_in_mask(app, anchor) => {
             anchor_channel_row(app, sheet, base, reader, channel);
         }
-        Source::Image { .. } | Source::Anchor { .. } | Source::Graph(_) => {}
+        Source::Image { .. } | Source::ImageTiles { .. } | Source::Anchor { .. } | Source::Graph(_) => {}
     }
     sheet.close_card();
 }
@@ -326,6 +327,12 @@ fn pick_source(app: &mut TextureCraftApp, ctx: &egui::Context, slot_of: SourceSl
     }
 }
 
+/// Whether picking `choice` changes the slot showing `source` (its picker choice `current`): any
+/// image picked for UV tiles replaces them, though the picker shows the tiles as their first image
+pub(crate) fn replaces_source(source: &Source, current: Option<&SourceChoice>, choice: &SourceChoice) -> bool {
+    matches!(source, Source::ImageTiles { .. }) || Some(choice) != current
+}
+
 /// The picker's choice `source` is: a library alpha's image is its alpha; a graph's output is none of the tiles
 pub(crate) fn source_choice(session: &Session, source: &Source) -> Option<SourceChoice> {
     Some(match source {
@@ -334,6 +341,7 @@ pub(crate) fn source_choice(session: &Session, source: &Source) -> Option<Source
         Source::Image { name, .. } => {
             session.library_alpha(name).map_or_else(|| SourceChoice::Image(name.clone()), |alpha| SourceChoice::Alpha(alpha.id.as_str()))
         }
+        Source::ImageTiles { tiles, .. } => SourceChoice::Image(tiles.values().next().cloned().unwrap_or_default()),
         Source::Anchor { anchor, .. } => SourceChoice::Anchor(*anchor),
         Source::Graph(_) => return None,
     })
@@ -662,5 +670,15 @@ mod tests {
         assert_eq!(whole.alone(), None);
         assert_eq!(roughness.alone(), Some(Channel::Roughness));
         assert_ne!(whole.key(), roughness.key(), "a new pick draws a new orb");
+    }
+
+    #[test]
+    fn an_image_picked_for_uv_tiles_replaces_them() {
+        let tiles = Source::ImageTiles { tiles: [(1001, "a.png".to_owned()), (1002, "b.png".to_owned())].into(), normal_format: Default::default() };
+        let first = SourceChoice::Image("a.png".into());
+        let single = Source::Image { name: "a.png".into(), normal_format: Default::default() };
+
+        assert!(replaces_source(&tiles, Some(&first), &first), "the tiles' first image picked alone replaces the tiles");
+        assert!(!replaces_source(&single, Some(&first), &first), "the image already shown stays");
     }
 }

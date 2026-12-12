@@ -10,18 +10,13 @@ fn stack_effect_color(op: Operation, c: vec3<f32>, channel: u32, surface: Surfac
     return c;
 }
 
-// The prepare pass writes the optional input value in the sixth field word
-fn stage_input_value(op: Operation, texel: LayerTexel) -> f32 {
-    return base_content(op, texel).x;
-}
-
 // Handle coverage changes before applying the content effect's opacity
 fn stack_content_effect(effect: Operation, content: vec4<f32>, channel: u32, texel: LayerTexel) -> vec4<f32> {
     let filtered = stack_effect_color(effect, content.rgb, channel, texel.surface, texel.baked.x);
     return vec4(content.rgb + (filtered - content.rgb) * effect.low.w, content.a);
 }
 
-// A stack opcode in the layer_mask loop: the result the loop mixes in by the opacity
+// Return the stack effect result before mixing in its opacity
 fn stack_mask_effect(effect: Operation, mask: f32, texel: LayerTexel) -> f32 {
     if effect.ids.y == STACK_LAYER_COMPARE {
         // A comparison blends its pass or fail into the mask like a fill

@@ -8,6 +8,7 @@ use crate::{Result, Session};
 
 /// A high poly file parsed and merged with the meshes it joins, which a worker thread can prepare while the session stays in use
 pub struct HighPolyLoad {
+    project_id: u64,
     /// The name the file was picked by, before it was made unique in the list
     file_name: String,
     added: BakeMesh,
@@ -26,10 +27,10 @@ impl HighPolyLoad {
         let taken: Vec<&str> = meshes.high.iter().map(|high| high.name.as_str()).collect();
         added.name = unique_name(&file.name, &taken);
 
-        let mut joined = BakeMeshes { high: meshes.high.clone(), ..Default::default() };
+        let mut joined = meshes.high_poly_inputs();
         joined.high.push(added.clone());
-        joined.rebuild();
-        Ok(Self { file_name: file.name, added, high: joined.high, merged: joined.merged, warnings: file.warnings })
+        joined.rebuild().map_err(crate::EngineError::Other)?;
+        Ok(Self { project_id: meshes.project_id, file_name: file.name, added, high: joined.high, merged: joined.merged, warnings: file.warnings })
     }
 
     /// Read the mesh file at `path`, then [`HighPolyLoad::prepare`] it
@@ -48,7 +49,11 @@ impl HighPolyLoad {
 
 impl Session {
     /// Add a prepared high poly as one undo step; every texture set then bakes from the high polys. Returns its name
-    pub fn apply_high_poly_load(&mut self, load: HighPolyLoad) -> String {
+    pub fn apply_high_poly_load(&mut self, load: HighPolyLoad) -> Result<String> {
+        if self.project_id != load.project_id {
+            return Err(crate::EngineError::Other("The high-poly mesh was loaded for another project.".into()));
+        }
+
         let before = self.doc.clone();
         let meshes = &mut self.doc.bake_meshes;
         let mut added = load.added.clone();
@@ -59,8 +64,14 @@ impl Session {
             // The list changed while the file loaded, so the mesh joins the list as it is now
             let taken: Vec<&str> = meshes.high.iter().map(|high| high.name.as_str()).collect();
             added.name = unique_name(&load.file_name, &taken);
-            meshes.high.push(added.clone());
-            meshes.rebuild();
+            drop(load.merged);
+            drop(load.high);
+            let mut joined = meshes.high_poly_inputs();
+            joined.high.push(added.clone());
+            joined.rebuild().map_err(crate::EngineError::Other)?;
+
+            meshes.high = joined.high;
+            meshes.merged = joined.merged;
         }
 
         let textures = added.base_color.iter().flatten().filter(|color| !color.texels.is_empty()).count();
@@ -70,6 +81,6 @@ impl Session {
             set.bake.high_poly.use_low_as_high = false;
         }
         self.push_history(ADD_HIGH_POLY_LABEL, before);
-        added.name
+        Ok(added.name)
     }
 }

@@ -27,7 +27,8 @@
 //! - A neighbourhood field texel has five words, or six when a stage carries an input
 //!   (`FilterStage::input`): P3 and P5 share that sixth word, nobody widens `FIELD_WORDS`.
 //!
-//! Binding budget (WebGPU defaults, which `Headless` requests): the composite bind group uses 6
+//! Binding budget (counted against the WebGPU default limits, the least any adapter offers; `Headless`
+//! requests the adapter's own limits, see `device_limits`): the composite bind group uses 6
 //! of 8 storage buffers, up to 10 of 16 sampled textures, 3 of 12 uniform buffers and binding
 //! numbers up to 18 (the generator port's P2 adds its micro maps at 16 and its micro curvature
 //! detail sizes at 18, P3b its whole-map generator fields at 17). New images go into existing atlases or texture arrays (`MaterialImages`,
@@ -50,7 +51,16 @@ const PACKAGE_SLOTS: usize = 48;
 /// `whole_rect`), after the package vec4s.
 pub(super) const WHOLE_SET: usize = PACKAGE_SLOTS + 8 * 4;
 /// Words of the band uniform.
-pub(super) const UNIFORM_WORDS: usize = MASK_VIEW + 4;
+pub(super) const UNIFORM_WORDS: usize = BELOW_CACHE + 4;
+/// Word offset of the cached raw material, root-layer cut, and whether the band is cached.
+pub(super) const BELOW_CACHE: usize = INPUTS + 4;
+/// Tiling (`inputs` in composite.wgsl, `BandedInputs`): the first set row of the UV surface and
+/// coverage inputs, the first bake row, the bake rows per block (0: the whole bake) and the
+/// bake's full height.
+pub(super) const INPUTS: usize = THUMB + 4;
+/// A layer thumbnail's output (`thumb` in composite.wgsl, `CompositeProgram::set_thumbnail`):
+/// the channel's destination slot and its display encoding.
+pub(super) const THUMB: usize = MASK_VIEW + 4;
 /// The lit Base Color's mask views (`mask_view` in composite.wgsl, `FilterPlan::add_lit_mask_views`).
 pub(super) const MASK_VIEW: usize = WHOLE_COMPACT + 4;
 /// The whole-set pre-pass's compact slots (`whole_compact` in composite.wgsl): the first stage
@@ -215,7 +225,7 @@ pub(super) fn write_band_uniform(program: &CompositeProgram, values: &mut [u32; 
         fill_projection::band_uniform(program),
         point::band_uniform(program),
         stack::band_uniform(program),
-        [0; 4],
+        super::FlattenCapture::band_uniform(program.capture),
         [0; 4],
         lighting::band_uniform(program),
         brush::band_uniform(program),
@@ -224,6 +234,7 @@ pub(super) fn write_band_uniform(program: &CompositeProgram, values: &mut [u32; 
     for (target, slot) in values[PACKAGE_SLOTS..].as_chunks_mut::<4>().0.iter_mut().zip(slots) {
         *target = slot;
     }
+    values[THUMB..THUMB + 3].copy_from_slice(&program.thumb[1..4]);
 }
 
 #[path = "composite_package/shader_flags.rs"]
@@ -249,9 +260,9 @@ pub(super) fn shader_sources(flags: ShaderFlags) -> [&'static str; 9] {
         if !flags.projection {
             ""
         } else if flags.projection_uv_images {
-            "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return p1_uv_image_fill(layer, uv); }"
+            "const PROJECTION_FILLS: bool = true;\nfn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return p1_uv_image_fill(layer, uv); }"
         } else {
-            "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return p1_projected_fill(layer, uv, surface); }"
+            "const PROJECTION_FILLS: bool = true;\nfn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return p1_projected_fill(layer, uv, surface); }"
         },
         pick(flags.point, point::WGSL, point::WGSL_STUB),
         pick(flags.stack, stack::WGSL, stack::WGSL_STUB),

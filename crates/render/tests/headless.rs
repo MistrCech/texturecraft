@@ -28,10 +28,12 @@ impl Img {
         let i = ((y * self.w + x) * 4) as usize;
         [self.px[i], self.px[i + 1], self.px[i + 2]]
     }
+
     fn luma(&self, x: u32, y: u32) -> f32 {
         let [r, g, b] = self.at(x, y);
         0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
     }
+
     /// Mean luma over a rectangle.
     fn mean(&self, x0: u32, y0: u32, x1: u32, y1: u32) -> f32 {
         let mut sum = 0.0;
@@ -90,6 +92,22 @@ fn render(h: &mut Headless, frame: &Frame, name: &str) -> Img {
         image::save_buffer(format!("{dir}/{name}.png"), &px, w, hgt, image::ColorType::Rgba8).expect("save snapshot");
     }
     Img { w, px }
+}
+
+#[test]
+fn a_resized_view_survives_a_discarded_presentation_frame() {
+    let Some((mut h, mut frame)) = setup() else { return };
+    frame.kind = ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0; 2], rotation: 0.0 };
+    let original = h.render(&frame).unwrap();
+    frame.size = [137, 91];
+    let presentation = h.device.create_command_encoder(&Default::default());
+    h.renderer.submit_view(&h.device, &h.queue, &frame);
+    drop(presentation);
+    let displayed = h.render(&frame).unwrap();
+    assert_ne!((displayed.0, displayed.1), (original.0, original.1));
+    assert!(displayed.2.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+    frame.view_id += 1;
+    assert_eq!(displayed, h.render(&frame).unwrap());
 }
 
 fn shaded(frame: &Frame, f: impl FnOnce(&mut Shade)) -> Frame {
@@ -472,10 +490,10 @@ fn bake_neutral_material_shades_the_low_poly_in_its_settings() {
 fn bake_neutral_material_reads_the_bent_normal_in_the_tangent_frame() {
     let Some((mut h, frame)) = setup() else { return };
     let upload_bent = |h: &mut Headless, texel: [u8; 4]| {
-        let size = texturecraft_render::aux_size((256, 256));
-        let rgba = texel.repeat((size * size) as usize);
+        let extent = texturecraft_render::aux_extent((256, 256), 0);
+        let rgba = texel.repeat((extent.0 * extent.1) as usize);
         for ts in 0..2 {
-            h.renderer.upload_aux(&h.device, &h.queue, ts, size, &rgba);
+            h.renderer.upload_aux(&h.device, &h.queue, ts, extent, &rgba);
         }
     };
 
@@ -589,7 +607,7 @@ fn bake_visualization_draws_the_high_poly_and_the_cage() {
     );
 
     // Vertices the bake's rays miss turn red
-    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![1.0; high.positions.len()]);
+    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![1.0; high.positions.len()]).unwrap();
     let missed = only(&mut h, high_only, "bake_high_missed");
     let [red, green, blue] = missed.at(center.0, center.1).map(i32::from);
     assert!(red > blue + COLOR_LEAD && red > green + COLOR_LEAD, "missed vertices draw red: {:?}", [red, green, blue]);
@@ -618,10 +636,10 @@ fn bake_visualization_draws_the_high_poly_and_the_cage() {
     assert_same(&clear, &low_only, "a fully transparent cage leaves the ball as it is");
 
     // High-poly vertices another set owns are left out
-    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![-1.0; high.positions.len()]);
+    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![-1.0; high.positions.len()]).unwrap();
     let background = render(&mut h, &Frame { visible: vec![false, false], ..frame.clone() }, "bake_high_hidden_background");
     assert_same(&only(&mut h, high_only, "bake_high_other_set"), &background, "a high poly owned by other sets draws nothing");
-    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![0.0; high.positions.len()]);
+    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![0.0; high.positions.len()]).unwrap();
 
     // The missing seams draw over the low poly in their color
     h.renderer.set_missing_seams(&h.device, &h.queue, MESH_ID, &ball.wire_edges());
@@ -651,21 +669,56 @@ fn bake_visualization_draws_the_high_poly_and_the_cage() {
 }
 
 #[test]
+fn large_bake_preview_uploads_leave_staging_room_for_the_ui() {
+    let Some(mut gpu) = Headless::for_required_tests() else { return };
+    let allocated = || gpu.device.generate_allocator_report().map(|report| report.total_allocated_bytes);
+    if allocated().is_none() {
+        eprintln!("the adapter does not report GPU allocations");
+        return;
+    }
+
+    let staged = || {
+        let queued = allocated().unwrap();
+        let submission = gpu.queue.submit([]);
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).unwrap();
+        queued.saturating_sub(allocated().unwrap())
+    };
+    staged();
+
+    // Both the indices and the later matching-error colors exceed a native staging window
+    let vertex_count = 3 * 750_000;
+    let mesh = texturecraft_geom::Mesh { positions: vec![Vec3::ZERO; vertex_count], indices: (0..vertex_count as u32).collect(), ..Default::default() };
+    gpu.renderer.set_bake_high(&gpu.device, &gpu.queue, Some(&mesh), 1).unwrap();
+    let geometry_staged = staged();
+    let missed = vec![1.0; vertex_count];
+    gpu.renderer.set_bake_high_missed(&gpu.queue, 1, &missed).unwrap();
+    let colors_staged = staged();
+
+    assert_eq!(geometry_staged, 0, "geometry left staging memory for the next UI frame");
+    assert_eq!(colors_staged, 0, "matching errors left staging memory for the next UI frame");
+}
+
+#[test]
 fn oversized_bake_high_poly_leaves_the_view_renderable() {
-    // The WebGPU default buffer limit (256 MiB) keeps the oversized mesh small enough to build
-    let Some((mut headless, frame)) = setup_with(|| Headless::for_tests_with_limits(|_| texturecraft_render::wgpu::Limits::default())) else { return };
+    // A small device limit exercises rejection without a large CPU allocation
+    const BUFFER_LIMIT: u64 = 8 << 20;
+    let Some((mut headless, frame)) = setup_with(|| {
+        Headless::for_tests_with_limits(|_| wgpu::Limits { max_buffer_size: BUFFER_LIMIT, max_storage_buffer_binding_size: BUFFER_LIMIT, ..Default::default() })
+    }) else {
+        return;
+    };
 
     let high = primitives::sphere(0.5, 16, 8);
     headless.renderer.set_bake_high(&headless.device, &headless.queue, Some(&high), 1).unwrap();
     let limit = headless.device.limits().max_buffer_size;
 
-    // The viewport vertex contains position, normal, tangent and UV: twelve f32 values
-    let vertex_count = limit as usize / (12 * std::mem::size_of::<f32>()) + 1;
+    // Even the positions alone exceed the buffer limit
+    let vertex_count = limit as usize / size_of::<Vec3>() + 1;
     let oversized = texturecraft_geom::Mesh { positions: vec![Vec3::ZERO; vertex_count], ..Default::default() };
     let error = headless.renderer.set_bake_high(&headless.device, &headless.queue, Some(&oversized), 2).unwrap_err();
     assert!(error.contains("GPU buffer limit"), "{error}");
 
-    headless.renderer.set_bake_high_missed(&headless.queue, 2, &[]);
+    headless.renderer.set_bake_high_missed(&headless.queue, 2, &[]).unwrap();
     let bake = BakeVisualization { high_poly: shown(BakeVisualization::default().high_poly), ..BakeVisualization::default() };
     let cleared = render(&mut headless, &shaded(&frame, |shade| shade.bake = Some(bake)), "bake_oversized_cleared");
     let background = render(&mut headless, &Frame { visible: vec![false, false], ..frame.clone() }, "bake_oversized_background");
@@ -953,7 +1006,16 @@ fn idle_accumulation_converges_then_stops() {
     let taa = shaded(&frame, |s| s.taa = true);
     let first = render(&mut h, &taa, "taa_first");
     assert_eq!(first.px, render(&mut h, &frame, "taa_off").px, "the first sample is the plain frame");
+
+    h.renderer.defer_temporal_samples(true);
+    render(&mut h, &taa, "taa_overview");
+    assert_eq!(render(&mut h, &taa, "taa_overview_idle").px, first.px, "an unchanged overview holds its sample");
+    let mut moved = taa.clone();
+    moved.camera.distance *= 1.2;
+    assert_ne!(render(&mut h, &moved, "taa_overview_zoom").px, first.px, "zoom still updates the overview");
     render(&mut h, &taa, "taa_first_again");
+
+    h.renderer.defer_temporal_samples(false);
     for _ in 1..TAA_SAMPLES {
         assert!(h.renderer.accumulating(1));
         render(&mut h, &taa, "taa_sample");
@@ -964,6 +1026,61 @@ fn idle_accumulation_converges_then_stops() {
     assert_eq!(render(&mut h, &taa, "taa_idle").px, last.px, "a converged view keeps its image");
     render(&mut h, &shaded(&taa, |s| s.env_rotation_deg = 30.0), "taa_changed");
     assert!(h.renderer.accumulating(1), "a change restarts accumulation");
+}
+
+fn solid_base_tiles(color: [u8; 4]) -> Vec<(usize, DisplayKind, u32, u32, Vec<u8>)> {
+    let side = texturecraft_texel::TILE;
+    let across = TEST_TEXTURE_RESOLUTION / side;
+    (0..across * across).map(|i| (0, DisplayKind::BaseColor, i % across, i / across, color.repeat((side * side) as usize))).collect()
+}
+
+#[test]
+fn partial_uploads_keep_stationary_overviews_and_update_views_that_move() {
+    let Some((mut h, frame)) = setup() else { return };
+    let scene = shaded(&frame, |s| s.view_mode = 1);
+    let uv = Frame { view_id: 2, kind: ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0; 2], rotation: 0.0 }, ..scene.clone() };
+    let overview = render(&mut h, &scene, "overview_scene");
+    let uv_before = render(&mut h, &uv, "overview_uv");
+    let tiles = solid_base_tiles([240, 20, 10, 255]);
+
+    for band in tiles.chunks((TEST_TEXTURE_RESOLUTION / texturecraft_texel::TILE) as usize) {
+        h.renderer.upload_display_tiles(&h.device, &h.queue, band, 0, true);
+        assert_same(&render(&mut h, &scene, "staged_scene"), &overview, "partial uploads keep the stationary scene");
+    }
+    assert_same(&render(&mut h, &uv, "staged_uv"), &uv_before, "the stationary UV overview also holds");
+    let zoom = Frame { kind: ViewKind::Uv { ts: 0, zoom: 1.5, pan: [0.0; 2], rotation: 0.0 }, ..uv.clone() };
+    let zoomed = render(&mut h, &zoom, "staged_uv_zoom");
+    let fresh_zoom = Frame { view_id: 4, ..zoom };
+    assert!(zoomed.px != uv_before.px, "zooming updates the UV viewport");
+    assert_same(&zoomed, &render(&mut h, &fresh_zoom, "fresh_uv_zoom"), "the zoomed view draws the uploaded material");
+    let fresh_view = Frame { view_id: 3, ..scene.clone() };
+    let detail = render(&mut h, &fresh_view, "fresh_detail");
+    assert!(detail.px != overview.px, "the new material is visible in a fresh scene");
+
+    h.renderer.upload_display_tiles(&h.device, &h.queue, &[], 0, false);
+    assert_same(&render(&mut h, &scene, "published_detail"), &detail, "releasing the last batch publishes every band");
+
+    h.renderer.upload_display_tiles(&h.device, &h.queue, &tiles[..1], 0, true);
+    fill(&mut h, &[1], DisplayKind::BaseColor, &[10, 240, 20, 255]);
+    h.renderer.upload_display_tiles(&h.device, &h.queue, &tiles[1..2], 0, true);
+    assert!(render(&mut h, &scene, "edited_other_material").px != detail.px, "an independent edit interrupts the hold");
+}
+
+#[test]
+fn a_large_background_upload_shows_detail_before_the_last_batch() {
+    let Some((mut h, frame)) = setup() else { return };
+    let scene = Frame { size: [64, 64], ..shaded(&frame, |s| s.view_mode = 1) };
+    let overview = render(&mut h, &scene, "large_transfer_overview");
+    let tiles = solid_base_tiles([0, 110, 230, 255]);
+
+    // Model an unfinished 4K transfer using the smaller texture and present each batch as the UI does
+    let map_tiles = (4096 / texturecraft_texel::TILE).pow(2) as usize;
+    let showed_progress = (0..map_tiles / tiles.len()).any(|_| {
+        h.renderer.upload_display_tiles(&h.device, &h.queue, &tiles, 0, true);
+        render(&mut h, &scene, "large_transfer_progress").px != overview.px
+    });
+
+    assert!(showed_progress, "a large transfer exposes detail while it is still in progress");
 }
 
 // ---- Extra lobes (clear coat, sheen, anisotropy, subsurface scattering) -----------------------
@@ -1372,14 +1489,14 @@ fn widths(h: &Headless) -> Vec<Vec<u32>> {
 
 #[test]
 fn texture_sets_take_no_gpu_memory_until_painted() {
-    // A mesh with many materials (one texture set each) must not reserve full-size textures
-    // for every set up front: that ran a 4 GB GPU out of memory, and wgpu's handler aborted.
+    // Full-size placeholders for every material exhausted a 4 GB GPU
     let Some((mut h, _)) = setup() else { return };
     let sets: Vec<((u32, u32), usize)> = (0..40).map(|m| ((2048, 2048), m)).collect();
     h.renderer.set_texture_sets(&h.device, &h.queue, &sets, 40);
     assert!(widths(&h).iter().flatten().all(|w| *w == 1), "every display texture starts as a 1×1 placeholder");
-    assert!((0..40).all(|ts| h.renderer.aux_size(ts) == Some(1)), "so does every aux texture");
-    // A neutral tile changes nothing; the first painted one allocates that kind alone.
+    assert!((0..40).all(|ts| h.renderer.aux_extent(ts) == Some((1, 1))), "so does every aux texture");
+
+    // Only the first non-neutral tile needs storage for its map
     let kind = DisplayKind::BaseColor;
     let neutral = kind.default_texel().repeat(64 * 64);
     h.renderer.upload_tile(&h.device, &h.queue, 3, kind, 0, 0, &neutral);
@@ -1388,11 +1505,12 @@ fn texture_sets_take_no_gpu_memory_until_painted() {
     let w = widths(&h);
     assert_eq!(w[3][0], 2048, "the painted kind is full size");
     assert!(w[3][1..].iter().all(|w| *w == 1) && w[2].iter().all(|w| *w == 1), "nothing else was allocated");
-    // The aux texture is allocated by its first upload, at the set's aux size only.
-    h.renderer.upload_aux(&h.device, &h.queue, 3, 512, &[0; 512 * 512 * 4]);
-    assert_eq!(h.renderer.aux_size(3), Some(1), "a wrong aux size is ignored");
-    h.renderer.upload_aux(&h.device, &h.queue, 3, 2048, &[90; 2048 * 2048 * 4]);
-    assert_eq!(h.renderer.aux_size(3), Some(2048));
+
+    // Allocate the auxiliary texture at its own resolution on first use
+    h.renderer.upload_aux(&h.device, &h.queue, 3, (512, 512), &[0; 512 * 512 * 4]);
+    assert_eq!(h.renderer.aux_extent(3), Some((1, 1)), "a wrong aux size is ignored");
+    h.renderer.upload_aux(&h.device, &h.queue, 3, (2048, 2048), &[90; 2048 * 2048 * 4]);
+    assert_eq!(h.renderer.aux_extent(3), Some((2048, 2048)));
     assert!(h.renderer.take_memory_failures().is_empty());
 }
 

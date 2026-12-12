@@ -717,7 +717,7 @@ fn build_set(
         && !stack.fills.is_empty()
     {
         ctx.hooks.check()?;
-        lay_polygon_fills(stack, ctx.mesh, ctx.source.slot, resolution, &mut out.pixels);
+        lay_polygon_fills(stack, ctx.mesh, ctx.source.slot, resolution, &mut out.pixels)?;
     }
     if let Some(stack) = stack.as_mut() {
         // particle speeds in the stored mesh's units first: the records keep what the replay reads
@@ -753,7 +753,7 @@ fn build_set(
     if let Some(stack) = stack.as_mut().filter(|_| !only)
         && !stack.fills.is_empty()
     {
-        lay_fills_over_strokes(stack, ctx.mesh, ctx.source.slot, resolution, &mut out.pixels);
+        lay_fills_over_strokes(stack, ctx.mesh, ctx.source.slot, resolution, &mut out.pixels)?;
     }
     if let Some(stack) = &stack {
         insert_stack(project, ts, stack, report);
@@ -811,13 +811,8 @@ fn build_set(
         let base = out.graphs.cook_progress();
         let poll = || progress(at(COOKING.0 + COOKING.1 * share(out.graphs.cook_progress() - base, expected)), step);
         let composite = watching(WATCH_PERIOD, &poll, || {
-            if measuring {
-                safety_net::composite(&scene, &channels)
-            } else {
-                safety_net::prepare_graphs(&scene);
-                None
-            }
-        });
+            if measuring { safety_net::composite(&scene, &channels).map(Some) } else { safety_net::prepare_graphs(&scene).map(|()| None) }
+        })?;
         if let Some((composite, gbuf)) = composite {
             let formats = project.texture_set(ts).map(|s| s.channels.clone()).unwrap_or_default();
             for stored in &cache {
@@ -938,8 +933,8 @@ fn add_correction(
 
 /// Lays the stack's polygon fills into their paint effects' pixels, over the set's UV G-buffer at `resolution`.
 /// Fills laid over replayed strokes wait for them (see [`lay_fills_over_strokes`]).
-fn lay_polygon_fills(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, resolution: u32, pixels: &mut PixelStore) {
-    let gbuf = UvGBuffer::new(mesh, slot, resolution, resolution);
+fn lay_polygon_fills(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, resolution: u32, pixels: &mut PixelStore) -> Result<(), ImportError> {
+    let gbuf = UvGBuffer::try_new(mesh, slot, resolution, resolution).map_err(|error| ImportError::Invalid(error.to_string()))?;
     let (over, now): (Vec<FillJob>, Vec<FillJob>) = std::mem::take(&mut stack.fills).into_iter().partition(|j| j.over_strokes);
     stack.fills = over;
     for job in now {
@@ -950,12 +945,14 @@ fn lay_polygon_fills(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, resolu
             };
         }
     }
+
+    Ok(())
 }
 
 /// Lays the polygon fills that sit above replayed strokes in a mask group over the strokes' pixels: a picked texel takes
 /// the fill's value at full coverage, as a fill above strokes in one group paints over them.
-fn lay_fills_over_strokes(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, resolution: u32, pixels: &mut PixelStore) {
-    let gbuf = UvGBuffer::new(mesh, slot, resolution, resolution);
+fn lay_fills_over_strokes(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, resolution: u32, pixels: &mut PixelStore) -> Result<(), ImportError> {
+    let gbuf = UvGBuffer::try_new(mesh, slot, resolution, resolution).map_err(|error| ImportError::Invalid(error.to_string()))?;
     for job in std::mem::take(&mut stack.fills) {
         let Some(top) = job.paint(&gbuf) else { continue };
         let below = match job.channel {
@@ -982,6 +979,8 @@ fn lay_fills_over_strokes(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, r
             }
         }
     }
+
+    Ok(())
 }
 
 /// One line per blocker of the set: what it is, how many layers it locks and how many by it alone.
@@ -1304,7 +1303,7 @@ mod tests {
         let run = FillRun { color: [0.0; 3], triangles: [0u32].into_iter().collect() };
         let job = FillJob { effect, channel: None, runs: vec![run], label: String::new(), over_strokes: true };
         let mut stack = ImportedStack { fills: vec![job], ..ImportedStack::default() };
-        lay_fills_over_strokes(&mut stack, &mesh, 0, 16, &mut pixels);
+        lay_fills_over_strokes(&mut stack, &mesh, 0, 16, &mut pixels).unwrap();
         let img = pixels.masks.get(&effect).unwrap();
         // picked: the fill's value; elsewhere the strokes stay
         assert_eq!(img.get(14, 14)[..2], [0, u16::MAX]);

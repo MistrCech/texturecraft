@@ -1,15 +1,17 @@
-//! Projector depth grids for the GPU compositor's depth culling (P1): the CPU evaluator's own
-//! grids (`texturecraft_compose::projector_depth`), uploaded as exact-f32 planes of the image
-//! atlas so the shader culls with the same numbers.
+//! Projector depth grids for the GPU compositor's depth culling (P1): the CPU evaluator's grids
+//! (`texturecraft_compose::projector_depth`) from the same setup, rasterized on the GPU into
+//! exact-f32 planes of the image atlas so the shader culls with the same numbers. The GPU
+//! rasterizes every cell, so a mesh of many large triangles keeps the full grid.
 
 use std::sync::{Arc, Mutex, Weak};
 
+use texturecraft_compose::fill_copies::FillCopies;
 use texturecraft_compose::pattern::mesh_frame;
-use texturecraft_compose::projector_depth::ProjectorDepth;
+use texturecraft_compose::projector_depth::{GRID_SIDE, copy_grid_side};
 use texturecraft_compose::projector_view::ProjectorView;
 use texturecraft_core::{FillSymmetry, Projection};
 use texturecraft_geom::Mesh;
-use texturecraft_geom::glam::{Vec2, Vec3};
+use texturecraft_geom::glam::Vec3;
 
 use crate::gpu_tile_pattern::RawPlane;
 
@@ -23,7 +25,7 @@ const MAX_CACHED_VIEWS: usize = 8;
 type ViewKey = (ProjectorView, Option<(FillSymmetry, Vec3, f32)>);
 
 /// One grid per symmetry copy (one without symmetry), None where a copy sees nothing
-pub(crate) type FillGrids = Arc<[Option<DepthGrid>]>;
+pub(crate) type FillGrids = Arc<[Option<Arc<DepthGrid>>]>;
 
 /// Grids by view, the last program's first
 type CachedViews = Vec<(ViewKey, Option<FillGrids>)>;
@@ -31,10 +33,16 @@ type CachedViews = Vec<(ViewKey, Option<FillGrids>)>;
 /// The last mesh's grids, so a recompiled program keeps its atlas planes
 static CACHE: Mutex<(Weak<Mesh>, CachedViews)> = Mutex::new((Weak::new(), Vec::new()));
 
+#[path = "gpu_depth_grid/gpu_projector_depth.rs"]
+mod gpu_projector_depth;
 #[path = "gpu_depth_grid/depth_grid.rs"]
 mod grid;
+#[path = "gpu_depth_grid/grid_job.rs"]
+mod grid_job;
 
+pub(crate) use gpu_projector_depth::GpuProjectorDepth;
 pub(crate) use grid::DepthGrid;
+pub(crate) use grid_job::GridJob;
 
 /// The directory entry of a copy without a grid: it culls nothing.
 pub(crate) fn missing_entry() -> [u32; ENTRY_WORDS] {
@@ -47,8 +55,11 @@ pub(crate) fn missing_entry() -> [u32; ENTRY_WORDS] {
 /// as the CPU evaluator builds them (compose `EvaluationInputs::projector_depth`); None where a
 /// projection culls nothing. The cache keeps every view this program asks for, then the most
 /// recent others, so a recompile of a program with many culled fills rebuilds nothing.
-pub(crate) fn depth_grids(mesh: &Arc<Mesh>, requests: &[(Projection, Option<FillSymmetry>)]) -> Vec<Option<FillGrids>> {
-    let bounds = mesh.bounds();
+pub(crate) fn depth_grids(mesh: &Arc<Mesh>, bounds: (Vec3, Vec3), requests: &[(Projection, Option<FillSymmetry>)]) -> Vec<Option<FillGrids>> {
+    if requests.is_empty() {
+        return Vec::new();
+    }
+
     let (center, radius) = mesh_frame(bounds);
     let keys: Vec<Option<ViewKey>> = requests
         .iter()
@@ -65,6 +76,7 @@ pub(crate) fn depth_grids(mesh: &Arc<Mesh>, requests: &[(Projection, Option<Fill
     if cache.0.upgrade().is_none_or(|cached| !Arc::ptr_eq(&cached, mesh)) {
         *cache = (Arc::downgrade(mesh), Vec::new());
     }
+
     let mut used: CachedViews = Vec::new();
     let grids = keys
         .iter()
@@ -90,11 +102,15 @@ pub(crate) fn depth_grids(mesh: &Arc<Mesh>, requests: &[(Projection, Option<Fill
     grids
 }
 
-fn build(mesh: &Mesh, (view, copies): ViewKey) -> Option<FillGrids> {
+fn build(mesh: &Arc<Mesh>, (view, copies): ViewKey) -> Option<FillGrids> {
     let Some((symmetry, center, radius)) = copies else {
-        return ProjectorDepth::build(view, mesh).map(|depth| Arc::from([Some(DepthGrid::of(&depth))]));
+        return DepthGrid::new(view, mesh, None, GRID_SIDE).map(|grid| Arc::from([Some(grid)]));
     };
 
-    let maps = ProjectorDepth::build_copies(view, mesh, &symmetry, center, radius);
-    maps.iter().any(Option::is_some).then(|| maps.iter().map(|map| map.as_ref().map(DepthGrid::of)).collect())
+    let copies = FillCopies::new(&symmetry, center, center, radius);
+    let count = symmetry.copies();
+    let side = copy_grid_side(count as usize);
+    let grids: FillGrids = (0..count).map(|index| DepthGrid::new(view, mesh, Some(copies.copy(index)), side)).collect();
+
+    grids.iter().any(Option::is_some).then_some(grids)
 }

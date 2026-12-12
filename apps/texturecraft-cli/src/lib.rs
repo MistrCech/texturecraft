@@ -18,8 +18,9 @@ use std::sync::{Arc, Mutex};
 
 use clap::CommandFactory;
 use serde_json::{Value, json};
+use texturecraft_automation::agents;
 use texturecraft_automation::security::{client_token, server_token};
-use texturecraft_automation::{AuthorizedWorkspace, BridgeClient, Filesystem, Headless, RenderOptions, TexturecraftMcp, rpc};
+use texturecraft_automation::{AuthorizedWorkspace, BridgeClient, DesktopPrefs, Filesystem, Headless, RenderOptions, TexturecraftMcp, rpc};
 use texturecraft_engine::formats::{MeshReport, import_mesh, import_mesh_bytes, mesh_report};
 
 use args::{
@@ -70,13 +71,46 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
+    run_with(args, out, err, &window_reachable)
+}
+
+/// [`run`] as on a computer where `mcp` never finds the open window (no AI-MCP flag and agents not
+/// turned on in TextureCraft): what the in-process tests check, whatever the machine running them has.
+#[doc(hidden)]
+pub fn run_without_window<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    run_with(args, out, err, &|| false)
+}
+
+/// Whether plain `mcp` can find the open window: the app has a settings folder to publish its
+/// connection in, and the suite's AI-MCP flag is on (the launcher's switch decides) or, without it,
+/// TextureCraft's own consent is saved there (Edit › Settings › AI Agents › *Let AI agents use this
+/// window*) with Allow Agent Control on. Otherwise plain `mcp` works without a window and needs both
+/// roots.
+fn window_reachable() -> bool {
+    agents::settings_dir().is_some_and(|dir| agents::mcp_flag() || agents::own_consent_allows(&dir))
+}
+
+fn run_with<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write, window: &dyn Fn() -> bool) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     if let Some(flag) = launch_profile_argument(&args) {
         outln!(err, "error: `{flag}` is a TextureCraft desktop launch option, not a CLI argument");
         return 2;
     }
-    // Help and the version (`help`, `-h`, `<subcommand> --help`, `-V`) come back as errors too.
-    let cli = match parse(&args) {
+
+    // Cache window discovery across validation and dispatch
+    let window = {
+        let asked = std::cell::OnceCell::new();
+        move || *asked.get_or_init(window)
+    };
+    let cli = match parse(&args, &window) {
         Ok(cli) => cli,
         Err(e) => {
             let to: &mut dyn Write = if e.use_stderr() { err } else { out };
@@ -84,7 +118,13 @@ where
             return e.exit_code();
         }
     };
-    match dispatch(cli.command, out, err) {
+
+    // Work like the desktop app: its saved settings, then the flags, before the first parallel job
+    let prefs = cli.prefs.prefs();
+    prefs.apply_work_threads();
+    prefs.apply_resource_limits();
+
+    match dispatch(cli.command, &prefs, &window, out, err) {
         Ok(()) => 0,
         Err(e) => {
             outln!(err, "error: {e}");
@@ -93,21 +133,21 @@ where
     }
 }
 
-fn dispatch(command: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+fn dispatch(command: Command, prefs: &DesktopPrefs, window: &dyn Fn() -> bool, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
     match command {
-        Command::Info(a) => info(&a, out),
-        Command::Commands(a) => commands(&a, out),
-        Command::Run(a) => run_command(&a, out, err),
-        Command::Batch(a) => batch(&a, out, err),
-        Command::Bake(a) => bake(&a, out, err),
-        Command::Export(a) => export(&a, out, err),
-        Command::Render(a) => render(&a, err),
-        Command::New(a) => new(&a, err),
-        Command::Import(a) => import(&a, out, err),
-        Command::Verify(a) => verify(&a, out),
-        Command::Graph(a) => graph::render(&a, out, err),
-        Command::Mcp(a) => mcp(&a),
-        Command::Serve(a) => serve(&a, err),
+        Command::Info(args) => info(&args, prefs, out),
+        Command::Commands(args) => commands(&args, prefs, out),
+        Command::Run(args) => run_command(&args, prefs, out, err),
+        Command::Batch(args) => batch(&args, prefs, out, err),
+        Command::Bake(args) => bake(&args, prefs, out, err),
+        Command::Export(args) => export(&args, prefs, out, err),
+        Command::Render(args) => render(&args, prefs, err),
+        Command::New(args) => new(&args, prefs, err),
+        Command::Import(args) => import(&args, prefs, out, err),
+        Command::Verify(args) => verify(&args, prefs, out),
+        Command::Graph(args) => graph::render(&args, out, err),
+        Command::Mcp(args) => mcp(&args, prefs, window(), err),
+        Command::Serve(args) => serve(&args, prefs, err),
     }
 }
 
@@ -116,14 +156,19 @@ fn print(out: &mut dyn Write, v: &Value) {
 }
 
 /// A trusted local session on `input`: a project, a mesh file or `builtin:<id>`.
-fn open(input: &Path, resolution: Option<u32>) -> Result<Headless, CliError> {
-    let mut h = Headless::new(Headless::default_session()?, Filesystem::TrustedLocal);
+fn open(input: &Path, resolution: Option<u32>, prefs: &DesktopPrefs) -> Result<Headless, CliError> {
+    const DEFAULT_BUILTIN_RESOLUTION: u32 = 1024;
+
+    let mut headless = Headless::with_prefs(Headless::default_session()?, Filesystem::TrustedLocal, prefs);
     match input.to_str().and_then(|text| text.strip_prefix("builtin:")) {
-        Some(id) => h.command_run("project.new", json!({"mesh": id, "resolution": resolution.unwrap_or(1024), "name": id})).map(|_| ())?,
-        None if is_project(input) => h.open(unicode(input)?).map(|_| ())?,
-        None => h.import_mesh(unicode(input)?, resolution, None).map(|_| ())?,
+        Some(id) => {
+            headless.command_run("project.new", json!({"mesh": id, "resolution": resolution.unwrap_or(DEFAULT_BUILTIN_RESOLUTION), "name": id})).map(|_| ())?
+        }
+        None if is_project(input) => headless.open(unicode(input)?).map(|_| ())?,
+        None => headless.import_mesh(unicode(input)?, resolution, None).map(|_| ())?,
     }
-    Ok(h)
+
+    Ok(headless)
 }
 
 fn save(h: &mut Headless, out: &Path, err: &mut dyn Write) -> Result<(), CliError> {
@@ -143,73 +188,79 @@ fn report_json(r: &MeshReport) -> Value {
     })
 }
 
-fn info(a: &InfoArgs, out: &mut dyn Write) -> Result<(), CliError> {
-    let file = unicode(&a.input)?;
+fn info(args: &InfoArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> Result<(), CliError> {
+    let file = unicode(&args.input)?;
     if let Some(id) = file.strip_prefix("builtin:") {
-        let m = texturecraft_engine::geom::primitives::builtin(id).ok_or_else(|| CliError::UnknownBuiltin(id.to_string()))?;
-        let report = mesh_report(&m);
+        let mesh = texturecraft_engine::geom::primitives::builtin(id).ok_or_else(|| CliError::UnknownBuiltin(id.to_string()))?;
+        let report = mesh_report(&mesh);
         print(
             out,
             &json!({
-                "file": file, "kind": "mesh", "triangles": m.triangle_count(), "vertices": m.vertex_count(),
-                "materials": m.materials, "textureSets": m.materials, "uv": report_json(&report),
+                "file": file, "kind": "mesh", "triangles": mesh.triangle_count(), "vertices": mesh.vertex_count(),
+                "materials": mesh.materials, "textureSets": mesh.materials, "uv": report_json(&report),
             }),
         );
         return Ok(());
     }
-    if !is_project(&a.input) {
-        let m = import_mesh(&a.input).map_err(|e| CliError::Read { path: a.input.clone(), message: e.to_string() })?;
+
+    if !is_project(&args.input) {
+        let mesh = import_mesh(&args.input).map_err(|e| CliError::Read { path: args.input.clone(), message: e.to_string() })?;
         print(
             out,
             &json!({
-                "file": file, "kind": "mesh", "triangles": m.mesh.triangle_count(), "vertices": m.mesh.vertex_count(),
-                "materials": m.mesh.materials, "textureSets": m.mesh.materials, "uv": report_json(&m.report),
+                "file": file, "kind": "mesh", "triangles": mesh.mesh.triangle_count(), "vertices": mesh.mesh.vertex_count(),
+                "materials": mesh.mesh.materials, "textureSets": mesh.mesh.materials, "uv": report_json(&mesh.report),
             }),
         );
         return Ok(());
     }
-    let h = open(&a.input, None)?;
-    let mut v = h.inspect();
-    v["file"] = json!(file);
-    v["kind"] = json!("project");
-    // The embedded mesh is re-imported for its UV report (built-in meshes have none).
-    v["uv"] = match &h.session.mesh_source {
+
+    let headless = open(&args.input, None, prefs)?;
+    let mut inspection = headless.inspect();
+    inspection["file"] = json!(file);
+    inspection["kind"] = json!("project");
+
+    // The embedded mesh is re-imported for its UV report (built-in meshes have none)
+    inspection["uv"] = match &headless.session.mesh_source {
         Some((ext, bytes)) => {
-            let m = import_mesh_bytes(&format!("mesh.{ext}"), bytes).map_err(|e| CliError::Read { path: a.input.clone(), message: e.to_string() })?;
-            report_json(&m.report)
+            let mesh = import_mesh_bytes(&format!("mesh.{ext}"), bytes).map_err(|e| CliError::Read { path: args.input.clone(), message: e.to_string() })?;
+            report_json(&mesh.report)
         }
         None => Value::Null,
     };
-    print(out, &v);
+    print(out, &inspection);
+
     Ok(())
 }
 
-fn commands(a: &CommandsArgs, out: &mut dyn Write) -> Result<(), CliError> {
-    let h = open(Path::new("builtin:cube"), Some(128))?;
-    let list = h.command_list(a.filter.as_deref());
-    if a.json {
+fn commands(args: &CommandsArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> Result<(), CliError> {
+    let headless = open(Path::new("builtin:cube"), Some(128), prefs)?;
+    let list = headless.command_list(args.filter.as_deref());
+    if args.json {
         print(out, &list);
         return Ok(());
     }
-    for c in list.as_array().into_iter().flatten() {
-        let f = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-        outln!(out, "{:<28} {:<36} {}", f("id"), f("label"), f("params"));
+
+    for command in list.as_array().into_iter().flatten() {
+        let field = |key: &str| command.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+        outln!(out, "{:<28} {:<36} {}", field("id"), field("label"), field("params"));
     }
+
     Ok(())
 }
 
-fn run_command(a: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
-    let mut h = open(&a.input, None)?;
-    print(out, &h.command_run(&a.id, a.params.clone().unwrap_or_else(|| json!({})))?);
-    match &a.output {
-        Some(path) => save(&mut h, path, err),
+fn run_command(args: &RunArgs, prefs: &DesktopPrefs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+    let mut headless = open(&args.input, None, prefs)?;
+    print(out, &headless.command_run(&args.id, args.params.clone().unwrap_or_else(|| json!({})))?);
+    match &args.output {
+        Some(path) => save(&mut headless, path, err),
         None => Ok(()),
     }
 }
 
-fn batch(a: &BatchArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
-    let text = std::fs::read_to_string(&a.script).map_err(|e| CliError::Read { path: a.script.clone(), message: e.to_string() })?;
-    let script: Value = serde_json::from_str(&text).map_err(|source| CliError::Script { path: a.script.clone(), source })?;
+fn batch(args: &BatchArgs, prefs: &DesktopPrefs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+    let text = std::fs::read_to_string(&args.script).map_err(|e| CliError::Read { path: args.script.clone(), message: e.to_string() })?;
+    let script: Value = serde_json::from_str(&text).map_err(|source| CliError::Script { path: args.script.clone(), source })?;
     let steps = script.as_array().or_else(|| script.get("steps").and_then(Value::as_array)).ok_or(CliError::ScriptShape)?;
     let path_field = |field: &'static str| -> Result<Option<&str>, CliError> {
         match script.get(field) {
@@ -221,8 +272,8 @@ fn batch(a: &BatchArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
     let input = path_field("open")?.unwrap_or("builtin:material_ball");
     let output = path_field("save")?;
 
-    let mut h = open(Path::new(input), None)?;
-    let reply = h.batch(steps);
+    let mut headless = open(Path::new(input), None, prefs)?;
+    let reply = headless.batch(steps);
     print(out, &reply);
     if let Some(failure) = reply.get("failed").filter(|failure| !failure.is_null()) {
         return Err(CliError::BatchStopped {
@@ -231,55 +282,57 @@ fn batch(a: &BatchArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), 
             message: failure["error"].as_str().unwrap_or_default().to_string(),
         });
     }
+
     match output {
-        Some(path) => save(&mut h, Path::new(path), err),
+        Some(path) => save(&mut headless, Path::new(path), err),
         None => Ok(()),
     }
 }
 
-fn bake(a: &BakeArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
-    // `check` has seen to it: a project without -o is saved in place (--in-place), a mesh has -o.
-    let target = a.output.as_deref().unwrap_or(&a.input);
-    let mut p = json!({"ts": "all"});
-    if let Some(r) = a.resolution {
-        p["resolution"] = json!(r);
+fn bake(args: &BakeArgs, prefs: &DesktopPrefs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+    // `check` has seen to it: a project without -o is saved in place (--in-place), a mesh has -o
+    let target = args.output.as_deref().unwrap_or(&args.input);
+    let mut params = json!({"ts": "all"});
+    if let Some(resolution) = args.resolution {
+        params["resolution"] = json!(resolution);
     }
-    if !a.maps.is_empty() {
-        p["maps"] = json!(a.maps.iter().map(|m| m.trim()).filter(|m| !m.is_empty()).collect::<Vec<_>>());
+    if !args.maps.is_empty() {
+        params["maps"] = json!(args.maps.iter().map(|m| m.trim()).filter(|m| !m.is_empty()).collect::<Vec<_>>());
     }
-    let mut h = open(&a.input, None)?;
-    h.command_run("bake.run", p)?;
-    save(&mut h, target, err)?;
-    print(out, &h.inspect()["textureSets"]);
+    let mut headless = open(&args.input, None, prefs)?;
+    headless.command_run("bake.run", params)?;
+    save(&mut headless, target, err)?;
+    print(out, &headless.inspect()["textureSets"]);
+
     Ok(())
 }
 
-fn export(a: &ExportArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
-    let mut p = json!({"dir": unicode(&a.dir)?});
-    for (key, value) in [("preset", &a.preset), ("format", &a.format), ("padding", &a.padding)] {
+fn export(args: &ExportArgs, prefs: &DesktopPrefs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+    let mut params = json!({"dir": unicode(&args.dir)?});
+    for (key, value) in [("preset", &args.preset), ("format", &args.format), ("padding", &args.padding)] {
         if let Some(v) = value {
-            p[key] = json!(v);
+            params[key] = json!(v);
         }
     }
-    if let Some(v) = a.size {
-        p["size"] = json!(v);
+    if let Some(v) = args.size {
+        params["size"] = json!(v);
     }
-    render_budget(&a.budget);
-    let mut h = open(&a.input, None)?;
-    if let Some(budget) = a.frame_budget_ms
-        && !frames(&mut h, budget, a.frame_limit_s, err)
+    render_budget(&args.budget);
+    let mut headless = open(&args.input, None, prefs)?;
+    if let Some(budget) = args.frame_budget_ms
+        && !frames(&mut headless, budget, args.frame_limit_s, err)
     {
         return Ok(());
     }
-    let r = h.export(&p)?;
-    for w in r["warnings"].as_array().into_iter().flatten() {
+    let reply = headless.export(&params)?;
+    for w in reply["warnings"].as_array().into_iter().flatten() {
         outln!(err, "warning: {}", w.as_str().unwrap_or_default());
     }
-    for f in r["files"].as_array().into_iter().flatten() {
+    for f in reply["files"].as_array().into_iter().flatten() {
         outln!(out, "{}", f.as_str().unwrap_or_default());
     }
     // what the composites cost in graph renders (none for a project whose stored cooks still match)
-    if let Ok(i) = h.command_run("project.inspect", json!({})) {
+    if let Ok(i) = headless.command_run("project.inspect", json!({})) {
         outln!(err, "graphs: {}", i["graphs"]);
     }
     Ok(())
@@ -351,19 +404,19 @@ fn import_params(flags: &ImportFlags, import: Option<&ImportArgs>, input: &Path)
     Ok(p)
 }
 
-fn import(a: &ImportArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+fn import(a: &ImportArgs, prefs: &DesktopPrefs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
     render_budget(&a.flags.budget);
     if a.census {
-        return census(a, out);
+        return census(a, prefs, out);
     }
     let Some(target) = a.output.as_deref() else {
         return Err(CliError::Message("missing OUT.TCRAFT".into()));
     };
     if a.input.is_dir() {
-        return import_folder(a, target);
+        return import_folder(a, prefs, target);
     }
     let p = import_params(&a.flags, Some(a), &a.input)?;
-    let mut h = open(Path::new("builtin:cube"), Some(128))?;
+    let mut h = open(Path::new("builtin:cube"), Some(128), prefs)?;
     let reply = h.command_run("file.importProject", p)?;
     print(out, &json!({"file": unicode(&a.input)?, "import": reply.get("import").cloned().unwrap_or(Value::Null)}));
     save(&mut h, target, err)
@@ -371,9 +424,9 @@ fn import(a: &ImportArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<()
 
 /// `import <project file> --census`: the layer stacks translated only (nothing replayed, cooked or measured, nothing
 /// saved); prints the import summary and every locked layer and placeholder with its reasons.
-fn census(a: &ImportArgs, out: &mut dyn Write) -> Result<(), CliError> {
+fn census(a: &ImportArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> Result<(), CliError> {
     let p = import_params(&a.flags, Some(a), &a.input)?;
-    let mut h = open(Path::new("builtin:cube"), Some(128))?;
+    let mut h = open(Path::new("builtin:cube"), Some(128), prefs)?;
     let reply = h.command_run("file.importProject", p)?;
     let locks = h.inspect().get("locks").cloned().unwrap_or(Value::Null);
     print(out, &json!({"file": unicode(&a.input)?, "import": reply.get("import").cloned().unwrap_or(Value::Null), "locks": locks}));
@@ -381,7 +434,7 @@ fn census(a: &ImportArgs, out: &mut dyn Write) -> Result<(), CliError> {
 }
 
 /// `import <folder> <out folder>`: every project below the folder ([`batch_import`]).
-fn import_folder(a: &ImportArgs, out: &Path) -> Result<(), CliError> {
+fn import_folder(a: &ImportArgs, prefs: &DesktopPrefs, out: &Path) -> Result<(), CliError> {
     let jobs = a.jobs.map_or(1, |j| j as usize);
     if !(1..=batch_import::MAX_JOBS).contains(&jobs) {
         return Err(CliError::Message(format!("--jobs must be 1 to {}", batch_import::MAX_JOBS)));
@@ -389,7 +442,7 @@ fn import_folder(a: &ImportArgs, out: &Path) -> Result<(), CliError> {
     import_params(&a.flags, Some(a), &a.input)?;
     batch_import::convert_folder(&a.input, out, jobs, |file, target| {
         let p = import_params(&a.flags, Some(a), file).map_err(|e| e.to_string())?;
-        let mut h = open(Path::new("builtin:cube"), Some(128)).map_err(|e| e.to_string())?;
+        let mut h = open(Path::new("builtin:cube"), Some(128), prefs).map_err(|e| e.to_string())?;
         let reply = h.command_run("file.importProject", p).map_err(|e| e.to_string())?;
         h.save(Some(&target.display().to_string())).map_err(|e| e.to_string())?;
         Ok(reply.get("import").cloned().unwrap_or(Value::Null))
@@ -397,12 +450,12 @@ fn import_folder(a: &ImportArgs, out: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-fn verify(a: &VerifyArgs, out: &mut dyn Write) -> Result<(), CliError> {
+fn verify(a: &VerifyArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> Result<(), CliError> {
     render_budget(&a.flags.budget);
     let mut h = match &a.imported {
-        Some(imported) => open(imported, None)?,
+        Some(imported) => open(imported, None, prefs)?,
         None => {
-            let mut h = open(Path::new("builtin:cube"), Some(128))?;
+            let mut h = open(Path::new("builtin:cube"), Some(128), prefs)?;
             h.command_run("file.importProject", import_params(&a.flags, None, &a.original)?)?;
             h
         }
@@ -427,44 +480,48 @@ fn verify(a: &VerifyArgs, out: &mut dyn Write) -> Result<(), CliError> {
     if passes { Ok(()) } else { Err(CliError::Message("below the pass bar (or nothing compared)".into())) }
 }
 
-fn render(a: &RenderArgs, err: &mut dyn Write) -> Result<(), CliError> {
+fn render(args: &RenderArgs, prefs: &DesktopPrefs, err: &mut dyn Write) -> Result<(), CliError> {
     let options = RenderOptions {
-        view: a.view.clone(),
-        width: a.size.map(|s| s.width),
-        height: a.size.map(|s| s.height),
-        yaw: a.yaw,
-        pitch: a.pitch,
-        samples: a.samples,
-        bounces: a.bounces,
-        cpu: a.cpu,
+        view: args.view.clone(),
+        width: args.size.map(|s| s.width),
+        height: args.size.map(|s| s.height),
+        yaw: args.yaw,
+        pitch: args.pitch,
+        samples: args.samples,
+        bounces: args.bounces,
+        cpu: args.cpu,
     };
-    let mut h = open(&a.input, None)?;
-    if let Some(name) = &a.camera {
-        h.command_run("camera.select", json!({ "name": name }))?;
+    let mut headless = open(&args.input, None, prefs)?;
+    if let Some(name) = &args.camera {
+        headless.command_run("camera.select", json!({ "name": name }))?;
     }
-    let t0 = std::time::Instant::now();
-    let r = h.render_png(&options)?;
-    let secs = t0.elapsed().as_secs_f64();
-    std::fs::write(&a.output, &r.png).map_err(|source| CliError::Write { path: a.output.clone(), source })?;
-    outln!(err, "wrote {} ({}x{}, {}, {secs:.2} s)", a.output.display(), r.width, r.height, r.by);
+    let started = std::time::Instant::now();
+    let rendered = headless.render_png(&options)?;
+    let secs = started.elapsed().as_secs_f64();
+    std::fs::write(&args.output, &rendered.png).map_err(|source| CliError::Write { path: args.output.clone(), source })?;
+    outln!(err, "wrote {} ({}x{}, {}, {secs:.2} s)", args.output.display(), rendered.width, rendered.height, rendered.by);
+
     Ok(())
 }
 
-fn new(a: &NewArgs, err: &mut dyn Write) -> Result<(), CliError> {
-    if is_project(&a.input) {
-        return Err(CliError::AlreadyProject(a.input.clone()));
+fn new(args: &NewArgs, prefs: &DesktopPrefs, err: &mut dyn Write) -> Result<(), CliError> {
+    if is_project(&args.input) {
+        return Err(CliError::AlreadyProject(args.input.clone()));
     }
-    let mut h = open(&a.input, a.resolution)?;
-    if a.sample {
-        let bake_res = h.session.doc.project.texture_sets.first().map_or(1024, |t| t.resolution.min(1024));
-        h.command_run("bake.run", json!({"ts": "all", "resolution": bake_res}))?;
-        for ts in 0..h.session.set_count() {
-            h.command_run("textureSet.select", json!({"ts": ts}))?;
-            h.command_run("material.apply", json!({"material": "steel_painted_worn"}))?;
+
+    let mut headless = open(&args.input, args.resolution, prefs)?;
+    if args.sample {
+        const SAMPLE_BAKE_RESOLUTION: u32 = 1024;
+        let bake_resolution =
+            headless.session.doc.project.texture_sets.first().map_or(SAMPLE_BAKE_RESOLUTION, |set| set.resolution.min(SAMPLE_BAKE_RESOLUTION));
+        headless.command_run("bake.run", json!({"ts": "all", "resolution": bake_resolution}))?;
+        for ts in 0..headless.session.set_count() {
+            headless.command_run("textureSet.select", json!({"ts": ts}))?;
+            headless.command_run("material.apply", json!({"material": "steel_painted_worn"}))?;
         }
-        h.command_run("textureSet.select", json!({"ts": 0}))?;
+        headless.command_run("textureSet.select", json!({"ts": 0}))?;
     }
-    save(&mut h, &a.output, err)
+    save(&mut headless, &args.output, err)
 }
 
 /// File access for servers: none without roots, else only below them
@@ -472,24 +529,59 @@ fn workspace(roots: &RootArgs) -> Result<Filesystem, CliError> {
     if roots.read_root.is_none() && roots.write_root.is_none() {
         return Ok(Filesystem::Denied);
     }
+
     Ok(Filesystem::Workspace(AuthorizedWorkspace::new(roots.read_root.as_deref(), roots.write_root.as_deref())?))
 }
 
-fn mcp(a: &McpArgs) -> Result<(), CliError> {
-    let server = match a.bridge {
-        Some(port) => TexturecraftMcp::bridge(BridgeClient::new(port, client_token(port, a.token.clone())?)),
-        None => TexturecraftMcp::headless(Headless::new(Headless::default_session()?, workspace(&a.roots)?)),
+/// `mcp`: plain `mcp` where the open window can be reached ([`window_reachable`]) goes to the open
+/// window while agents may use it, otherwise headless (`texturecraft_automation::live`); elsewhere,
+/// and with `--headless`, headless in the roots; `--bridge` (deprecated) an app started with
+/// `texturecraft --control`.
+fn mcp(args: &McpArgs, prefs: &DesktopPrefs, window: bool, err: &mut dyn Write) -> Result<(), CliError> {
+    let server = match args.bridge {
+        Some(port) => {
+            outln!(
+                err,
+                "texturecraft-cli: `mcp --bridge` is deprecated and goes away in the next release: turn on Let AI agents use this window in TextureCraft's Edit › Settings › AI Agents (or turn on AI agents for it in the ArtCraft settings) and run plain `texturecraft-cli mcp`, which finds the open window by itself"
+            );
+            TexturecraftMcp::bridge(BridgeClient::new(port, client_token(port, args.token.clone())?))
+        }
+        None if args.live(window) => TexturecraftMcp::live(live_config(args, prefs)?),
+        None => TexturecraftMcp::headless(Headless::with_prefs(Headless::default_session()?, workspace(&args.roots)?, prefs)),
     };
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(CliError::Serve)?;
     rt.block_on(server.serve_stdio()).map_err(|e| CliError::Automation(texturecraft_automation::AutomationError::Other(e.to_string())))
 }
 
-fn serve(a: &ServeArgs, err: &mut dyn Write) -> Result<(), CliError> {
-    let h = Arc::new(Mutex::new(Headless::new(Headless::default_session()?, workspace(&a.roots)?)));
-    match a.port {
+/// Plain `mcp`: the app's settings folder (its connection file, token and agent settings), the
+/// closed-app override, the app beside this CLI to start, and the command's roots for a session
+/// without the window.
+fn live_config(args: &McpArgs, prefs: &DesktopPrefs) -> Result<texturecraft_automation::live::LiveConfig, CliError> {
+    use texturecraft_automation::live::LiveConfig;
+    let dir = agents::settings_dir().ok_or_else(|| {
+        CliError::Automation(texturecraft_automation::AutomationError::Other(
+            "can't find TextureCraft's settings folder (no home folder; set TEXTURECRAFT_DATA_DIR)".into(),
+        ))
+    })?;
+
+    // Validate agent roots before the server starts accepting requests
+    workspace(&args.roots)?;
+    let mut config = LiveConfig::new(dir);
+    config.prefs = prefs.clone();
+    config.when_closed = args.when_closed;
+    config.read_root.clone_from(&args.roots.read_root);
+    config.write_root.clone_from(&args.roots.write_root);
+    config.launch = std::env::current_exe().ok().and_then(|exe| agents::launcher(&exe));
+
+    Ok(config)
+}
+
+fn serve(args: &ServeArgs, prefs: &DesktopPrefs, err: &mut dyn Write) -> Result<(), CliError> {
+    let h = Arc::new(Mutex::new(Headless::with_prefs(Headless::default_session()?, workspace(&args.roots)?, prefs)));
+    match args.port {
         None => rpc::serve_lines(&h, std::io::stdin().lock(), std::io::stdout().lock()).map_err(CliError::Serve)?,
         Some(port) => {
-            // Bind first: a port in use must not replace its server's token file.
+            // Bind first: a port in use must not replace its server's token file
             let listener = rpc::bind_tcp(port)?;
             let addr = listener.local_addr().map_err(CliError::Serve)?;
             let (token, file) = server_token(addr.port())?;
@@ -500,5 +592,6 @@ fn serve(a: &ServeArgs, err: &mut dyn Write) -> Result<(), CliError> {
             rpc::serve_listener(listener, h, token)?;
         }
     }
+
     Ok(())
 }

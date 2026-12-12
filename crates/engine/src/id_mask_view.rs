@@ -17,27 +17,28 @@ impl Session {
         Some((texture_set, image))
     }
 
-    /// RGBA8 of [`Session::id_mask_image`] on its texture set at `size²`, the stored values unconverted like the ID mesh map's view
-    pub fn id_mask_view_rgba(&self, effect: LayerId, size: u32) -> Option<Vec<u8>> {
+    /// RGBA8 of [`Session::id_mask_image`] on its texture set at `extent` (width, height), the
+    /// stored values unconverted like the ID mesh map's view. Where layers composite on the GPU,
+    /// the renderer draws this view itself (`AuxSource::IdMask`).
+    pub fn id_mask_view_rgba(&self, effect: LayerId, extent: (u32, u32)) -> Option<Vec<u8>> {
         let (texture_set, image) = self.id_mask_image(effect)?;
         let (width, height) = self.doc.project.texture_sets.get(texture_set)?.size();
-        let size = size.max(1);
+        let (columns, rows) = (extent.0.max(1), extent.1.max(1));
 
         // Each view pixel shows the color its texture set texel reads, sampled at that texel's centre as the mask and a pick do
-        let texel_centre = |pixel: u32, extent: u32| {
+        let texel_centre = |pixel: u32, count: u32, extent: u32| {
             let extent = extent.max(1);
-            let texel = ((pixel as f32 + 0.5) / size as f32 * extent as f32).floor().min((extent - 1) as f32);
+            let texel = ((pixel as f32 + 0.5) / count as f32 * extent as f32).floor().min((extent - 1) as f32);
             (texel + 0.5) / extent as f32
         };
-        let side = size as usize;
-        let byte_count = side.checked_mul(side)?.checked_mul(4)?;
+        let byte_count = (columns as usize).checked_mul(rows as usize)?.checked_mul(4)?;
         let mut rgba = Vec::new();
         rgba.try_reserve_exact(byte_count).ok()?;
 
-        for y in 0..size {
-            let v = texel_centre(y, height);
-            for x in 0..size {
-                let color = image.sample_nearest(texel_centre(x, width), v);
+        for y in 0..rows {
+            let v = texel_centre(y, rows, height);
+            for x in 0..columns {
+                let color = image.sample_nearest(texel_centre(x, columns, width), v);
                 rgba.extend(color[..3].iter().map(|value| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
                 rgba.push(u8::MAX);
             }

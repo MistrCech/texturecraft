@@ -45,6 +45,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.project.effect(eid).is_none() {
         return Err(bad(CMD, format!("no effect {}", eid.0)));
     }
+
     s.clipboard = Some((s.doc.clone(), eid));
     Ok(json!({ "copied": eid.0 }))
 }

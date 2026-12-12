@@ -33,6 +33,8 @@ craft-image-codecs = { workspace = true }
 
 # The OS UI language for the first run (MIT OR Apache-2.0; the browser asks `navigator.language`).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The pen force craft-tablet's adapter hands each frame (`viewport.rs`); the desktop app starts the adapter.
+craft-tablet = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts"] }
 sys-locale = "0.3"
 # Help > Check for Updates and the check at start (updates_ui.rs).
@@ -42,6 +44,12 @@ craft-dialogs = { workspace = true }
 tempfile = "3"
 # Whether the app runs in a real window, where an eyedropper pick may take clicks outside it (screen_pick).
 raw-window-handle = "0.6"
+# Agents in the open window: the agent link (control server, token, connection file), the launcher's
+# switch and the Agents page of Settings (agents.rs); the agent folders and the file tools' code the
+# window runs agent requests with. The web build has no control server.
+craft-automation = { workspace = true, features = ["ui", "agents"] }
+craft-control = { workspace = true, features = ["agents"] }
+texturecraft-automation = { workspace = true }
 
 [target.'cfg(all(not(unix), not(target_arch = "wasm32")))'.dependencies]
 # Compare filesystem identities on native platforms without Unix device and inode metadata
@@ -77,10 +85,10 @@ rfd = { workspace = true }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Window", "Document", "HtmlElement", "HtmlAnchorElement", "Blob", "BlobPropertyBag", "Url", "CssStyleDeclaration", "Navigator"] }
+web-sys = { version = "0.3", features = ["Window", "IdleRequestOptions", "Document", "HtmlElement", "HtmlAnchorElement", "Blob", "BlobPropertyBag", "Url", "CssStyleDeclaration", "Navigator"] }
 
 [dev-dependencies]
-# build.rs's `i18n_build.rs`, which tests/i18n_build.rs includes.
+# build.rs's `i18n_build.rs`, which tests/it/i18n_build.rs includes.
 flate2 = { workspace = true }
 craft-zip = { workspace = true }
 # GPU tests share one device and its compiled pipelines on software adapters (llvmpipe, lavapipe)

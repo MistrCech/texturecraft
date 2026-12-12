@@ -1,51 +1,61 @@
-use super::{Arc, ENTRY_WORDS, ProjectorDepth, RawPlane, Vec2};
+use std::sync::{Arc, OnceLock, Weak};
 
-/// One projector depth grid as the shader reads it: its plane (per cell, row by row from the
-/// lower corner: the nearest surface's nearness and its slope across and up) and the numbers
-/// `ProjectorDepth::cover` reads it with.
-#[derive(Clone, Debug)]
+use texturecraft_compose::fill_copy::FillCopy;
+use texturecraft_compose::projector_depth::{BIAS, FADE, GridSetup, MAX_SLOPE_BIAS};
+use texturecraft_compose::projector_view::ProjectorView;
+use texturecraft_geom::Mesh;
+
+use super::{ENTRY_WORDS, GridJob, RawPlane, missing_entry};
+
+/// A cached atlas plane description. Packed geometry belongs to a single upload.
+#[derive(Debug)]
 pub(crate) struct DepthGrid {
-    pub(crate) plane: RawPlane,
-    pub(super) origin: Vec2,
-    pub(super) cell: Vec2,
+    pub(crate) mesh: Weak<Mesh>,
+    view: ProjectorView,
+    copy: Option<FillCopy>,
     pub(super) side: u32,
-    pub(super) unit: f32,
-    pub(super) bias: f32,
-    pub(super) max_slope_bias: f32,
-    pub(super) fade: f32,
+    pub(crate) identity: Arc<Vec<f32>>,
+    directory: OnceLock<[u32; ENTRY_WORDS]>,
 }
 
 impl DepthGrid {
-    pub(super) fn of(depth: &ProjectorDepth) -> Self {
-        let grid = depth.grid();
-        let side = grid.grid_side as u32;
-        let texels: Vec<f32> = grid.front.iter().flatten().copied().collect();
-        Self {
-            plane: RawPlane { size: [side * 3, side], texels: Arc::new(texels) },
-            origin: grid.origin,
-            cell: grid.cell,
-            side,
-            unit: grid.nearness_unit,
-            bias: grid.bias,
-            max_slope_bias: grid.max_slope_bias,
-            fade: grid.fade,
-        }
+    pub(super) fn new(view: ProjectorView, mesh: &Arc<Mesh>, copy: Option<FillCopy>, side: usize) -> Option<Arc<Self>> {
+        // Omit invisible copies before reserving space in the atlas
+        let visible = mesh.positions.iter().any(|&point| view.local(copy.map_or(point, |copy| copy.point(point))).is_some());
+        visible.then(|| Arc::new(Self { mesh: Arc::downgrade(mesh), view, copy, side: side as u32, identity: Arc::default(), directory: OnceLock::new() }))
     }
 
-    /// The grid's directory entry with its plane at atlas descriptor `plane`
-    /// (composite_projection.wgsl `p1_depth_cover`).
+    pub(crate) fn plane(self: &Arc<Self>) -> RawPlane {
+        RawPlane { size: [self.side * 3, self.side], texels: self.identity.clone(), raster: Some(self.clone()) }
+    }
+
+    /// Pack one plane on an atlas miss. The directory survives while later programs reuse the atlas.
+    pub(crate) fn pack(&self) -> Result<GridJob, &'static str> {
+        let mesh = self.mesh.upgrade().ok_or("The projector mesh is no longer available.")?;
+        let setup = GridSetup::new(self.view, &mesh, self.copy, self.side as usize).ok_or("The projector sees no surface.")?;
+        self.directory.get_or_init(|| {
+            [
+                u32::MAX,
+                setup.origin.x.to_bits(),
+                setup.origin.y.to_bits(),
+                setup.cell.x.to_bits(),
+                setup.cell.y.to_bits(),
+                self.side,
+                setup.nearness_unit.to_bits(),
+                BIAS.to_bits(),
+                MAX_SLOPE_BIAS.to_bits(),
+                FADE.to_bits(),
+            ]
+        });
+
+        Ok(GridJob::new(&setup, &mesh))
+    }
+
+    /// Directory words for a plane that the atlas has rasterized.
     pub(crate) fn entry(&self, plane: u32) -> [u32; ENTRY_WORDS] {
-        [
-            plane,
-            self.origin.x.to_bits(),
-            self.origin.y.to_bits(),
-            self.cell.x.to_bits(),
-            self.cell.y.to_bits(),
-            self.side,
-            self.unit.to_bits(),
-            self.bias.to_bits(),
-            self.max_slope_bias.to_bits(),
-            self.fade.to_bits(),
-        ]
+        let Some(mut entry) = self.directory.get().copied() else { return missing_entry() };
+
+        entry[0] = plane;
+        entry
     }
 }

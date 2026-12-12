@@ -1,6 +1,6 @@
-use super::{
-    BOX_PASSES, CurvatureInput, CurvatureLevels, DeviceExt, LINE_WORKGROUP, Params, TILE_WORKGROUP, entry, inside_weights, plan_atlas, storage, texture,
-};
+use super::{BOX_PASSES, CurvatureInput, CurvatureLevels, LINE_WORKGROUP, Params, TILE_WORKGROUP, entry, inside_weights, plan_atlas, storage, texture};
+use crate::buffer_init::BufferInit as _;
+use crate::cached_pipelines::CachedPipelines as _;
 
 pub(crate) struct CurvatureGpu {
     pub(super) layout: wgpu::BindGroupLayout,
@@ -41,7 +41,7 @@ impl CurvatureGpu {
         });
         let module = device.create_shader_module(wgpu::include_wgsl!("../shaders/curvature_sizes.wgsl"));
         let pipeline = |name| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
                 module: &module,
@@ -50,11 +50,8 @@ impl CurvatureGpu {
                 cache: None,
             })
         };
-        let empty = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tc_curvature_empty"),
-            contents: &[0; 4],
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let empty =
+            device.buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("tc_curvature_empty"), contents: &[0; 4], usage: wgpu::BufferUsages::STORAGE });
         Self {
             layout,
             empty,
@@ -101,7 +98,7 @@ impl CurvatureGpu {
                            mode: [u32; 4],
                            level: [u32; 4],
                            groups: [u32; 2]| {
-                let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("tc_curvature_params"),
                     contents: bytemuck::bytes_of(&Params { dimensions, mode, level, block: block_words }),
                     usage: wgpu::BufferUsages::UNIFORM,
@@ -126,7 +123,7 @@ impl CurvatureGpu {
 
             // The coverage scan reads each block's tile scale where the edge weights go later
             let scales = (!input.scales.1.is_empty()).then(|| {
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                device.buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("tc_curvature_block_scales"),
                     contents: bytemuck::cast_slice(input.scales.1),
                     usage: wgpu::BufferUsages::STORAGE,
@@ -162,7 +159,7 @@ impl CurvatureGpu {
                 let block_weights =
                     |length: u32, side: u32| (0..length).step_by(side as usize).flat_map(move |start| inside_weights(side.min(length - start), level.radius));
                 let weights: Vec<_> = block_weights(width, block[0]).chain(block_weights(height, block[1])).collect();
-                let weights = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                let weights = device.buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("tc_curvature_edge_weights"),
                     contents: bytemuck::cast_slice(&weights),
                     usage: wgpu::BufferUsages::STORAGE,

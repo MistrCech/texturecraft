@@ -1,30 +1,21 @@
 //! FBX scene import through the shared bounded reader.
-use super::{Corner, MAX_MESH_FILE_BYTES, MAX_TEXTURE_BYTES, MAX_ZIP_ENTRIES, PolygonSink, RawBaseColor, RawCamera, RawMesh};
+use super::{Corner, MAX_ZIP_ENTRIES, PolygonSink, RawBaseColor, RawCamera, RawMesh};
 use crate::{FormatError, Result, malformed};
 use texturecraft_geom::glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 const KIND: &str = "FBX";
+
 type Files<'a> = dyn FnMut(&[&str]) -> Option<Vec<u8>> + 'a;
+
 fn limits() -> craft_mesh::Limits {
-    craft_mesh::Limits {
-        max_vertices: super::MAX_VERTICES,
-        max_triangles: texturecraft_geom::MAX_TRIANGLES,
-        max_face_corners: super::MAX_VERTICES,
-        max_meshes: super::MAX_VERTICES,
-        max_parts: super::MAX_VERTICES,
-        max_materials: super::MAX_VERTICES,
-        max_nodes: super::MAX_VERTICES,
-        max_data_bytes: 1 << 31,
-        max_extras: 100_000,
-        ..Default::default()
-    }
+    craft_mesh::Limits { max_nodes: super::MAX_VERTICES, ..super::mesh_reader_limits() }
 }
 
 fn package_limits() -> craft_mesh::fbx::package::PackageLimits {
     craft_mesh::fbx::package::PackageLimits {
         max_entries: MAX_ZIP_ENTRIES as u64,
-        max_model_bytes: MAX_MESH_FILE_BYTES,
-        max_texture_bytes: MAX_TEXTURE_BYTES,
-        max_total_bytes: MAX_MESH_FILE_BYTES,
+        max_model_bytes: u64::MAX,
+        max_texture_bytes: u64::MAX,
+        max_total_bytes: u64::MAX,
     }
 }
 
@@ -41,6 +32,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
         if !craft_mesh::fbx::package::is_package(bytes) {
             return read_inner(bytes, &mut |_| None);
         }
+
         let mut package = craft_mesh::fbx::package::Package::open(bytes, package_limits()).map_err(convert)?;
         let fbx = package.model().map_err(convert)?;
         read_inner(&fbx, &mut |paths| package.texture(paths))
@@ -51,12 +43,14 @@ pub(crate) fn package(file_name: &str, bytes: &[u8], found: &mut dyn FnMut(&str)
     if craft_mesh::fbx::package::is_package(bytes) {
         return Ok((None, Vec::new()));
     }
+
     crate::guard(KIND, || {
         let limits = limits();
         let doc = craft_mesh::fbx::read_document_strict(bytes, &limits).map_err(convert)?;
         if doc.version == 0 {
             return Err(malformed(KIND, "not an FBX file (no FBXHeaderExtension / FBXVersion)"));
         }
+
         doc.scene_with_options(
             &limits,
             &mut craft_mesh::no_external,
@@ -68,11 +62,15 @@ pub(crate) fn package(file_name: &str, bytes: &[u8], found: &mut dyn FnMut(&str)
 }
 
 fn read_inner(bytes: &[u8], files: &mut Files) -> Result<RawMesh> {
+    const MAX_PLACED_CONTROL_POINTS: usize = 200_000_000;
+    const CENTIMETERS_PER_METER: f64 = 100.0;
+
     let limits = limits();
     let doc = craft_mesh::fbx::read_document_strict(bytes, &limits).map_err(convert)?;
     if doc.version == 0 {
         return Err(malformed(KIND, "not an FBX file (no FBXHeaderExtension / FBXVersion)"));
     }
+
     let colors = doc.diffuse_materials(&limits, files).map_err(convert)?;
     let (scene, placements) = doc
         .scene_with_placements(
@@ -82,12 +80,12 @@ fn read_inner(bytes: &[u8], files: &mut Files) -> Result<RawMesh> {
         )
         .map_err(convert)?;
     let to_mat = |m: craft_mesh::Mat4| Mat4::from_cols_array(&m.map(|v| v as f32));
-    let global = to_mat(doc.axes_to_y_up()) * Mat4::from_scale(Vec3::splat((doc.unit_scale().unwrap_or(1.0) / 100.0) as f32));
+    let global = to_mat(doc.axes_to_y_up()) * Mat4::from_scale(Vec3::splat((doc.unit_scale().unwrap_or(1.0) / CENTIMETERS_PER_METER) as f32));
     let mut sink = PolygonSink::default();
     let mut cameras = Vec::new();
-    cameras.resize_with(scene.cameras.len().min(super::MAX_CAMERAS), || None);
-    // Bound the stored world matrices and pending node indices together: neither depends on
-    // copying model names, even when a hierarchy fans out widely.
+    cameras.resize_with(scene.cameras.len(), || None);
+
+    // Bound world matrices and queued node indices across wide hierarchies
     let placement_bytes =
         scene.nodes.len().checked_mul(std::mem::size_of::<Option<Mat4>>()).ok_or_else(|| FormatError::TooLarge("FBX hierarchy size overflow".into()))?;
     let remaining = limits.max_data_bytes.checked_sub(placement_bytes).ok_or_else(|| FormatError::TooLarge("FBX hierarchy exceeds its memory limit".into()))?;
@@ -95,6 +93,7 @@ fn read_inner(bytes: &[u8], files: &mut Files) -> Result<RawMesh> {
     if scene.roots.len() > stack_limit {
         return Err(FormatError::TooLarge("FBX hierarchy exceeds its memory limit".into()));
     }
+
     let mut stack: Vec<_> = scene.roots.iter().rev().map(|i| (*i, global, 0usize)).collect();
     let mut worlds = vec![None; scene.nodes.len()];
     let mut visited = 0usize;
@@ -104,6 +103,7 @@ fn read_inner(bytes: &[u8], files: &mut Files) -> Result<RawMesh> {
         if visited > limits.max_nodes || depth > limits.max_depth {
             return Err(FormatError::TooLarge("FBX hierarchy exceeds its traversal limit".into()));
         }
+
         let node = scene.nodes.get(id).ok_or_else(|| malformed(KIND, "node index out of range"))?;
         let world = parent * to_mat(node.transform);
         if let Some(slot) = worlds.get_mut(id) {
@@ -113,6 +113,7 @@ fn read_inner(bytes: &[u8], files: &mut Files) -> Result<RawMesh> {
             if stack.len() >= stack_limit {
                 return Err(FormatError::TooLarge("FBX hierarchy exceeds its memory limit".into()));
             }
+
             stack.push((*child, world, depth + 1));
         }
         if let Some(index) = node.camera
@@ -132,9 +133,10 @@ fn read_inner(bytes: &[u8], files: &mut Files) -> Result<RawMesh> {
         let Some(index) = node.mesh else { continue };
         let mesh = scene.meshes.get(index).ok_or_else(|| malformed(KIND, "mesh index out of range"))?;
         points = points.checked_add(mesh.positions.len()).ok_or_else(|| FormatError::TooLarge("FBX instance work overflow".into()))?;
-        if points > 200_000_000 {
+        if points > MAX_PLACED_CONTROL_POINTS {
             return Err(FormatError::TooLarge("FBX instances exceed the 200000000 control-point work limit".into()));
         }
+
         let normal_transform = Mat3::from_mat4(world).inverse().transpose();
         let flip = world.determinant() < 0.0;
         sink.part = placement.model.and_then(|i| scene.nodes.get(i)).map_or_else(String::new, |n| n.name.clone());
@@ -179,6 +181,7 @@ fn read_inner(bytes: &[u8], files: &mut Files) -> Result<RawMesh> {
     let mut raw = sink.finish();
     raw.cameras = cameras.into_iter().flatten().collect();
     raw.base_colors = colors.into_iter().map(|c| RawBaseColor { material: c.name, factor: Vec4::from_array(c.factor), image: c.image }).collect();
+
     Ok(raw)
 }
 

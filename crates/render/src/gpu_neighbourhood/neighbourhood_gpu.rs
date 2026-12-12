@@ -1,7 +1,8 @@
 use super::{
-    APPLY_WORKGROUP, BOX_PASSES, BUDGET, Budget, BudgetGuard, DeviceExt, LINE_WORKGROUP, NeighbourhoodFilter, NeighbourhoodRegion, Params, Zeroable,
-    box_family, gather,
+    APPLY_WORKGROUP, BOX_PASSES, BUDGET, Budget, BudgetGuard, LINE_WORKGROUP, NeighbourhoodFilter, NeighbourhoodRegion, Params, Zeroable, box_family, gather,
 };
+use crate::buffer_init::BufferInit as _;
+use crate::cached_pipelines::CachedPipelines as _;
 
 #[derive(Clone)]
 pub(crate) struct NeighbourhoodGpu {
@@ -22,12 +23,12 @@ impl NeighbourhoodGpu {
         #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
         if shared {
             static SHARED: std::sync::OnceLock<NeighbourhoodGpu> = std::sync::OnceLock::new();
-            return SHARED.get_or_init(|| Self::new(device)).clone();
+            return SHARED.get_or_init(|| Self::new(device, None)).clone();
         }
 
         #[cfg(not(all(any(test, feature = "test-support"), not(target_arch = "wasm32"))))]
         let _ = shared;
-        Self::new(device)
+        Self::new(device, None)
     }
 
     /// The neighbourhood shader with the packages' files.
@@ -39,18 +40,22 @@ impl NeighbourhoodGpu {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) const ENTRY_POINTS: [&str; 5] = ["box_blur", "apply_neighbourhood", "average_cells", "interpolate_cells", "copy_field"];
 
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let module = device
-            .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_neighbourhood"), source: wgpu::ShaderSource::Wgsl(Self::source().into()) });
+    pub(crate) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+        const SHADER_FAMILY: &str = "tc_neighbourhood";
+        let module =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(SHADER_FAMILY), source: wgpu::ShaderSource::Wgsl(Self::source().into()) });
         let pipeline = |entry: &'static str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            device.cached_compute_variant(
+                wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache,
+                },
+                SHADER_FAMILY,
+            )
         };
         Self {
             box_blur: pipeline("box_blur"),
@@ -182,7 +187,7 @@ impl NeighbourhoodGpu {
         params: &Params,
         groups: [u32; 2],
     ) {
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_neighbourhood_params"),
             contents: bytemuck::bytes_of(params),
             usage: wgpu::BufferUsages::UNIFORM,
@@ -239,9 +244,9 @@ impl NeighbourhoodGpu {
         if filter.uses_box() {
             for step in 0..2 * BOX_PASSES {
                 let vertical = step >= BOX_PASSES;
-                let line_count = if vertical { width } else { height };
+                let groups = super::box_groups(width, height, vertical, filter.radius);
                 let target = region.blur[step % 2];
-                run(&self.box_blur, [region.original, source, target, u32::from(vertical)], step == 0, [line_count.div_ceil(LINE_WORKGROUP), 1]);
+                run(&self.box_blur, [region.original, source, target, u32::from(vertical)], step == 0, groups);
                 source = target;
             }
         }

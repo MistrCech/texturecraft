@@ -1,13 +1,15 @@
 use std::path::Path;
 
 use super::Origin;
-use crate::pbr_cmds::{FileList, MAX_FILE_BYTES};
+use crate::pbr_cmds::FileList;
 
 pub(in crate::pbr_cmds) struct Found {
     pub(super) source: Origin,
     pub(in crate::pbr_cmds) files: FileList,
     /// A name for the material (folder, archive or shared file-name prefix).
     pub(in crate::pbr_cmds) name: Option<String>,
+    /// Bytes the source keeps in memory for the whole import (a read archive), out of its budget
+    pub(in crate::pbr_cmds) held_bytes: u64,
 }
 
 impl Found {
@@ -21,23 +23,21 @@ impl Found {
         path.to_str().map(str::to_string)
     }
 
-    /// Reads one file of the list. Archive entries are read through a limit, since their
-    /// declared size can lie.
-    pub(in crate::pbr_cmds) fn load(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+    /// Reads one file of the list within the import's memory budget. Archive entries are read
+    /// through that limit too, since their declared size can lie.
+    pub(in crate::pbr_cmds) fn load(&self, name: &str, max_bytes: u64) -> std::result::Result<Vec<u8>, String> {
         match &self.source {
-            Origin::Folder { root } => read_regular(&root.join(name), MAX_FILE_BYTES),
+            Origin::Folder { root } => read_regular(&root.join(name), max_bytes),
             Origin::Files(paths) => {
                 let path = paths.iter().find(|p| p.file_name().is_some_and(|n| n.to_string_lossy() == name)).ok_or("no such file")?;
-                read_regular(path, MAX_FILE_BYTES)
+                read_regular(path, max_bytes)
             }
-            Origin::Zip(zip) => zip.borrow_mut().read(name, MAX_FILE_BYTES).map_err(|e| e.to_string()),
+            Origin::Zip(zip) => zip.borrow_mut().read(name, max_bytes).map_err(|e| e.to_string()),
         }
     }
 }
 
 pub(super) fn read_regular(path: &Path, max_bytes: u64) -> std::result::Result<Vec<u8>, String> {
-    use std::io::Read as _;
-
     // Reject links and special files before opening; check the opened handle again below
     let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_file() {
@@ -76,14 +76,8 @@ pub(super) fn read_regular(path: &Path, max_bytes: u64) -> std::result::Result<V
         return Err(format!("the file exceeds the limit of {max_bytes} bytes"));
     }
 
-    // The file can grow after metadata was read, so bound actual bytes too
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!("the file exceeds the limit of {max_bytes} bytes"));
-    }
-
-    Ok(bytes)
+    // The whole file is reserved up front, and one that grows or shrinks during the read is an error
+    texturecraft_formats::read_whole(file, metadata.len(), path).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

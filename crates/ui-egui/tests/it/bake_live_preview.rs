@@ -134,9 +134,12 @@ fn disabling_live_preview_in_preferences_releases_the_picture_and_can_be_reenabl
 fn pictures_keep_coming_while_the_slider_is_still_moving() {
     let mut harness = harness();
 
-    // Many rays: each preview bake takes several frames, as on a real mesh
-    harness.state_mut().session.doc.project.texture_sets[0].bake.maps.ao.parameters.rays.rays = 256;
-    wait_for_preview(&mut harness, |_| true);
+    // Exercise the asynchronous coalescing behavior with a small real AO bake.
+    // Coverage instrumentation and simultaneous UI tests make large ray counts
+    // unsuitable for a bounded integration test.
+    harness.state_mut().ui.bake_visualization.map_preview_size = BakeResolution::R128;
+    harness.state_mut().session.doc.project.texture_sets[0].bake.maps.ao.parameters.rays.rays = 64;
+    assert!(wait_for_preview(&mut harness, |size| size == 128).is_some(), "initial preview arrives");
     let track = harness.get_by_role_and_label(Role::Slider, "Spread Angle").rect();
     let from = track.left_center() + egui::vec2(track.width() * 0.05, 0.0);
     let picture = |harness: &Harness<'static, TextureCraftApp>| {
@@ -152,7 +155,7 @@ fn pictures_keep_coming_while_the_slider_is_still_moving() {
     let mut pictures = 0;
     let started = std::time::Instant::now();
     for step in 0.. {
-        if pictures > 2 || started.elapsed() > PREVIEW_LIMIT {
+        if pictures > 2 || started.elapsed() > PREVIEW_LIMIT * 3 {
             break;
         }
 
@@ -160,10 +163,12 @@ fn pictures_keep_coming_while_the_slider_is_still_moving() {
         harness.hover_at(from + egui::vec2(track.width() * 0.002 * (step % 200) as f32, 0.0));
         harness.run_steps(1);
         let now = picture(&harness);
-        if now.as_ref().map(std::sync::Arc::as_ptr) != last.as_ref().map(std::sync::Arc::as_ptr) {
+        if now.as_ref().is_some_and(|now| last.as_ref().is_none_or(|last| !std::sync::Arc::ptr_eq(now, last))) {
             pictures += 1;
             last = now;
         }
+        // Pace the synthetic drag like real frames instead of starving the background baker.
+        std::thread::sleep(WAIT_STEP);
     }
 
     assert!(pictures > 2, "new pictures arrive while the slider never stops");

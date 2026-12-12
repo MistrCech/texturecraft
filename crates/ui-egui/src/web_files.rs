@@ -341,21 +341,17 @@ mod web {
     /// File › Save: download the project as `<name>.tcraft`.
     pub fn save_project(app: &mut TextureCraftApp) {
         let name = project_file_name(app);
-        match app.session.to_project_bytes_reporting().map_err(|e| e.to_string()).and_then(|(bytes, omitted)| download(&name, &bytes).map(|()| omitted)) {
-            Ok(omitted) => {
+
+        match app.session.to_project_bytes().map_err(|e| e.to_string()).and_then(|bytes| download(&name, &bytes)) {
+            Ok(()) => {
                 app.session.modified = false;
                 app.session.log.info("Project", format!("Saved {name}"));
-                if omitted {
-                    let warning = texturecraft_engine::file_cmds::REPLAY_OMITTED_WARNING;
-                    app.session.log.warn("Project", warning);
-                    app.toast(tr(warning), false);
-                    app.announce_latest_toast();
-                } else {
-                    app.toast(trf("Downloaded {name}", &[("name", &name)]), false);
-                }
+                app.toast(trf("Downloaded {name}", &[("name", &name)]), false);
             }
             Err(e) => app.toast(trf("Couldn't save {name}: {error}", &[("name", &name), ("error", &e)]), true),
         }
+
+        app.announce_latest_toast();
     }
 
     /// File › Export Mesh: download the working mesh as `ext`: `glb` or `usdz` with its

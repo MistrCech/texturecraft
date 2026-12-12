@@ -16,7 +16,6 @@
 
 use bytemuck::Zeroable;
 use texturecraft_core::{BakedMap, ChannelKind, Generator, GeneratorGrayscale, GeneratorKind, KindControls, Projection, Sampling, Source};
-use texturecraft_geom::Mesh;
 use texturecraft_geom::glam::Vec3;
 
 use super::{ImageUse, Operation, ProceduralInputs, TilePatterns, bind_tile_source, generator_p1, generator_stage, source_operation};
@@ -117,8 +116,7 @@ const EMPTY_IMAGE_SLOT: Source = Source::Uniform([0.0; 3]);
 
 /// Write the mesh's half diagonal over its longest side into the P3a operations that read the
 /// evenly scaled bounds position (`uniform_position_input` in eval.rs)
-pub(super) fn bind_bounds(operations: &mut [Operation], mesh: &Mesh) {
-    let (low, high) = mesh.bounds();
+pub(super) fn bind_bounds(operations: &mut [Operation], (low, high): (Vec3, Vec3)) {
     let radius = ((high - low).length() * 0.5).max(MIN_MESH_RADIUS);
     let longest = (high - low).max_element().max(MIN_BOUNDS_EXTENT);
     let reads_bounds = |op: &Operation| op.ids[1] == GENERATOR_KIND_OPCODE && matches!(op.procedural[0], DISTANCE_KIND | LINEAR_GRADIENT_KIND);
@@ -369,7 +367,7 @@ mod tests {
         ];
         let generator = |axes| Generator { section: Some(neutral_section(axes)), ..Generator::new(GeneratorKind::WorldSpaceNormals) };
         let stored: Vec<f32> =
-            (0..SIZE * SIZE).flat_map(|index| [(index % SIZE) as f32 / SIZE as f32, 0.3 + 0.4 * ((index / SIZE) % 7) as f32 / 6.0, 0.8]).collect();
+            (0..SIZE * SIZE).flat_map(|index| [(index % SIZE) as f32 / SIZE as f32, 0.3 + 0.4 * ((index / SIZE) % 7) as f32 / 6.0, 0.8]).collect::<Vec<_>>();
         let world_normal = BakedMaps { resolution: SIZE, maps: BTreeMap::from([(BakedMap::WorldNormal, Arc::new(stored.into()))]) };
         let mut replaced = generator(sections[1]);
         replaced.inputs.insert(BakedMap::WorldNormal, Source::Uniform([0.3, 0.8, 0.55]));
@@ -392,5 +390,78 @@ mod tests {
         for (label, generator, baked) in cases {
             assert_generator_matches(&mut gpu, &mesh, &baked, (generator, BlendMode::Normal, 1.0), Tolerance::POINT, label);
         }
+    }
+
+    /// Tiling: a set whose baked maps (World Normal adds a second row block) are taller than
+    /// the device's texture side, and one whose UV coverage exceeds its storage binding, composite
+    /// on the GPU in row bands that upload only their rows, as the CPU does: a blurred mask
+    /// reads across the band edges, and a partial update (from a band not at the set's top)
+    /// matches the full one (the
+    /// mask preview is compared in the coverage case: a blurred mask's preview differs today)
+    #[test]
+    fn inputs_larger_than_the_device_composite_in_bands() {
+        use texturecraft_core::Filter;
+
+        use crate::gpu_composite::{BANDED_UPLOADS, CompositeRegion, UPLOAD_WAITS};
+
+        if Headless::for_required_tests().is_none() {
+            return;
+        }
+
+        let tightened = |side: u32, binding: Option<u64>| {
+            Headless::for_tests_with_limits(move |adapter| {
+                let limits = crate::device_limits(adapter);
+                wgpu::Limits {
+                    max_texture_dimension_2d: side,
+                    max_storage_buffer_binding_size: binding.unwrap_or(limits.max_storage_buffer_binding_size),
+                    ..limits
+                }
+            })
+            .expect("create the capped device on the available adapter")
+        };
+        let world_normal = |side: u32| {
+            let stored = (0..side * side)
+                .flat_map(|index| [(index % side) as f32 / side as f32, 0.3 + 0.4 * ((index / side) % 7) as f32 / 6.0, 0.8])
+                .collect::<Vec<_>>();
+            BakedMaps { resolution: side, maps: BTreeMap::from([(BakedMap::WorldNormal, Arc::new(stored.into()))]) }
+        };
+        let axes = [
+            AxisLayer { invert: true, blend: AxisBlend::Multiply, weight: 0.6 },
+            AxisLayer { invert: false, blend: AxisBlend::Normal, weight: 1.0 },
+            AxisLayer { invert: false, blend: AxisBlend::Max, weight: 0.4 },
+        ];
+        let generator = Generator { section: Some(neutral_section(axes)), ..Generator::new(GeneratorKind::WorldSpaceNormals) };
+        let (pixels, images) = (PixelStore::default(), ImageStore::default());
+
+        // The bake: 512 rows per block, two blocks, on a device whose texture side is 512
+        let mut gpu = tightened(512, None);
+        let (mut project, owner) = generator_project(generator.clone(), BlendMode::Normal, 1.0);
+        project.texture_sets[0].resolution = 512;
+        let blur = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 6.0, wrap: false }));
+        if let Some(mask) = project.layers.get_mut(&owner).and_then(|layer| layer.mask.as_mut()) {
+            mask.effects.push(blur);
+        }
+        let (mesh, baked) = (stretched_sphere(), world_normal(512));
+        let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
+        case.region = Some(CompositeRegion { min: [0, 200], max: [512, 330] });
+        BANDED_UPLOADS.set(0);
+        assert_matches_cpu(&mut gpu, &case, Tolerance::NEIGHBOURHOOD, "bake taller than the device");
+        assert!(BANDED_UPLOADS.get() >= 3, "the bake composited in {} bands", BANDED_UPLOADS.get());
+
+        // The coverage: 1024 rows of 32 words (128 KiB), on a device binding 40 KiB per storage buffer
+        let mut gpu = tightened(1024, Some(40 << 10));
+        let (mut project, owner) = generator_project(generator, BlendMode::Normal, 1.0);
+        project.texture_sets[0].resolution = 1024;
+        let mesh = Arc::new(primitives::sphere(1.0, 16, 8));
+        let baked = BakedMaps::default();
+        let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
+        case.mask_owner = Some(owner);
+        BANDED_UPLOADS.set(0);
+        UPLOAD_WAITS.set(0);
+        assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, "coverage larger than a binding");
+        assert!(BANDED_UPLOADS.get() >= 3, "the coverage composited in {} bands", BANDED_UPLOADS.get());
+
+        // Include coverage in the in-flight budget even when a mask has no paint
+        assert!(UPLOAD_WAITS.get() >= 1, "no wait for earlier bands' inputs");
     }
 }

@@ -67,7 +67,7 @@ pub(crate) const FIRST_TILE: u32 = *UDIM_RANGE.start();
 
 /// Use `images` (by UV tile; one at [`FIRST_TILE`] without UV tiles) as mesh map `map` of set `texture_set` in the caller's edit; returns its width
 pub(crate) fn use_images(session: &mut Session, command: &str, texture_set: usize, map: BakedMap, images: &BTreeMap<u32, Arc<ImageRes>>) -> Result<u32> {
-    let (width, data) = crate::mesh_map_sampler::MeshMapSampler::new(session, command, texture_set, map, images)?.render();
+    let (width, data) = crate::mesh_map_sampler::MeshMapSampler::new(session, command, texture_set, map, images)?.render(command)?;
 
     let entry = session.doc.baked.entry(texture_set).or_default();
     entry.resolution = width;
@@ -81,7 +81,7 @@ pub(crate) fn use_images(session: &mut Session, command: &str, texture_set: usiz
     Ok(width)
 }
 
-/// Dimensions shared by imported mesh maps, checked before allocating the resampled pixels
+/// Dimensions shared by imported mesh maps, checked before allocating the resampled pixels; only memory bounds a UV-tiled set's whole map
 pub(crate) fn image_map_size(s: &Session, cmd: &str, ts: usize) -> Result<(u32, u32)> {
     let texture_set = s.doc.project.texture_set(ts)?;
     let grid = texture_set.tile_grid();
@@ -96,9 +96,8 @@ pub(crate) fn image_map_size(s: &Session, cmd: &str, ts: usize) -> Result<(u32, 
         }
     };
     let empty = width == 0 || height == 0;
-    let too_many_texels = u64::from(width) * u64::from(height) > texturecraft_bake::MAX_TEXELS;
     let too_wide = grid.is_none() && width > MAX_RESOLUTION;
-    if empty || too_many_texels || too_wide {
+    if empty || too_wide {
         return Err(bad(cmd, format!("mesh map size {width} × {height} is too large or empty")));
     }
 

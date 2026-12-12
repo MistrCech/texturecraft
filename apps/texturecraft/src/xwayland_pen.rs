@@ -7,7 +7,8 @@
 //! which winit 0.30 doesn't (and binding it on winit's connection needs `unsafe`, which this app
 //! forbids). Some compositors (KWin) then send the window nothing from the pen: no cursor, no
 //! painting. Xwayland binds the protocol and serves the pen as an X11 pointer, so with a pen
-//! attached the window opens there. `TEXTURECRAFT_NATIVE_WAYLAND=1` keeps native Wayland.
+//! attached the window opens there. `TEXTURECRAFT_NATIVE_WAYLAND=1` keeps native Wayland, where
+//! craft-tablet's tablet v2 reader (src/main.rs) now serves the pen; this fallback goes in a follow-up.
 //!
 //! Adapted from PhotoCraft (storytold/photocraft `830316b7`, MIT OR Apache-2.0):
 //! `apps/photocraft/src/tablet.rs` (`display_session`, `pen_needs_xwayland`, `has_pen`, `bit_set`)

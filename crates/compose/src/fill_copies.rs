@@ -40,7 +40,7 @@ impl FillCopies {
     }
 
     /// Copy `index`: the original at 0, then the mirror or the radial copies in turn
-    pub(crate) fn copy(&self, index: u32) -> FillCopy {
+    pub fn copy(&self, index: u32) -> FillCopy {
         let flip = if index == 0 { [false; 2] } else { self.symmetry.flip };
         let turn = match self.symmetry.kind {
             _ if index == 0 => Mat3::IDENTITY,

@@ -401,7 +401,7 @@ fn point_content_effect(effect: Operation, content: vec4<f32>, channel: u32, tex
     return vec4(content.rgb + (filtered - content.rgb) * effect.low.w, coverage);
 }
 
-// A point opcode in the layer_mask loop: the result the loop mixes in by the opacity
+// Return the point effect result before mixing in its opacity
 fn point_mask_effect(effect: Operation, mask: f32, texel: LayerTexel) -> f32 {
     if effect.ids.y == POINT_GRAYSCALE_CONVERSION && effect.effects.w != 0u {
         return point_conversion_gray(effect, point_custom_input(effect, texel), 1.0);

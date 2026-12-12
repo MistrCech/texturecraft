@@ -102,6 +102,7 @@ mod tests {
             if tag.starts_with('?') || tag.starts_with('!') {
                 continue;
             }
+
             if let Some(name) = tag.strip_prefix('/') {
                 if stack.pop().as_deref() != Some(name.trim()) {
                     return false;

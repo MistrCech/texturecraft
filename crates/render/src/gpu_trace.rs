@@ -8,8 +8,12 @@
 //! pixel to float accumulation buffers; [`GpuTracer::resolve`] runs the à-trous denoiser and tone
 //! maps into an RGBA8 texture, so the app shows renders without reading them back.
 
+use crate::buffer_init::BufferInit as _;
+use crate::cached_pipelines::CachedPipelines as _;
+
 use std::future::Future;
 use std::sync::Arc;
+#[cfg(target_arch = "wasm32")]
 use std::task::{Context, Poll, Waker};
 
 use bytemuck::{Pod, Zeroable};
@@ -23,8 +27,6 @@ use crate::Renderer;
 use crate::ibl::EnvImage;
 use crate::trace::{TraceDisplay, TraceScene, TraceSettings};
 
-/// Texture sets the tracer takes (one more array layer holds the default material).
-pub const MAX_SETS: usize = 255;
 /// Depth of the shader's BVH traversal stack (`STACK` in trace.wgsl).
 pub(crate) const STACK: usize = 64;
 const KINDS: usize = DisplayKind::ALL.len();
@@ -34,8 +36,14 @@ const _: () = assert!(KINDS == 8);
 /// The placeholder mask word's bit for a set with Smooth (Sobel) height to normal (trace.wgsl reads it)
 const SMOOTH_HEIGHT_BIT: f32 = (1 << KINDS) as f32;
 
-/// Bytes of the trace uniform: [`Head`], 256 texture-set entries (`MAX_SETS` in trace.wgsl), then their height slope factors down the texture, four per entry
-const PARAMS_SIZE: u64 = (size_of::<Head>() + 256 * 16 + 256 * 4) as u64;
+/// Each set has a material vec4 and one height factor packed with three other sets
+const SET_BYTES: u64 = 5 * size_of::<f32>() as u64;
+
+fn uniform_set_capacity(limits: &wgpu::Limits) -> u32 {
+    let groups = limits.max_uniform_buffer_binding_size.saturating_sub(size_of::<Head>() as u64) / (4 * SET_BYTES);
+    (groups.min(u64::from(limits.max_texture_array_layers.div_ceil(4))) * 4) as u32
+}
+
 /// Post uniform slots: resolve and denoise init, then the five à-trous steps.
 const STEPS: [u32; 6] = [0, 1, 2, 4, 8, 16];
 const WORKGROUP: u32 = 8;
@@ -122,6 +130,8 @@ pub struct GpuTracer {
     step_pipe: wgpu::ComputePipeline,
     resolve_pipe: wgpu::ComputePipeline,
     params: wgpu::Buffer,
+    set_capacity: u32,
+    material_params_dirty: bool,
     post: wgpu::Buffer,
     post_stride: u32,
     geometry: Option<Geometry>,
@@ -138,6 +148,12 @@ pub struct GpuTracer {
     samples: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn caught(future: impl Future<Output = Option<wgpu::Error>>) -> Option<wgpu::Error> {
+    pollster::block_on(future)
+}
+
+#[cfg(target_arch = "wasm32")]
 /// The error a scope caught, if wgpu reported it at once (native backends do).
 fn caught(f: impl Future<Output = Option<wgpu::Error>>) -> Option<wgpu::Error> {
     let mut f = std::pin::pin!(f);
@@ -147,17 +163,70 @@ fn caught(f: impl Future<Output = Option<wgpu::Error>>) -> Option<wgpu::Error> {
     }
 }
 
-/// Run `f` with validation and out-of-memory errors turned into an `Err` instead of wgpu's
-/// default handler (which panics).
+/// Run a pipeline compile on a worker thread and report how it went. wgpu keeps error scopes per
+/// thread and the app's uncaptured-error handler only logs, so without a scope here an invalid
+/// pipeline (a driver compile failure, a layout mismatch) would come back as a usable `Ok` and the
+/// slot would be Ready instead of Failed. Panics from a default handler are failures as well.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compile_checked<T>(device: &wgpu::Device, label: &str, compile: impl FnOnce() -> T) -> Result<T, String> {
+    let scoped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::gpu_trace::scoped(device, label, compile)));
+    match scoped {
+        Ok(result) => result.map_err(|error| compile_error(label, error)),
+        Err(panic) => {
+            let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+            Err(format!("GPU pipeline {label} failed to compile: {}", message.unwrap_or_default()))
+        }
+    }
+}
+
+/// A compile's error as the caller sees it: a lack of GPU memory stays as the device reported it,
+/// so callers free their caches and retry; other errors name the pipeline.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compile_error(label: &str, error: String) -> String {
+    if crate::gpu_memory::is_out_of_memory(&error) { error } else { format!("GPU pipeline {label} failed to compile: {error}") }
+}
+
+/// Run `f` with validation, internal and out-of-memory errors turned into an `Err` instead of
+/// wgpu's default handler (which panics). A driver that fails to compile a pipeline reports an
+/// internal error. Synchronous WebGPU callers leave internal errors to the enclosing scope or device handler.
 pub(crate) fn scoped<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Result<T, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let builds = crate::pipeline_cache::PipelineBuildScope::enter(device);
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    #[cfg(not(target_arch = "wasm32"))]
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let out = f();
-    let errors = [caught(invalid.pop()), caught(oom.pop())];
-    match errors.into_iter().flatten().next() {
-        Some(e) => Err(format!("{what}: {e}")),
-        None => Ok(out),
+
+    // Scopes pop in reverse push order
+    #[cfg(not(target_arch = "wasm32"))]
+    let internal = caught(internal.pop());
+    #[cfg(target_arch = "wasm32")]
+    let internal = None;
+    let (invalid, oom) = (caught(invalid.pop()), caught(oom.pop()));
+
+    // Callers free their caches and try again on a lack of memory (`gpu_memory::is_out_of_memory`)
+    if let Some(e) = oom {
+        return Err(crate::gpu_memory::out_of_memory_error(what, &e.to_string()));
     }
+
+    match invalid.or(internal) {
+        Some(e) => Err(crate::gpu_memory::device_error(what, &e.to_string())),
+        None => {
+            #[cfg(not(target_arch = "wasm32"))]
+            builds.commit();
+
+            Ok(out)
+        }
+    }
+}
+
+/// [`scoped`] that tells running out of GPU memory apart: the error and whether memory ran out
+pub(crate) fn scoped_memory<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Result<T, (String, bool)> {
+    scoped(device, what, f).map_err(|error| {
+        let out_of_memory = crate::gpu_memory::is_out_of_memory(&error);
+        (error, out_of_memory)
+    })
 }
 
 /// What [`checked`] knows right after the call.
@@ -172,38 +241,39 @@ pub(crate) enum Checked<T> {
 }
 
 /// [`scoped`] for work whose errors may arrive later: never takes an unanswered scope as success.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn checked<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Checked<T> {
+    Checked::Done(scoped(device, what, f))
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn checked<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Checked<T> {
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let out = f();
-    let (invalid, oom) = (invalid.pop(), oom.pop());
+    let (internal, invalid, oom) = (internal.pop(), invalid.pop(), oom.pop());
     let what = what.to_string();
     let mut answer = Box::pin(async move {
+        let internal = internal.await;
         let invalid = invalid.await;
         let oom = oom.await;
-        // An allocation that ran out of memory also makes later calls on it invalid: the
-        // out-of-memory error is the cause.
-        oom.or(invalid).map(|e| format!("{what}: {e}"))
+
+        // Report the allocation error that caused subsequent validation failures
+        match oom {
+            Some(e) => Some(crate::gpu_memory::out_of_memory_error(&what, &e.to_string())),
+            None => invalid.or(internal).map(|e| crate::gpu_memory::device_error(&what, &e.to_string())),
+        }
     });
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Checked::Done(match pollster::block_on(answer.as_mut()) {
-            Some(e) => Err(e),
-            None => Ok(out),
-        })
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        match answer.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(Some(e)) => Checked::Done(Err(e)),
-            Poll::Ready(None) => Checked::Done(Ok(out)),
-            Poll::Pending => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let _ = tx.send(answer.await);
-                });
-                Checked::Later(out, rx)
-            }
+    match answer.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(Some(e)) => Checked::Done(Err(e)),
+        Poll::Ready(None) => Checked::Done(Ok(out)),
+        Poll::Pending => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = tx.send(answer.await);
+            });
+            Checked::Later(out, rx)
         }
     }
 }
@@ -221,48 +291,32 @@ fn texture(binding: u32, view_dimension: wgpu::TextureViewDimension) -> wgpu::Bi
 }
 
 pub(crate) fn buffer(device: &wgpu::Device, label: &str, contents: &[u8]) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
+    device.buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
 }
 
 fn bits(v: Vec3, w: u32) -> [u32; 4] {
     [v.x.to_bits(), v.y.to_bits(), v.z.to_bits(), w]
 }
 
-/// Depth of the deepest leaf (the root is 1), or None for a malformed tree.
-pub(crate) fn bvh_depth(nodes: &[(Vec3, Vec3, u32, u32)]) -> Option<usize> {
-    let mut stack = vec![(0usize, 1usize)];
-    let mut deepest = 0;
-    let mut visited = 0usize;
-    while let Some((i, d)) = stack.pop() {
-        visited += 1;
-        let &(_, _, first, count) = nodes.get(i)?;
-        deepest = deepest.max(d);
-        if count == 0 && visited <= nodes.len() {
-            stack.push((first as usize, d + 1));
-            stack.push((first as usize + 1, d + 1));
-        }
-    }
-    (visited <= nodes.len()).then_some(deepest)
-}
-
 impl GpuTracer {
     /// Whether `device` can run the tracer (compute shaders and enough bindings: not WebGL2).
     pub fn supported(device: &wgpu::Device) -> bool {
-        let l = device.limits();
-        l.max_storage_buffers_per_shader_stage >= 8
-            && l.max_storage_textures_per_shader_stage >= 1
-            && l.max_sampled_textures_per_shader_stage > KINDS as u32
-            && l.max_compute_invocations_per_workgroup >= WORKGROUP * WORKGROUP
-            && l.max_compute_workgroup_size_x >= WORKGROUP
-            && l.max_compute_workgroup_size_y >= WORKGROUP
-            && l.max_uniform_buffer_binding_size >= PARAMS_SIZE
-            && l.max_texture_array_layers >= 2
+        let limits = device.limits();
+        limits.max_storage_buffers_per_shader_stage >= 8
+            && limits.max_storage_textures_per_shader_stage >= 1
+            && limits.max_sampled_textures_per_shader_stage > KINDS as u32
+            && limits.max_compute_invocations_per_workgroup >= WORKGROUP * WORKGROUP
+            && limits.max_compute_workgroup_size_x >= WORKGROUP
+            && limits.max_compute_workgroup_size_y >= WORKGROUP
+            && uniform_set_capacity(&limits) > 0
+            && limits.max_texture_array_layers >= 2
     }
 
     pub fn new(device: &wgpu::Device) -> Result<GpuTracer, String> {
         if !Self::supported(device) {
             return Err("GPU path tracing needs compute shaders (WebGPU, Vulkan, Metal or DirectX 12)".into());
         }
+
         scoped(device, "GPU path tracing: pipelines", || Self::create(device))
     }
 
@@ -289,22 +343,30 @@ impl GpuTracer {
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("tc_trace_post"), entries: &post_entries });
         let module =
             |label, src: &str| device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
-        let trace_module = module("tc_trace", concat!(include_str!("shaders/rays.wgsl"), include_str!("shaders/trace.wgsl")));
+        let set_capacity = uniform_set_capacity(&device.limits());
+        let trace_source = format!("const SET_ENTRIES: u32 = {set_capacity}u;\n{}\n{}", include_str!("shaders/rays.wgsl"), include_str!("shaders/trace.wgsl"));
+        let trace_module = module("tc_trace", &trace_source);
         let post_module = module("tc_trace_post", include_str!("shaders/trace_post.wgsl"));
-        let pipe = |bgl: &wgpu::BindGroupLayout, m: &wgpu::ShaderModule, entry_point: &str| {
+
+        // `set_entries`: the set capacity a generated shader embeds, so each capacity has its own cache entry
+        let pipe = |bgl: &wgpu::BindGroupLayout, m: &wgpu::ShaderModule, entry_point: &str, set_entries: Option<u32>| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(entry_point),
                 bind_group_layouts: &[Some(bgl)],
                 immediate_size: 0,
             });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let desc = wgpu::ComputePipelineDescriptor {
                 label: Some(entry_point),
                 layout: Some(&layout),
                 module: m,
                 entry_point: Some(entry_point),
                 compilation_options: Default::default(),
                 cache: None,
-            })
+            };
+            match set_entries {
+                Some(capacity) => device.cached_compute_variant(desc, capacity),
+                None => device.cached_compute_pipeline(desc),
+            }
         };
         let post_stride = (size_of::<PostRaw>() as u32).next_multiple_of(device.limits().min_uniform_buffer_offset_alignment.max(1));
         let uniform_buffer = |label, size| {
@@ -316,13 +378,15 @@ impl GpuTracer {
             })
         };
         GpuTracer {
-            trace_pipe: pipe(&trace_bgl, &trace_module, "trace_main"),
-            init_pipe: pipe(&post_bgl, &post_module, "denoise_init"),
-            step_pipe: pipe(&post_bgl, &post_module, "denoise_step"),
-            resolve_pipe: pipe(&post_bgl, &post_module, "resolve"),
+            trace_pipe: pipe(&trace_bgl, &trace_module, "trace_main", Some(set_capacity)),
+            init_pipe: pipe(&post_bgl, &post_module, "denoise_init", None),
+            step_pipe: pipe(&post_bgl, &post_module, "denoise_step", None),
+            resolve_pipe: pipe(&post_bgl, &post_module, "resolve", None),
             trace_bgl,
             post_bgl,
-            params: uniform_buffer("tc_trace_params", PARAMS_SIZE),
+            params: uniform_buffer("tc_trace_params", size_of::<Head>() as u64 + u64::from(set_capacity) * SET_BYTES),
+            set_capacity,
+            material_params_dirty: true,
             post: uniform_buffer("tc_trace_post", u64::from(post_stride) * STEPS.len() as u64),
             post_stride,
             geometry: None,
@@ -360,16 +424,17 @@ impl GpuTracer {
         };
         let same_geometry = self.geometry.as_ref().is_some_and(|g| Arc::ptr_eq(&g.mesh, &scene.mesh) && g.tri_set == scene.tri_set);
         if !same_geometry {
-            let depth = bvh_depth(&scene.bvh.nodes().collect::<Vec<_>>());
-            if depth.is_none_or(|depth| depth >= STACK) {
+            if scene.bvh.depth().is_none_or(|depth| depth >= STACK) {
                 return Err("the mesh's BVH is too deep for GPU traversal".into());
+            }
+
+            let (node_rows, triangle_rows) = bvh_row_counts(&scene.bvh);
+            for (what, rows) in [("BVH", node_rows), ("triangle list", triangle_rows), ("vertex list", scene.mesh.positions.len().max(1).saturating_mul(2))] {
+                fits(what, rows.saturating_mul(size_of::<[u32; 4]>()))?;
             }
 
             let (data, verts) = geometry_data(&scene.mesh, &scene.bvh, &scene.tri_set);
             let (nodes, tris) = data;
-            for (what, b) in [("BVH", nodes.len()), ("triangle list", tris.len()), ("vertex list", verts.len())] {
-                fits(what, b * 16)?;
-            }
             self.geometry = Some(scoped(device, "GPU path tracing: mesh upload", || Geometry {
                 mesh: scene.mesh.clone(),
                 tri_set: scene.tri_set.clone(),
@@ -424,6 +489,7 @@ impl GpuTracer {
             self.bind = None;
         }
 
+        self.material_params_dirty = true;
         self.scene = Some(SceneConst {
             spec_gloss: scene.spec_gloss,
             eps: scene.eps,
@@ -455,16 +521,17 @@ impl GpuTracer {
         }
 
         let sets = renderer.display_textures();
-        if sets.len() > MAX_SETS || sets.iter().any(|s| s.len() != KINDS) {
-            return Err(format!("GPU path tracing takes at most {MAX_SETS} texture sets"));
+        if sets.iter().any(|s| s.len() != KINDS) {
+            return Err("GPU path tracing: a texture set misses display maps".into());
+        }
+
+        let limits = device.limits();
+        let most_layers = limits.max_texture_array_layers.min(self.set_capacity);
+        if sets.len() >= most_layers as usize {
+            return Err(format!("GPU path tracing takes at most {} texture sets on this GPU", most_layers - 1));
         }
 
         let layers = sets.len() as u32 + 1;
-        let limits = device.limits();
-        if layers > limits.max_texture_array_layers {
-            return Err(format!("this GPU takes at most {} texture sets", limits.max_texture_array_layers.saturating_sub(1)));
-        }
-
         let old = self.materials.take();
         let mut arrays = Vec::with_capacity(KINDS);
         for (k, kind) in DisplayKind::ALL.into_iter().enumerate() {
@@ -539,14 +606,16 @@ impl GpuTracer {
             .collect();
         info.push([1.0, 1.0, 0.0]);
         self.materials = Some(Materials { rev, arrays, info });
+        self.material_params_dirty = true;
         Ok(true)
     }
 
     /// Start over at `width × height`, keeping the active render intact if allocation fails.
     pub fn reset(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, width: u32, height: u32) -> Result<(), String> {
-        let (width, height) = (width.clamp(1, 8192), height.clamp(1, 8192));
-        let bytes = u64::from(width) * u64::from(height) * 16;
         let limits = device.limits();
+        let side = limits.max_texture_dimension_2d;
+        let (width, height) = (width.clamp(1, side), height.clamp(1, side));
+        let bytes = u64::from(width) * u64::from(height) * 16;
 
         // Reject unsupported sizes before invalidating the displayed render
         if bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) {
@@ -641,20 +710,24 @@ impl GpuTracer {
             eye: cam.eye().extend(1.0).to_array(),
             lens: [if sc.lens[0] > 0.0 { sc.lens[0] } else { cam.distance }, sc.lens[1], sc.ior, sc.dielectric_f0_scale],
         };
-        let mut sets = [[0.0f32; 4]; 256];
-        for (i, (slot, m)) in sets.iter_mut().zip(&mat.info).enumerate() {
-            // The bit past the placeholder mask bits: Smooth (Sobel) height to normal
-            let smooth = if sc.smooth.get(i).copied().unwrap_or(false) { SMOOTH_HEIGHT_BIT } else { 0.0 };
-            *slot = [m[0], m[1], m[2] + smooth, sc.heights.get(i).copied().unwrap_or(0.0)];
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&head));
+
+        if self.material_params_dirty {
+            let mut materials = Vec::with_capacity(mat.info.len());
+            let mut height_factors = Vec::with_capacity(mat.info.len());
+            for (index, info) in mat.info.iter().enumerate() {
+                let smooth = if sc.smooth.get(index).copied().unwrap_or(false) { SMOOTH_HEIGHT_BIT } else { 0.0 };
+                materials.push([info[0], info[1], info[2] + smooth, sc.heights.get(index).copied().unwrap_or(0.0)]);
+                height_factors.push(sc.height_y_factors.get(index).copied().unwrap_or(1.0));
+            }
+
+            let material_offset = size_of::<Head>() as u64;
+            let factor_offset = material_offset + u64::from(self.set_capacity) * size_of::<[f32; 4]>() as u64;
+            queue.write_buffer(&self.params, material_offset, bytemuck::cast_slice(&materials));
+            queue.write_buffer(&self.params, factor_offset, bytemuck::cast_slice(&height_factors));
+            self.material_params_dirty = false;
         }
-        let mut height_y_factors = [1.0f32; 256];
-        for (slot, factor) in height_y_factors.iter_mut().zip(&sc.height_y_factors) {
-            *slot = *factor;
-        }
-        let mut bytes = bytemuck::bytes_of(&head).to_vec();
-        bytes.extend_from_slice(bytemuck::cast_slice(&sets));
-        bytes.extend_from_slice(bytemuck::cast_slice(&height_y_factors));
-        queue.write_buffer(&self.params, 0, &bytes);
+
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tc_trace"), timestamp_writes: None });
         cpass.set_pipeline(&self.trace_pipe);
         cpass.set_bind_group(0, &*bind, &[]);
@@ -725,9 +798,10 @@ impl GpuTracer {
     /// The texture [`GpuTracer::resolve`] writes (RGBA8, sRGB-encoded values, as the CPU tracer's
     /// `rgba8`): also sampled by the UI and copied for read-back.
     pub fn output_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+        let side = device.limits().max_texture_dimension_2d;
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tc_trace_out"),
-            size: wgpu::Extent3d { width: width.clamp(1, 8192), height: height.clamp(1, 8192), depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: width.clamp(1, side), height: height.clamp(1, side), depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -759,20 +833,24 @@ impl GpuTracer {
         self.reset(device, &mut enc, size[0], size[1])?;
         queue.submit([enc.finish()]);
         let (w, h) = self.acc.as_ref().map_or((1, 1), |a| (a.width, a.height));
-        // Several samples per dispatch on small renders; about one at 1080p (short GPU jobs).
+
+        // Keep full-resolution dispatches short
         let chunk = (16_000_000 / (w * h).max(1)).clamp(1, 16);
         while self.samples < samples {
             let mut enc = encoder();
             if !self.pass(device, queue, &mut enc, cam, settings, chunk.min(samples - self.samples)) {
                 return Err("GPU path tracing: the scene is incomplete".into());
             }
+
             queue.submit([enc.finish()]);
         }
+
         let out = Self::output_texture(device, w, h);
         let mut enc = encoder();
         self.resolve(device, queue, &mut enc, display, &out.create_view(&Default::default()));
         queue.submit([enc.finish()]);
-        crate::readback::Readback::blocking(device, queue, &out).ok_or_else(|| "GPU path tracing: could not read the render back".into())
+        crate::readback::Readback::blocking(device, queue, &out)
+            .ok_or_else(|| crate::gpu_memory::device_error("GPU path tracing", "could not read the render back"))
     }
 }
 
@@ -780,50 +858,57 @@ impl GpuTracer {
 type GeometryData = ((Vec<[u32; 4]>, Vec<[u32; 4]>), Vec<[f32; 4]>);
 
 fn geometry_data(mesh: &Mesh, bvh: &texturecraft_geom::Bvh, tri_set: &[usize]) -> GeometryData {
-    let vcount = mesh.positions.len();
-    let rows = bvh_rows(bvh, (0, 0), |o| {
-        let idx = [0, 1, 2].map(|k| mesh.indices.get(o * 3 + k).copied().filter(|i| (*i as usize) < vcount).unwrap_or(0));
-        let set = tri_set.get(o).copied().filter(|s| *s < MAX_SETS).map_or(u32::MAX, |s| s as u32);
-        let sign: f32 = mesh.tangents.get(idx[0] as usize).map_or(1.0, |t| if t.w < 0.0 { -1.0 } else { 1.0 });
-        ([set, sign.to_bits(), 0], [idx[0], idx[1], idx[2], o as u32])
+    let vertex_count = mesh.positions.len();
+    let (mut nodes, mut triangles) = (Vec::new(), Vec::new());
+    append_bvh_rows(bvh, &mut nodes, &mut triangles, |triangle| {
+        let indices = [0, 1, 2].map(|k| mesh.indices.get(triangle * 3 + k).copied().filter(|i| (*i as usize) < vertex_count).unwrap_or(0));
+        let set = tri_set.get(triangle).and_then(|&set| u32::try_from(set).ok()).unwrap_or(u32::MAX);
+        let sign: f32 = mesh.tangents.get(indices[0] as usize).map_or(1.0, |tangent| if tangent.w < 0.0 { -1.0 } else { 1.0 });
+        ([set, sign.to_bits(), 0], [indices[0], indices[1], indices[2], triangle as u32])
     });
-    let verts: Vec<[f32; 4]> = (0..vcount.max(1))
-        .flat_map(|v| {
-            let n = mesh.normals.get(v).copied().unwrap_or(Vec3::ZERO);
-            let uv = mesh.uvs.get(v).copied().unwrap_or_default();
-            let t = mesh.tangents.get(v).copied().unwrap_or(Vec4::X);
-            [[n.x, n.y, n.z, uv.x], [t.x, t.y, t.z, uv.y]]
+    let vertices: Vec<[f32; 4]> = (0..vertex_count.max(1))
+        .flat_map(|vertex| {
+            let normal = mesh.normals.get(vertex).copied().unwrap_or(Vec3::ZERO);
+            let uv = mesh.uvs.get(vertex).copied().unwrap_or_default();
+            let tangent = mesh.tangents.get(vertex).copied().unwrap_or(Vec4::X);
+            [[normal.x, normal.y, normal.z, uv.x], [tangent.x, tangent.y, tangent.z, uv.y]]
         })
         .collect();
-    (rows, verts)
+    ((nodes, triangles), vertices)
 }
 
-/// `bvh` in the layout of `shaders/rays.wgsl`, numbered from `base` (first node, first
-/// triangle) so several BVHs can share one buffer: per node (lo, first), (hi, count); per
-/// triangle (p0, w0), (p1, w1), (p2, w2), `last`, where `(w, last) = per_tri(original index)`.
-/// An empty BVH gets one leaf over one degenerate triangle.
-pub(crate) fn bvh_rows(
+/// Two rows per node and four per triangle in `shaders/rays.wgsl`, including the empty-tree sentinel.
+pub(crate) fn bvh_row_counts(bvh: &texturecraft_geom::Bvh) -> (usize, usize) {
+    (bvh.nodes().len().max(1).saturating_mul(2), bvh.triangles().0.len().max(1).saturating_mul(4))
+}
+
+/// Append one tree to the shared GPU buffers and return its root index.
+pub(crate) fn append_bvh_rows(
     bvh: &texturecraft_geom::Bvh,
-    (node_base, tri_base): (u32, u32),
+    nodes: &mut Vec<[u32; 4]>,
+    triangles: &mut Vec<[u32; 4]>,
     per_tri: impl Fn(usize) -> ([u32; 3], [u32; 4]),
-) -> (Vec<[u32; 4]>, Vec<[u32; 4]>) {
+) -> u32 {
+    let node_base = (nodes.len() / 2) as u32;
+    let tri_base = (triangles.len() / 4) as u32;
     let (tris, order) = bvh.triangles();
     if tris.is_empty() {
-        return (vec![bits(Vec3::ZERO, tri_base), bits(Vec3::ZERO, 1)], vec![[0; 4]; 4]);
+        nodes.extend([bits(Vec3::ZERO, tri_base), bits(Vec3::ZERO, 1)]);
+        triangles.extend([[0; 4]; 4]);
+        return node_base;
     }
-    let nodes = bvh
-        .nodes()
-        .flat_map(|(lo, hi, first, count)| [bits(lo, first.saturating_add(if count > 0 { tri_base } else { node_base })), bits(hi, count)])
-        .collect();
-    let rows = tris
-        .iter()
-        .zip(order)
-        .flat_map(|(t, &orig)| {
-            let (w, last) = per_tri(orig as usize);
-            [bits(t[0], w[0]), bits(t[1], w[1]), bits(t[2], w[2]), last]
-        })
-        .collect();
-    (nodes, rows)
+
+    let (node_rows, triangle_rows) = bvh_row_counts(bvh);
+    nodes.reserve_exact(node_rows);
+    triangles.reserve_exact(triangle_rows);
+    nodes
+        .extend(bvh.nodes().flat_map(|(lo, hi, first, count)| [bits(lo, first.saturating_add(if count > 0 { tri_base } else { node_base })), bits(hi, count)]));
+    triangles.extend(tris.iter().zip(order).flat_map(|(t, &original)| {
+        let (w, last) = per_tri(original as usize);
+        [bits(t[0], w[0]), bits(t[1], w[1]), bits(t[2], w[2]), last]
+    }));
+
+    node_base
 }
 
 #[cfg(test)]
@@ -902,6 +987,7 @@ mod tests {
             eprintln!("skipping: no GPU adapter");
             return None;
         };
+
         let t = match GpuTracer::new(&h.device) {
             Ok(t) => t,
             Err(e) if !GpuTracer::supported(&h.device) => {
@@ -969,6 +1055,29 @@ mod tests {
 
         tracer.release();
         assert!(tracer.acc.is_none() && tracer.spare_acc.is_none(), "leaving Rendering mode frees both sizes");
+    }
+
+    #[test]
+    fn a_small_uniform_binding_traces_a_single_set() {
+        let device = Headless::for_tests_with_limits(|adapter| wgpu::Limits { max_uniform_buffer_binding_size: 16 << 10, ..crate::device_limits(adapter) });
+        let Ok(mut headless) = device else {
+            assert!(std::env::var_os("TC_CI_LAVAPIPE").is_none(), "the required test GPU is unavailable");
+            return;
+        };
+
+        if headless.device.limits().max_storage_buffers_per_shader_stage < 8 {
+            return;
+        }
+
+        let scene = sphere_scene(&mut headless, crate::ibl::environment("Studio Soft", 32), &WHITE);
+        let display = TraceDisplay::from_display(&Default::default());
+        let mut tracer = GpuTracer::new(&headless.device).unwrap();
+
+        let (_, _, pixels) =
+            tracer.render(&headless.device, &headless.queue, &headless.renderer, &scene, &camera(), &TraceSettings::default(), &display, [32, 24], 2).unwrap();
+
+        let (pixels, _) = pixels.as_chunks::<4>();
+        assert!(pixels.iter().any(|pixel| pixel != &pixels[0]));
     }
 
     /// Rejecting an oversized render preserves the image and lets tracing continue.
@@ -1214,14 +1323,5 @@ mod tests {
         }
         let cpu = 16.0 / t0.elapsed().as_secs_f64();
         eprintln!("1080p material ball: GPU {gpu:.0} samples/s, CPU {cpu:.1} samples/s, {:.1}x", gpu / cpu);
-    }
-
-    #[test]
-    fn bvh_depth_counts_levels_and_rejects_cycles() {
-        let leaf = (Vec3::ZERO, Vec3::ONE, 0, 1);
-        let inner = (Vec3::ZERO, Vec3::ONE, 1, 0);
-        assert_eq!(bvh_depth(&[leaf]), Some(1));
-        assert_eq!(bvh_depth(&[inner, leaf, leaf]), Some(2));
-        assert_eq!(bvh_depth(&[(Vec3::ZERO, Vec3::ONE, 0, 0), leaf]), None, "a node that is its own child");
     }
 }

@@ -5,8 +5,8 @@
 //! `BRUSH_ERASE`), the Projection tool in both views, symmetry copies in both views, path curves,
 //! and one device stroke feeding every texture set of its size that draws the layer. A stencil
 //! stroke feeds only its own set, because the stencil is sampled at that set's surface. Pickup
-//! strokes (Smudge, Clone, Paint with a material pattern) rasterise on the CPU and composite live
-//! on the GPU from `display_stroke_pixels`. A mask stroke painting an image's gray reads it per
+//! strokes (Smudge, Clone, Paint with a material pattern) paint their carried values live from
+//! the device's textures (`LiveCarried`, `carried_value`). A mask stroke painting an image's gray reads it per
 //! texel (`BRUSH_MASK_IMAGE`). Still on the CPU: particle strokes, strokes with a brush alpha
 //! image or a library tip, and Polygon Fill, which fills whole triangles into the document
 //! pixels in one step with no live stroke to preview or composite.
@@ -51,16 +51,18 @@ pub(super) fn live_paint_bits(erase: bool, mask_image: bool) -> u32 {
 
 pub(super) const WGSL: &str = include_str!("shaders/composite_brush.wgsl");
 /// The same functions without P7's code, for programs that do not use it.
-pub(super) const WGSL_STUB: &str = "fn live_brush_paint(layer: Operation, stored: vec4<f32>, m: f32, projected: ProjectedBrush, pixel: vec2<u32>, uv: vec2<f32>) -> vec4<f32> { return stored; }";
+pub(super) const WGSL_STUB: &str = "fn live_brush_paint(layer: Operation, stored: vec4<f32>, m: f32, projected: ProjectedBrush, pixel: vec2<u32>, uv: vec2<f32>) -> vec4<f32> { return stored; }
+     fn carried_value(layer: Operation, pixel: vec2<u32>) -> vec4<f32> { return vec4(0.0); }";
 
 /// Whether a program needs the full `composite_brush.wgsl`.
 pub(super) fn uses_shader(program: &CompositeProgram) -> bool {
-    program.operations.iter().any(|op| op.ext[2] & BRUSH_OP_BITS != 0)
+    program.brush_carried.is_some() || program.operations.iter().any(|op| op.ext[2] & BRUSH_OP_BITS != 0)
 }
 
-/// P7's vec4 of the band uniform (`params.packages[6]`).
-pub(super) fn band_uniform(_program: &CompositeProgram) -> [u32; 4] {
-    [0; 4]
+/// P7's vec4 of the band uniform (`params.packages[6]`): a live clone's offset in texels.
+pub(super) fn band_uniform(program: &CompositeProgram) -> [u32; 4] {
+    let [x, y] = program.brush_carried.as_ref().map_or([0; 2], |carried| carried.offset);
+    [x.cast_unsigned(), y.cast_unsigned(), 0, 0]
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -161,6 +163,7 @@ mod tests {
                 mask_gray: MaskGray::Value(1.0),
                 stencil: None,
                 carried: BTreeMap::new(),
+                carried_alpha: BTreeMap::new(),
                 carried_mask: None,
             };
             let inputs = Inputs {
@@ -186,7 +189,14 @@ mod tests {
                 }
                 PaintTarget::Mask(effect) => LiveBrushTarget::Mask { effect, value: 1.0, image: None },
             };
-            let live = LiveBrush { target: live_target, opacity: preview.opacity, erase: true, alpha: alpha.create_view(&Default::default()), stencil: None };
+            let live = LiveBrush {
+                target: live_target,
+                opacity: preview.opacity,
+                erase: true,
+                alpha: alpha.create_view(&Default::default()),
+                stencil: None,
+                carried: Default::default(),
+            };
             let mut program = CompositeProgram::try_compile_with_brush(&project, &pixels, 0, None, Some(live)).unwrap();
             program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
             program.set_tile_images(&images);
@@ -208,6 +218,156 @@ mod tests {
                     assert!(actual.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1), "{target:?}: GPU color differs from CPU");
                 }
                 assert_eq!(&read(&gpu, kind), actual, "{target:?} {kind:?}: the partial update keeps the full result");
+            }
+        }
+    }
+
+    /// A live clone and a live smudge read their carried values on the device as the CPU paints
+    /// the same values: scalars packed four per source layer (clone) or one per layer (smudge),
+    /// the signed Height, Base Color, and a clone offset whose stroke reaches up to the set's edge;
+    /// a smudge of the layer's own paint deposits each channel by its own alpha
+    #[test]
+    fn a_live_pickup_reads_its_carried_values_on_the_device() {
+        use texturecraft_paint::{BrushAlpha, BrushSettings, Pickup, PickupMode, UvStamp};
+
+        let Some(mut gpu) = headless() else { return };
+        const SIZE: u32 = TILE;
+        const OFFSET: [i64; 2] = [-21, 17];
+        let size = (SIZE, SIZE);
+        let channels = [Channel::BaseColor, Channel::Height, Channel::Roughness, Channel::Metallic];
+        let mesh = Arc::new(primitives::plane(2.0, 4));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, SIZE, SIZE));
+        let mut project = Project::new("Live pickup", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, SIZE));
+        let layer_id = project.alloc_id();
+        project.insert_layer(0, Layer::new(layer_id, "Painted layer", LayerKind::Paint, &channels), None, false).unwrap();
+        let mut pixels = PixelStore::default();
+        let roughness = pixels.layer_mut(layer_id, Channel::Roughness, size);
+        for y in 0..40 {
+            for x in 10..50 {
+                roughness.set(x, y, &[to_u16(0.7), to_u16(0.8)]);
+            }
+        }
+
+        // Metallic less covered there: its own alpha stays below the stroke's
+        let metallic = pixels.layer_mut(layer_id, Channel::Metallic, size);
+        for y in 0..40 {
+            for x in 10..50 {
+                metallic.set(x, y, &[to_u16(0.2), to_u16(0.3)]);
+            }
+        }
+        let mut source = Composite::with_size(&channels, SIZE, SIZE);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                for (index, channel) in channels[1..].iter().enumerate() {
+                    let value = ((x * 3 + y * 5 + index as u32 * 17) % 61) as f32 / 60.0;
+                    source.channels.get_mut(channel).unwrap().set(x, y, &[to_u16(value)]);
+                }
+                let color = [x as f32 / SIZE as f32, y as f32 / SIZE as f32, 0.5];
+                source.channels.get_mut(&Channel::BaseColor).unwrap().set(x, y, &color.map(to_u16));
+            }
+        }
+        let settings = BrushSettings { alpha: BrushAlpha::Round, backface_culling: false, ..Default::default() };
+        let stamps: Vec<UvStamp> = (0..14)
+            .map(|i| UvStamp {
+                center: texturecraft_geom::glam::Vec2::new(0.15 + i as f32 * 0.05, 0.35 + i as f32 * 0.04),
+                radius: 0.1,
+                angle: 0.0,
+                flow: 0.9,
+                hardness: 0.6,
+                seed: 0,
+                source: None,
+            })
+            .collect();
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[(size, 0)], 1);
+        let (baked, images) = (BakedMaps::default(), ImageStore::default());
+        let read = |gpu: &Headless, kind: DisplayKind| {
+            let texture = gpu.renderer.display_textures()[0][kind as usize];
+            Readback::blocking_level(&gpu.device, &gpu.queue, texture, 0).unwrap().2
+        };
+        let values =
+            BTreeMap::from([(Channel::BaseColor, [0.9, 0.1, 0.1]), (Channel::Height, [0.0; 3]), (Channel::Roughness, [0.0; 3]), (Channel::Metallic, [1.0; 3])]);
+        let paint: BTreeMap<Channel, TileImage> = channels.iter().filter_map(|&channel| Some((channel, pixels.layer(layer_id, channel)?.clone()))).collect();
+        for (mode, own) in
+            [(PickupMode::Clone { offset: OFFSET }, false), (PickupMode::Smudge { strength: 0.8 }, false), (PickupMode::Smudge { strength: 0.8 }, true)]
+        {
+            let pickup =
+                if own { Pickup::from_paint(mode, paint.clone(), gbuf.clone(), channels) } else { Pickup::new(mode, source.clone(), gbuf.clone(), channels) };
+            let input = crate::gpu_brush::BrushInput {
+                mesh: mesh.clone(),
+                bvh: Arc::new(texturecraft_geom::Bvh::new(&mesh)),
+                uv: gbuf.clone(),
+                material: 0,
+                depth: None,
+                settings: settings.clone(),
+                alpha_image: None,
+                stencil: None,
+                limit: None,
+                clone: pickup.clone_source(),
+                smudge: pickup.smudge_source(),
+            };
+            let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
+            let tiles = stroke.append_uv(&stamps).unwrap();
+            let (alpha, carried) = stroke.read_carried(&tiles).unwrap();
+            let carried_alpha = stroke.read_channel_alphas(&tiles).unwrap();
+            assert_eq!(carried_alpha.is_empty(), !own, "{mode:?}: only the own paint keeps an alpha per channel");
+            let covered: Vec<(u32, u32)> = (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| (x, y))).filter(|&(x, y)| alpha.get(x, y)[0] != 0).collect();
+            let edge = own || covered.iter().any(|&(_, y)| i64::from(y) + OFFSET[1] >= i64::from(SIZE) - 3);
+            assert!(covered.len() > 200 && edge, "{mode:?}: the stroke covers {} texels, up to the clone's edge: {edge}", covered.len());
+
+            let preview = StrokePreview {
+                target: PaintTarget::Layer(layer_id),
+                alpha,
+                opacity: 0.85,
+                erase: false,
+                values: values.clone(),
+                mask_gray: MaskGray::Value(1.0),
+                stencil: None,
+                carried,
+                carried_alpha,
+                carried_mask: None,
+            };
+            let inputs = Inputs {
+                project: &project,
+                ts: 0,
+                mesh: &mesh,
+                gbuf: &gbuf,
+                pixels: &pixels,
+                baked: &baked,
+                block_scales: project.texture_sets[0].block_scales(),
+                preview: Some(&preview),
+                images: &images,
+                bounds: mesh.bounds(),
+                graphs: texturecraft_compose::GraphStore::empty(),
+            };
+            let mut cpu = Composite::new(&channels, SIZE);
+            composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
+
+            let live = LiveBrush {
+                target: LiveBrushTarget::Layer { layer: layer_id, values: values.clone() },
+                opacity: preview.opacity,
+                erase: false,
+                alpha: stroke.view(),
+                stencil: None,
+                carried: stroke.carried(),
+            };
+            let mut program = CompositeProgram::try_compile_with_brush(&project, &pixels, 0, None, Some(live)).unwrap();
+            program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
+            program.set_tile_images(&images);
+            gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+            for kind in [DisplayKind::BaseColor, DisplayKind::Orm, DisplayKind::Height] {
+                let (actual, expected) = (read(&gpu, kind), tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, kind, 0, 0));
+                assert_eq!(actual.len(), expected.len());
+                if kind == DisplayKind::Height {
+                    for (actual, expected) in actual.as_chunks::<2>().0.iter().zip(expected.as_chunks::<2>().0) {
+                        let actual = half::f16::from_le_bytes(*actual).to_f32();
+                        let expected = half::f16::from_le_bytes(*expected).to_f32();
+                        assert!((actual - expected).abs() <= 0.001, "{mode:?}: GPU height {actual}, CPU {expected}");
+                    }
+                } else {
+                    let worst = actual.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max();
+                    assert!(worst <= Some(1), "{mode:?} {kind:?}: GPU differs from the CPU by {worst:?}");
+                }
             }
         }
     }
@@ -276,6 +436,7 @@ mod tests {
             mask_gray: MaskGray::Image { name: name.clone(), image },
             stencil: None,
             carried: BTreeMap::new(),
+            carried_alpha: BTreeMap::new(),
             carried_mask: None,
         };
         let inputs = Inputs {
@@ -295,7 +456,14 @@ mod tests {
         composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
 
         let target = LiveBrushTarget::Mask { effect: mask_id, value: 0.0, image: Some(name) };
-        let live = LiveBrush { target, opacity: preview.opacity, erase: false, alpha: alpha.create_view(&Default::default()), stencil: None };
+        let live = LiveBrush {
+            target,
+            opacity: preview.opacity,
+            erase: false,
+            alpha: alpha.create_view(&Default::default()),
+            stencil: None,
+            carried: Default::default(),
+        };
         let mut program = CompositeProgram::try_compile_with_brush(&project, &pixels, 0, None, Some(live)).unwrap();
         program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
         program.set_tile_images(&images);

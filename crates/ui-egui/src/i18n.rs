@@ -335,6 +335,7 @@ mod tests",
                 if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
                     continue;
                 }
+
                 let Some(after) = rest.strip_prefix('"') else { continue };
                 rest = after;
                 let mut s = String::new();

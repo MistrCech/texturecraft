@@ -42,7 +42,7 @@ fn lighting_param3(effect: Operation, index: u32) -> vec3<f32> {
     return vec3(param(effect, index), param(effect, index + 1u), param(effect, index + 2u));
 }
 
-// A lighting opcode in the layer_content loop: the content after the effect, opacity applied. The effects light the base color only; the material and the lit normal are read once here
+// Lighting affects only base color and reads the material and normal once
 fn lighting_content_effect(effect: Operation, content: vec4<f32>, channel: u32, texel: LayerTexel) -> vec4<f32> {
     if channel != 0u {
         return content;
@@ -65,7 +65,7 @@ fn lighting_content_effect(effect: Operation, content: vec4<f32>, channel: u32, 
     return vec4(lighting_mix3(content.rgb, lit, effect.low.w), content.a);
 }
 
-// A lighting opcode in the layer_mask loop: the mask as it is (compile_mask skips lighting and PBR Validate, as the CPU does)
+// Mask compilation skips lighting and PBR validation just as the CPU does
 fn lighting_mask_effect(effect: Operation, mask: f32, texel: LayerTexel) -> f32 {
     return lighting_scalar_filter(effect, mask);
 }

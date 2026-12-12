@@ -12,60 +12,11 @@ use texturecraft_texel::DilationMap;
 use crate::display_seam_geometry::DisplaySeamGeometry;
 use crate::session::DISPLAY_PADDING;
 
-/// The set's UV surface lookup, built on first use and shared with display padding.
-pub struct UvLookup(Arc<UvLookupInner>);
-
-enum UvLookupInner {
-    Ready(Arc<UvGBuffer>),
-    Lazy { mesh: Arc<Mesh>, material: usize, size: (u32, u32), value: OnceLock<Arc<UvGBuffer>> },
-}
-
-impl UvLookup {
-    pub(crate) fn lazy(mesh: Arc<Mesh>, material: usize, size: (u32, u32), seed: Option<Arc<UvGBuffer>>) -> Self {
-        let value = seed.map(OnceLock::from).unwrap_or_default();
-        Self(Arc::new(UvLookupInner::Lazy { mesh, material, size, value }))
-    }
-
-    fn share(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-
-    pub(crate) fn evicted(&self) -> Self {
-        match self.0.as_ref() {
-            UvLookupInner::Ready(_) => self.share(),
-            UvLookupInner::Lazy { mesh, material, size, .. } => Self::lazy(Arc::clone(mesh), *material, *size, None),
-        }
-    }
-
-    pub(crate) fn bytes(&self) -> usize {
-        let gbuf = match self.0.as_ref() {
-            UvLookupInner::Ready(value) => Some(value),
-            UvLookupInner::Lazy { value, .. } => value.get(),
-        };
-        gbuf.map_or(0, |g| Self::raster_bytes(g))
-    }
-
-    pub(crate) fn raster_bytes(gbuf: &UvGBuffer) -> usize {
-        gbuf.tri.capacity() * size_of::<u32>() + gbuf.bary.capacity() * size_of::<[f32; 2]>()
-    }
-}
-
-impl Deref for UvLookup {
-    type Target = Arc<UvGBuffer>;
-
-    fn deref(&self) -> &Self::Target {
-        match self.0.as_ref() {
-            UvLookupInner::Ready(gbuf) => gbuf,
-            UvLookupInner::Lazy { mesh, material, size: (w, h), value } => value.get_or_init(|| Arc::new(UvGBuffer::new(mesh, *material, *w, *h))),
-        }
-    }
-}
-
 /// The viewport's padding map. Reading the dense map explicitly also works for uniform UVs.
 pub struct DisplayPadding {
     dense: Arc<OnceLock<PaddingMaps>>,
     size: (u32, u32),
-    mixed: Option<UvLookup>,
+    mixed: Option<Arc<UvGBuffer>>,
     block: (u32, u32),
     seam_geometry: Option<Arc<DisplaySeamGeometry>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -79,20 +30,15 @@ pub struct DisplayPadding {
 
 impl DisplayPadding {
     pub(crate) fn new(mesh: &Arc<Mesh>, set: &TextureSet, gbuf: &Arc<UvGBuffer>, has_coverage: bool, block: (u32, u32)) -> Self {
-        let lookup = UvLookup(Arc::new(UvLookupInner::Ready(Arc::clone(gbuf))));
-        Self::with_lookup(mesh, set, &lookup, gbuf, has_coverage, block)
-    }
-
-    pub(crate) fn with_lookup(mesh: &Arc<Mesh>, set: &TextureSet, lookup: &UvLookup, coverage: &UvGBuffer, has_coverage: bool, block: (u32, u32)) -> Self {
-        let size = (coverage.width, coverage.height);
+        let size = (gbuf.width, gbuf.height);
         let uniform = if !has_coverage {
             Some(false)
-        } else if !coverage.tri.contains(&NO_TRI) {
+        } else if !gbuf.tri.contains(&NO_TRI) {
             Some(true)
         } else {
             None
         };
-        let mixed = uniform.is_none().then(|| lookup.share());
+        let mixed = uniform.is_none().then(|| Arc::clone(gbuf));
         let seam_geometry =
             if mixed.is_some() && set.uv_padding == UvPaddingMode::Space3d { DisplaySeamGeometry::new(mesh, set.material).map(Arc::new) } else { None };
 
@@ -138,9 +84,16 @@ impl DisplayPadding {
             .min_by_key(|&(sx, sy)| (sx.abs_diff(x).max(sy.abs_diff(y)), sy, sx))
     }
 
-    /// Seam continuation needs the CPU when the atlas has uncovered texels.
+    /// Whether the set pads across UV seams: its atlas has uncovered texels and its padding is 3D.
     pub fn needs_seam_padding(&self) -> bool {
         self.seam_geometry.is_some()
+    }
+
+    /// The padding texels that continue across a seam, with their sources (`PaddingMaps::crossed`),
+    /// once the dense map exists; None before then, without waiting for it, or without seam padding
+    pub fn seam_crossings(&self) -> Option<Arc<Vec<(u32, u32)>>> {
+        self.seam_geometry.as_ref()?;
+        self.dense.get().map(|maps| Arc::clone(&maps.crossed))
     }
 
     /// Whether every texel has a surface sample and the display needs no padding.
@@ -150,13 +103,26 @@ impl DisplayPadding {
 
     /// Share the UV coverage so GPU display can calculate padding without the CPU map.
     pub fn mixed_coverage(&self) -> Option<Arc<UvGBuffer>> {
-        self.mixed.as_ref().map(|lookup| Arc::clone(lookup))
+        self.mixed.clone()
     }
 
     /// Whether applying CPU viewport padding can proceed without waiting for the dense map.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn is_ready(&self) -> bool {
         self.mixed.is_none() || self.dense.get().is_some() || self.worker_failed.get().is_some()
+    }
+
+    /// Whether the dense map is being built on a worker
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_building(&self) -> bool {
+        self.worker_started && !self.is_ready()
+    }
+
+    /// Whether any padding map is being built on a worker, also one of a padding that was replaced
+    /// meanwhile and keeps its memory until the worker ends: one map builds at a time
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn any_building() -> bool {
+        crate::worker_admission::WorkerAdmission::any_running()
     }
 
     /// Why the worker failed, for the session log, when it did
@@ -180,11 +146,13 @@ impl DisplayPadding {
         }
 
         let Some(gbuf) = self.mixed.as_ref() else { return };
-        let (gbuf, dense, block) = (Arc::downgrade(&**gbuf), Arc::downgrade(&self.dense), self.block);
+        let (gbuf, dense, block) = (Arc::downgrade(gbuf), Arc::downgrade(&self.dense), self.block);
         let seam_geometry = self.seam_geometry.as_ref().map(Arc::downgrade);
         let failed = Arc::clone(&self.worker_failed);
         self.worker_started = true;
+        let admission = crate::worker_admission::WorkerAdmission::admit();
         rayon::spawn(move || {
+            let _admission = admission;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (Some(dense), Some(gbuf)) = (dense.upgrade(), gbuf.upgrade()) else { return };
                 let seam_geometry = seam_geometry.and_then(|geometry| geometry.upgrade());
@@ -204,17 +172,6 @@ impl DisplayPadding {
         self.dense.get().map_or(0, PaddingMaps::bytes)
     }
 
-    pub(crate) fn evict(&mut self, lookup: &UvLookup) {
-        if self.mixed.is_some() {
-            self.mixed = Some(lookup.share());
-        }
-        self.dense = Arc::default();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.worker_started = false;
-        }
-    }
-
     pub(crate) fn maps(&self) -> &PaddingMaps {
         self.dense.get_or_init(|| {
             #[cfg(not(target_arch = "wasm32"))]
@@ -222,6 +179,7 @@ impl DisplayPadding {
                 let (width, height) = self.size;
                 return PaddingMaps::from_flat(DilationMap { width, height, src: vec![texturecraft_texel::dilate::NONE; width as usize * height as usize] });
             }
+
             if let Some(gbuf) = &self.mixed {
                 return mixed_sources(gbuf, self.block, self.seam_geometry.as_deref());
             }
@@ -258,6 +216,7 @@ mod tests {
         let mesh = Arc::new(texturecraft_geom::primitives::sphere(1.0, 8, 4));
         let set = TextureSet::new("t", 0, 64);
         let mut gbuf = UvGBuffer::new(&mesh, 0, 64, 64);
+
         // Uncover the first texel so the coverage is mixed whatever the sphere's UVs cover
         gbuf.tri[0] = NO_TRI;
         let gbuf = Arc::new(gbuf);
@@ -268,6 +227,22 @@ mod tests {
     /// A map builder that panics, as hostile coverage data might make the real one do
     fn panicking_build(_: &UvGBuffer, _: (u32, u32), _: Option<&DisplaySeamGeometry>) -> PaddingMaps {
         panic!("injected failure")
+    }
+
+    /// A padding replaced while its map builds (another UV padding mode, a resized set) leaves
+    /// the worker running: it still counts, so no second map starts beside it
+    #[test]
+    fn a_replaced_padding_keeps_its_worker_counted() {
+        let worker = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+
+        // The worker runs nothing until the closure returns
+        worker.install(|| {
+            let mut padding = mixed_padding();
+            padding.prepare_on_worker();
+            drop(padding);
+
+            assert!(DisplayPadding::any_building());
+        });
     }
 
     /// A panic on the worker must not abort the process or leave the set waiting forever: the

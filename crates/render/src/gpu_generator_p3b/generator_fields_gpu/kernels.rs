@@ -1,3 +1,4 @@
+use crate::cached_pipelines::CachedPipelines as _;
 use crate::gpu_trace::{entry, storage};
 
 pub(super) struct Kernels {
@@ -21,6 +22,7 @@ pub(super) struct Kernels {
 
 impl Kernels {
     pub(super) fn new(device: &wgpu::Device) -> Self {
+        const SHADER_FAMILY: &str = "tc_generator_fields";
         let float = |binding| {
             entry(
                 binding,
@@ -32,7 +34,7 @@ impl Kernels {
             )
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("tc_generator_fields"),
+            label: Some(SHADER_FAMILY),
             entries: &[
                 entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
                 entry(
@@ -62,22 +64,24 @@ impl Kernels {
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("tc_generator_fields"),
+            label: Some(SHADER_FAMILY),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
         let source = [include_str!("../../shaders/noise.wgsl"), include_str!("../../shaders/generator_p3b.wgsl")].join("\n");
-        let module =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_generator_fields"), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(SHADER_FAMILY), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let pipeline = |name| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(name),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(name),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            device.cached_compute_variant(
+                wgpu::ComputePipelineDescriptor {
+                    label: Some(name),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some(name),
+                    compilation_options: Default::default(),
+                    cache: None,
+                },
+                SHADER_FAMILY,
+            )
         };
         Self {
             empty_islands: crate::gpu_trace::buffer(device, "tc_generator_field_no_islands", &[0; size_of::<[f32; 4]>()]),

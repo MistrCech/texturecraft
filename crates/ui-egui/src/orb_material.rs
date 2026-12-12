@@ -61,14 +61,23 @@ impl OrbMaterial {
     }
 
     fn with_channels(fill: &Fill, channels: impl IntoIterator<Item = Channel>, images: &ImageStore, alone: Option<Channel>) -> OrbMaterial {
-        let sources: BTreeMap<Channel, Source> = channels.into_iter().map(|channel| (channel, fill.source(channel))).collect();
-        let images = sources
-            .values()
-            .filter_map(|source| match source {
-                Source::Image { name, .. } => images.get(name).map(|image| (name.clone(), image.clone())),
-                _ => None,
+        // An orb has no UV tiles and displays the first loaded image in tile order
+        let sources: BTreeMap<Channel, Source> = channels
+            .into_iter()
+            .map(|channel| {
+                let source = match fill.sources.get(&channel) {
+                    Some(Source::ImageTiles { tiles, normal_format }) => tiles
+                        .values()
+                        .find(|name| images.contains_key(*name))
+                        .map_or_else(|| Source::uniform_of(channel), |name| Source::Image { name: name.clone(), normal_format: *normal_format }),
+                    Some(source) => source.clone(),
+                    None => Source::uniform_of(channel),
+                };
+                (channel, source)
             })
             .collect();
+
+        let images = sources.values().flat_map(Source::images).filter_map(|name| images.get(name).map(|image| (name.to_owned(), image.clone()))).collect();
         OrbMaterial { sources, projection: fill.projection.clone(), sampling: fill.sampling, images, alone }
     }
 
@@ -137,8 +146,8 @@ impl OrbMaterial {
                 self.image_value(image, channel.kind(), *normal_format, coords, footprint)
             }
 
-            // An anchor reads another layer's result and a graph its own evaluation, which only the layer stack knows
-            Source::Anchor { .. } | Source::Graph(_) => channel.default_value(),
+            // The stack resolves anchors and orb construction resolves tiled images
+            Source::Anchor { .. } | Source::ImageTiles { .. } | Source::Graph(_) => channel.default_value(),
         }
     }
 
@@ -177,4 +186,34 @@ pub(crate) fn orb_coords(direction: Vec3) -> Coords {
     let u = direction.z.atan2(direction.x) / std::f32::consts::TAU + 0.5;
     let v = direction.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
     Coords { uv: Vec2::new(u * 2.0, v), pos: direction, nrm: direction }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tiled_orb_shows_and_retains_only_its_first_loaded_tile() {
+        let channel = Channel::BaseColor;
+        let tiles = BTreeMap::from([(1001, "missing".into()), (1002, "shown".into()), (1003, "unused".into())]);
+        let tiled = Source::ImageTiles { tiles, normal_format: NormalFormat::OpenGl };
+        let fill = Fill { sources: BTreeMap::from([(channel, tiled)]), ..Fill::default() };
+        let image = |color| Arc::new(ImageRes::new(1, 1, vec![color], false));
+        let mut images = ImageStore::from([("shown".to_owned(), image([0.25; 4])), ("unused".to_owned(), image([0.75; 4]))]);
+        let unused = Arc::downgrade(images.get("unused").unwrap());
+        let preview = |images: &ImageStore| OrbMaterial::of_channel(&fill, channel, &[channel], images);
+        let first = preview(&images);
+
+        images.remove("unused");
+        let same = preview(&images);
+        images.insert("missing".into(), image([0.5; 4]));
+        let changed = preview(&images);
+        let coords = orb_coords(Vec3::Y);
+
+        assert_eq!(first.value(channel, &coords, 1.0), [0.25; 3]);
+        assert_eq!(changed.value(channel, &coords, 1.0), [0.5; 3]);
+        assert!(unused.upgrade().is_none(), "a queued preview should release tiles it cannot display");
+        assert_eq!(first.key(), same.key());
+        assert_ne!(first.key(), changed.key());
+    }
 }

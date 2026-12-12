@@ -6,14 +6,12 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
-use texturecraft_formats::export::{MAX_PRESET_NAME, sanitize_file_stem};
-use texturecraft_formats::{ExportPreset, NEW_BUILTIN_PRESET_NAMES, builtin_preset, builtin_preset_catalog, preset_from_json};
+use texturecraft_formats::export::{MAX_PRESET_NAME, sanitize_library_stem};
+use texturecraft_formats::{ExportPreset, builtin_preset, builtin_preset_catalog, preset_from_json};
 
 use crate::commands::{CommandSpec, always, bad, strp};
 use crate::{Result, Session, cmd};
 
-/// Most user presets kept (and read from the library folder).
-const MAX_USER_PRESETS: usize = 512;
 const BUILTIN_PRESET_PREFIX: &str = "builtin:";
 
 /// The user's export presets.
@@ -63,9 +61,12 @@ pub fn unqualified_preset_name(name: &str) -> &str {
     name
 }
 
+mod taken_names;
+use taken_names::TakenNames;
+
 /// Library file stem: two names with the same stem would share a file.
 fn file_key(name: &str) -> String {
-    sanitize_file_stem(name.trim()).to_ascii_lowercase()
+    sanitize_library_stem(name.trim()).to_ascii_lowercase()
 }
 
 impl UserPresets {
@@ -84,16 +85,28 @@ impl UserPresets {
         self.list.iter().enumerate().any(|(i, preset)| Some(i) != skip && (same_name(&preset.name, name) || file_key(&preset.name) == key))
     }
 
-    /// Restore a saved preset under the name existing settings use.
-    pub fn restore(&mut self, preset: ExportPreset) -> std::result::Result<(), String> {
+    /// Restore a saved preset under the name existing settings use. `taken` holds the names and
+    /// file keys of the presets restored so far, so each check is one lookup however large the library.
+    fn restore(&mut self, preset: ExportPreset, taken: &mut TakenNames) -> std::result::Result<(), String> {
         preset.validate().map_err(|error| error.to_string())?;
-        let reserved = builtin_preset(&preset.name).is_some_and(|builtin| !NEW_BUILTIN_PRESET_NAMES.contains(&builtin.name.as_str()));
-        if reserved || self.user_name_taken(&preset.name, None) || self.list.len() >= MAX_USER_PRESETS {
-            return Err(format!("preset \"{}\" exists already or the library is full", preset.name));
+        let reserved = builtin_preset(&preset.name).is_some_and(|builtin| !texturecraft_formats::NEW_BUILTIN_PRESET_NAMES.contains(&builtin.name.as_str()));
+        let (name, key) = (preset.name.trim().to_ascii_lowercase(), file_key(&preset.name));
+        if reserved || taken.names.contains(&name) || taken.keys.contains(&key) {
+            return Err(format!("preset \"{}\" exists already or its name is reserved", preset.name));
         }
 
+        taken.names.insert(name);
+        taken.keys.insert(key);
         self.list.push(preset);
+
         Ok(())
+    }
+
+    /// Restore saved presets in order under the names existing settings use; returns why each
+    /// one left out was refused (a reserved or repeated name)
+    pub fn restore_all(&mut self, presets: impl IntoIterator<Item = ExportPreset>) -> Vec<String> {
+        let mut taken = TakenNames::default();
+        presets.into_iter().filter_map(|preset| self.restore(preset, &mut taken).err()).collect()
     }
 
     /// The first available name, adding a numbered suffix and shortening the base to fit.
@@ -101,7 +114,8 @@ impl UserPresets {
         // File keys also cover case-insensitive name matches
         let file_keys: HashSet<_> = self.list.iter().enumerate().filter(|(index, _)| Some(*index) != skip).map(|(_, preset)| file_key(&preset.name)).collect();
 
-        (1..=MAX_USER_PRESETS + 1)
+        // Each number gives another name, and only the user's and the built-in presets block one, so the search ends
+        (1..=usize::MAX)
             .map(|number| {
                 let suffix = if number == 1 { String::new() } else { format!(" {number}") };
                 let base: String = name.chars().take(MAX_PRESET_NAME.saturating_sub(suffix.len())).collect();
@@ -112,7 +126,7 @@ impl UserPresets {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn file(&self, name: &str) -> Option<std::path::PathBuf> {
-        self.dir.as_ref().map(|d| d.join(format!("{}.json", sanitize_file_stem(name.trim()))))
+        self.dir.as_ref().map(|d| d.join(format!("{}.json", sanitize_library_stem(name.trim()))))
     }
 
     /// Mirror a saved preset to the library folder; `replaced` is the name it had before.
@@ -175,8 +189,9 @@ impl Session {
             .unwrap_or_default();
         files.sort();
         let mut lib = UserPresets { list: Vec::new(), dir: Some(dir) };
-        for path in files.into_iter().take(MAX_USER_PRESETS) {
-            if let Err(error) = texturecraft_formats::load_preset(&path).map_err(|error| error.to_string()).and_then(|preset| lib.restore(preset)) {
+        let mut taken = TakenNames::default();
+        for path in files {
+            if let Err(error) = texturecraft_formats::load_preset(&path).map_err(|error| error.to_string()).and_then(|preset| lib.restore(preset, &mut taken)) {
                 warnings.push(format!("{}: {error}", path.display()));
             }
         }
@@ -234,10 +249,6 @@ fn save(session: &mut Session, params: &Value) -> Result<Value> {
 
     if !unique && library.taken(&preset.name, target_index) {
         return Err(bad(CMD, format!("an export preset named \"{}\" exists already (built-in presets are read-only)", preset.name)));
-    }
-
-    if target_index.is_none() && library.list.len() >= MAX_USER_PRESETS {
-        return Err(bad(CMD, format!("at most {MAX_USER_PRESETS} user export presets")));
     }
 
     if unique {
@@ -364,31 +375,37 @@ mod tests {
     }
 
     #[test]
-    fn unique_save_at_capacity_requires_an_explicit_rename() {
+    fn a_unique_save_finds_a_free_number_past_many_taken_names() {
+        const SAVED_PRESETS: usize = 20;
+
         let mut session = Session::closed().unwrap();
 
         // At the name length limit, adding the first suffix can reproduce the requested name
-        for number in 2..=MAX_USER_PRESETS + 1 {
+        for number in 2..=SAVED_PRESETS + 1 {
             let suffix = format!(" {number}");
             let name = format!("{}{suffix}", "x".repeat(MAX_PRESET_NAME - suffix.len()));
             run(&mut session, "export.preset.save", json!({"preset": preset(&name)})).unwrap();
         }
-
         let first_name = session.export_presets.list[0].name.clone();
         let original = run(&mut session, "export.preset.get", json!({"name": first_name})).unwrap();
-        let mut replacement = original.clone();
-        replacement["maps"][0]["bit_depth"] = json!(16);
+        let mut copy = original.clone();
+        copy["maps"][0]["bit_depth"] = json!(16);
 
-        let result = run(&mut session, "export.preset.save", json!({"preset": replacement, "unique": true}));
+        let saved = run(&mut session, "export.preset.save", json!({"preset": copy, "unique": true})).unwrap();
 
-        assert_eq!(run(&mut session, "export.preset.get", json!({"name": first_name})).unwrap(), original);
-        assert!(result.is_err());
+        assert_eq!(run(&mut session, "export.preset.get", json!({"name": first_name})).unwrap(), original, "the taken name keeps its preset");
+        assert!(saved["name"].as_str().unwrap().ends_with(&format!(" {}", SAVED_PRESETS + 2)));
+    }
 
-        replacement["name"] = json!("Renamed");
-        run(&mut session, "export.preset.save", json!({"preset": replacement, "unique": true, "rename": first_name})).unwrap();
+    #[test]
+    fn a_copy_of_a_built_in_preset_saves_into_an_empty_library() {
+        let mut session = Session::closed().unwrap();
+        let built_in = texturecraft_formats::builtin_presets().remove(0);
+        let copy = serde_json::to_value(&built_in).unwrap();
 
-        assert_eq!(run(&mut session, "export.preset.get", json!({"name": "Renamed"})).unwrap(), replacement);
-        assert!(run(&mut session, "export.preset.get", json!({"name": first_name})).is_err());
+        let saved = run(&mut session, "export.preset.save", json!({"preset": copy, "unique": true})).unwrap();
+
+        assert_ne!(saved["name"], json!(built_in.name), "the copy takes a numbered name");
     }
 
     #[test]
@@ -463,7 +480,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let name = "Roblox SurfaceAppearance (separate maps)";
         let custom = preset(name);
-        std::fs::write(dir.path().join(format!("{}.json", sanitize_file_stem(name))), custom.to_string()).unwrap();
+        std::fs::write(dir.path().join(format!("{}.json", sanitize_library_stem(name))), custom.to_string()).unwrap();
         let mut s = session();
         assert_eq!(run(&mut s, "export.preset.get", json!({"name": name})).unwrap()["maps"].as_array().unwrap().len(), 4);
 

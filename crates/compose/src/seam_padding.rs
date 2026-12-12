@@ -8,8 +8,21 @@ use texturecraft_texel::dilate::{DilationMap, NONE};
 use crate::SeamPaddingInput;
 use crate::texel_edge::TexelEdge;
 
-/// Farthest a padding texel reaches across a seam, in texels; farther ones keep their nearest covered texel
+/// Farthest a padding texel reaches across a seam, in texels, in a texture of [`SEAM_REACH_BASE_SIDE`] texels or less
+/// Farther ones keep their nearest covered texel
 pub const SEAM_REACH: u32 = 32;
+
+/// Side (texels) up to which the reach stays [`SEAM_REACH`]; a larger texture reaches proportionally farther
+pub const SEAM_REACH_BASE_SIDE: u32 = 2048;
+
+/// The farthest a padding texel reaches across a seam in a `size` texture set cut into `block` tiles (0 = the whole side), in texels
+/// The reach grows with the tile side, so a seam stays covered at any resolution
+pub fn seam_reach(size: (u32, u32), block: (u32, u32)) -> u32 {
+    let side = [(block.0, size.0), (block.1, size.1)].into_iter().map(|(tile, whole)| if tile == 0 { whole } else { tile }).max().unwrap_or(0);
+    let scaled = u64::from(SEAM_REACH) * u64::from(side) / u64::from(SEAM_REACH_BASE_SIDE);
+
+    u32::try_from(scaled).unwrap_or(u32::MAX).max(SEAM_REACH)
+}
 
 /// The padding texels of `flat` just outside a seam, each with the texel as far inside the seam's other side: (texel, source) indices sorted by texel
 pub(crate) fn cross_seams(flat: &DilationMap, reach: u32, block: (u32, u32), input: &SeamPaddingInput<'_>) -> Vec<(u32, u32)> {

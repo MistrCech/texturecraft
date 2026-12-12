@@ -35,6 +35,7 @@ impl SplitLayout {
         if !value(size).is_finite() || !delta.is_finite() || !valid_nonnegative(minimum) || self.available <= 0.0 {
             return None;
         }
+
         let available = f64::from(self.available);
         let first = clamp_first(f64::from(self.first_size) + f64::from(delta), available, minimum);
         Some(match size {
@@ -60,6 +61,7 @@ pub(crate) fn split_rect(rect: Rect, axis: Axis, size: SplitSize, gap: f32, mini
     if !valid_rect(rect) || !valid_nonnegative(gap) || !valid_nonnegative(minimum) || !value(size).is_finite() {
         return None;
     }
+
     let total = if axis == Axis::X { rect.width() } else { rect.height() };
     let gap = gap.min(total);
     let available = total - gap;

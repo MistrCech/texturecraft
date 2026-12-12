@@ -138,6 +138,9 @@ pub struct Layer {
     /// Set when the layer's content must not change (see [`Lock`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<Lock>,
+    /// The folder (instance) a Flatten made this fill layer of, so a later Flatten all instances leaves that one alone
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flattened_from: Option<LayerId>,
 }
 
 /// Mask with height: partial mask values follow the layer's own height, so a transition
@@ -230,6 +233,7 @@ impl Layer {
             height_mask: HeightMask::default(),
             geometry_mask: None,
             lock: None,
+            flattened_from: None,
         }
     }
 
@@ -733,6 +737,15 @@ pub enum Source {
         #[serde(default)]
         normal_format: crate::NormalFormat,
     },
+    /// One image resource per UV tile of a UV-tiled texture set, by UDIM number (a MaterialX
+    /// `<UDIM>` file): a texel reads the image of its own tile. A tile without an image covers
+    /// nothing, so its texels keep the layers below in that channel, and a set without UV tiles
+    /// reads the lowest tile. `normal_format` is as for `Image`.
+    ImageTiles {
+        tiles: BTreeMap<u32, String>,
+        #[serde(default)]
+        normal_format: crate::NormalFormat,
+    },
     /// The stack value recorded by an anchor point effect (`anchor` is the effect id) for
     /// `channel`; colors read as gray where a scalar is needed. On a color channel a `ramp` with
     /// stops recolors the value by its lightness (a gradient map).
@@ -760,6 +773,7 @@ impl Source {
     pub fn images(&self) -> Vec<&str> {
         match self {
             Source::Image { name, .. } => vec![name.as_str()],
+            Source::ImageTiles { tiles, .. } => tiles.values().map(String::as_str).collect(),
             Source::Procedural { pattern, .. } => pattern.tile.iter().flat_map(|tile| tile.images()).collect(),
             Source::Graph(graph) => graph
                 .graphs()
@@ -778,6 +792,7 @@ impl Source {
     pub fn images_mut(&mut self) -> Vec<&mut String> {
         match self {
             Source::Image { name, .. } => vec![name],
+            Source::ImageTiles { tiles, .. } => tiles.values_mut().collect(),
             Source::Procedural { pattern, .. } => pattern.tile.iter_mut().flat_map(|tile| tile.images_mut()).collect(),
             Source::Graph(graph) => graph.images_mut(),
             Source::Uniform(_) | Source::Anchor { .. } => Vec::new(),
@@ -2967,6 +2982,28 @@ mod tests {
             assert!(source.ramp().is_empty());
         }
         assert!(Source::Uniform([0.5; 3]).ramp().is_empty());
+    }
+
+    #[test]
+    fn per_tile_images_save_load_and_count_as_image_reads() {
+        let tiles = BTreeMap::from([(1001, "a.png".to_owned()), (1002, "b.png".to_owned())]);
+        let mut source = Source::ImageTiles { tiles, normal_format: Default::default() };
+
+        let saved = serde_json::to_value(&source).unwrap();
+
+        assert_eq!(serde_json::from_value::<Source>(saved).unwrap(), source);
+
+        // A save without a normal format reads as the default one
+        let minimal = serde_json::json!({"ImageTiles": {"tiles": {"1001": "a.png", "1002": "b.png"}}});
+
+        assert_eq!(serde_json::from_value::<Source>(minimal).unwrap(), source);
+        assert_eq!(source.images(), ["a.png", "b.png"], "every tile's resource is read, so none counts as unused");
+
+        for name in source.images_mut() {
+            name.insert_str(0, "renamed_");
+        }
+
+        assert_eq!(source.images(), ["renamed_a.png", "renamed_b.png"], "a rename reaches every tile");
     }
 
     #[test]

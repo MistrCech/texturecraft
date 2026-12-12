@@ -44,7 +44,7 @@ impl MapThumbnails {
             return Some(texture.clone());
         }
 
-        let rgba = texturecraft_render::mesh_maps::mesh_map_rgba(baked, map, THUMBNAIL_PIXELS, cache.size, &cache.composite.block_scales);
+        let rgba = texturecraft_render::mesh_maps::mesh_map_rgba(baked, map, (THUMBNAIL_PIXELS, THUMBNAIL_PIXELS), cache.size, &cache.composite.block_scales);
         let side = THUMBNAIL_PIXELS as usize;
         let image = ColorImage::from_rgba_unmultiplied([side, side], &rgba);
         let texture = context.load_texture(format!("bake_map_{texture_set}_{}", map.id()), image, TextureOptions::LINEAR);

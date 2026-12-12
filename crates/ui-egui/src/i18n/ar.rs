@@ -584,7 +584,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Parallax occlusion (height channel)", "إزاحة المنظور (قناة الارتفاع)"),
     ("Partial mask values follow the layer's height: high parts show first", "قيم القناع الجزئية تتبع ارتفاع الطبقة: تظهر الأجزاء المرتفعة أولاً"),
     ("Passthrough", "تمرير مباشر (Passthrough)"),
-    ("Paste as instance", "لصق كنسخة مرتبطة (Instance)"),
+    ("Paste layer as instance", "لصق كنسخة مرتبطة (Instance)"),
     ("Paste effect", "لصق التأثير"),
     ("Paste layer(s)", "لصق الطبقة (الطبقات)"),
     ("Path", "مسار"),

@@ -551,7 +551,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Parallax occlusion (height channel)", "视差遮蔽（高度通道）"),
     ("Partial mask values follow the layer's height: high parts show first", "部分遮罩值跟随图层高度：较高部分先显示"),
     ("Passthrough", "穿透"),
-    ("Paste as instance", "粘贴为实例"),
+    ("Paste layer as instance", "粘贴为实例"),
     ("Paste effect", "粘贴效果"),
     ("Paste layer(s)", "粘贴图层"),
     ("Path", "路径"),

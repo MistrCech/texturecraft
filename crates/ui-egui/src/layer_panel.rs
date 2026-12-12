@@ -7,8 +7,9 @@ use std::time::Duration;
 use egui::{Context, TextureHandle, TextureId, TextureOptions};
 use texturecraft_engine::Session;
 use texturecraft_engine::compose::ThumbTarget;
+use texturecraft_engine::compose::cache_budget::LedgerShare;
 use texturecraft_engine::core::LayerId;
-use texturecraft_engine::thumbs::{CACHE_ENTRIES, ThumbService};
+use texturecraft_engine::thumbs::ThumbService;
 
 use crate::TextureCraftApp;
 
@@ -40,6 +41,8 @@ pub(crate) fn effect_row_height(size: f32) -> f32 {
 pub struct LayerPanel {
     service: ThumbService,
     textures: HashMap<ThumbTarget, (u64, TextureHandle, u64)>,
+    /// The textures' bytes in the cache ledger, which drops those not drawn this frame when memory gets tight
+    texture_bytes: LedgerShare,
     frame: u64,
     /// Whether this frame's pictures are begun and not yet finished by [`LayerPanel::end`]
     pictures_begun: bool,
@@ -56,6 +59,11 @@ const POLL_INTERVAL_MS: u64 = 40;
 impl LayerPanel {
     pub(crate) fn toggle_effects(&mut self, stack: Option<(LayerId, bool)>) {
         self.expanded_effects = stack.filter(|stack| Some(*stack) != self.expanded_effects);
+    }
+
+    /// While the user paints, drags or has just given input, no picture starts
+    pub(crate) fn set_user_active(&mut self, active: bool) {
+        self.service.set_user_active(active);
     }
 
     /// Start drawing the panel for this frame.
@@ -77,6 +85,7 @@ impl LayerPanel {
         if !self.pictures_begun {
             self.pictures_begun = true;
             self.frame += 1;
+            self.service.set_composite_device(crate::preview_device::current());
             self.service.begin_frame(session, now);
         }
     }
@@ -92,32 +101,64 @@ impl LayerPanel {
         let view = self.service.get(session, target);
         let image = view.image?;
         let frame = self.frame;
-        if let Some((version, tex, used)) = self.textures.get_mut(&target)
-            && *version == view.version
-        {
-            *used = frame;
-            return Some(tex.id());
+        let size = [image.width as usize, image.height as usize];
+        if let Some((version, tex, used)) = self.textures.get_mut(&target) {
+            if *version == view.version {
+                *used = frame;
+                return Some(tex.id());
+            }
+
+            if tex.size() == size {
+                let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba);
+                tex.set_partial([0, 0], pixels, TextureOptions::LINEAR);
+                *version = view.version;
+                *used = frame;
+                return Some(tex.id());
+            }
         }
-        let pixels = egui::ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &image.rgba);
+
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba);
         let tex = ctx.load_texture("layer-thumb", pixels, TextureOptions::LINEAR);
         let id = tex.id();
         self.textures.insert(target, (view.version, tex, frame));
+
         Some(id)
     }
 
     /// Finish the frame once everything shown has asked for its pictures: collect them, start the missing ones and ask for another frame while work is outstanding
     pub(crate) fn end(&mut self, ctx: &Context, session: &Session) {
         if !std::mem::take(&mut self.pictures_begun) {
+            // Hidden, the panel still gives back what the ledger evicted
+            self.count_textures();
             return;
         }
 
         if self.service.poll(session) {
             ctx.request_repaint_after(Duration::from_millis(POLL_INTERVAL_MS));
         }
-        if self.textures.len() > CACHE_ENTRIES * 2 {
+
+        for error in self.service.take_errors() {
+            crate::preview_device::show_error(error);
+        }
+
+        // Textures of rows no longer drawn go once they outnumber the service's pictures
+        if self.textures.len() > 2 * self.service.cached().max(1) {
             let frame = self.frame;
             self.textures.retain(|_, (_, _, used)| *used + 1 >= frame);
         }
+
+        self.count_textures();
+    }
+
+    /// Count the textures in the cache ledger; when memory gets tight, only those drawn in the last frame stay
+    fn count_textures(&mut self) {
+        if self.texture_bytes.evicted() {
+            let frame = self.frame;
+            self.textures.retain(|_, (_, _, used)| *used == frame);
+        }
+        let bytes =
+            self.textures.values().map(|(_, texture, _)| texture.size().iter().product::<usize>().saturating_mul(4)).fold(0usize, usize::saturating_add);
+        self.texture_bytes.set_bytes(bytes);
     }
 
     /// The service, for tests.
@@ -180,13 +221,15 @@ mod tests {
         // Outside pictures begin frames even when the Layers panel never does
         let missing = ThumbTarget::Content { layer: LayerId(u64::MAX), channel: Channel::BaseColor };
         panel.texture_outside(&context, &session, missing);
-        for index in 0..CACHE_ENTRIES * 2 + 1 {
+        let many = 2 * panel.service().cached().max(1) + 1;
+        for index in 0..many {
             let target = ThumbTarget::Content { layer: LayerId(index as u64), channel: Channel::BaseColor };
             let image = egui::ColorImage::filled([64, 64], egui::Color32::WHITE);
             let texture = context.load_texture("layer-thumb", image, TextureOptions::LINEAR);
             panel.textures.insert(target, (1, texture, panel.frame));
         }
-        assert_eq!(context.tex_manager().read().num_allocated(), initial_textures + CACHE_ENTRIES * 2 + 1);
+
+        assert_eq!(context.tex_manager().read().num_allocated(), initial_textures + many);
         panel.end(&context, &session);
 
         for _ in 0..2 {
@@ -199,6 +242,35 @@ mod tests {
     }
 
     #[test]
+    fn textures_count_in_the_cache_ledger_and_go_when_it_evicts_them() {
+        use texturecraft_engine::compose::cache_budget::{CacheLedger, Memory};
+
+        let session = Session::new_project("thumb", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let context = Context::default();
+        let ledger = CacheLedger::new(Box::new(|| Memory { total: 0, available: 0 }));
+        ledger.set_limits(Some(1), 50);
+        let mut panel = LayerPanel { texture_bytes: LedgerShare::in_ledger(ledger.clone()), ..LayerPanel::default() };
+        panel.begin(&session, 0.0);
+        let mut shown = None;
+        for index in 0..2 {
+            let target = ThumbTarget::Content { layer: LayerId(index), channel: Channel::BaseColor };
+            let texture = context.load_texture("layer-thumb", egui::ColorImage::filled([512, 512], egui::Color32::WHITE), TextureOptions::LINEAR);
+            shown = Some(texture.id());
+            panel.textures.insert(target, (1, texture, panel.frame));
+        }
+
+        // 2 MiB of textures against a 1 MB cap: the next frame keeps only what it draws
+        panel.end(&context, &session);
+
+        assert_eq!(ledger.held_bytes(), 2 << 20, "the textures count in the ledger");
+        panel.begin(&session, 1.0);
+        panel.textures.values_mut().find(|(_, texture, _)| Some(texture.id()) == shown).unwrap().2 = panel.frame;
+        panel.end(&context, &session);
+
+        assert_eq!(panel.textures.len(), 1, "the texture not drawn went");
+    }
+
+    #[test]
     fn evicted_and_dropped_thumbnail_handles_release_textures() {
         let session = Session::new_project("thumb", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
         let context = Context::default();
@@ -208,7 +280,8 @@ mod tests {
         panel.begin(&session, 0.0);
 
         // Simulate scrolling through more textures than the UI cache retains
-        for index in 0..CACHE_ENTRIES * 2 + 1 {
+        let many = 2 * panel.service().cached().max(1) + 1;
+        for index in 0..many {
             let target = ThumbTarget::Content { layer: LayerId(index as u64), channel: Channel::BaseColor };
             let image = egui::ColorImage::filled([64, 64], egui::Color32::WHITE);
             let texture = context.load_texture("layer-thumb", image, TextureOptions::LINEAR);

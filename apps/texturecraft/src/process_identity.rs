@@ -30,6 +30,7 @@ pub fn initialize(nightly: bool, app_id: &str) -> Result<(), IdentityError> {
                     if actual != id {
                         return Err("the native Windows identity did not match the selected nightly channel".into());
                     }
+
                     Ok(())
                 }
                 #[cfg(not(windows))]

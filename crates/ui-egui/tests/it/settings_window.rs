@@ -98,7 +98,9 @@ fn the_general_page_starts_at_the_reference_defaults() {
     let scaling = h.get_by_role_and_label(Role::ComboBox, "Viewport Scaling");
     assert_eq!(scaling.value().as_deref(), Some("Auto"));
     assert!(!scaling.accesskit_node().is_disabled(), "Viewport Scaling can be opened");
-    assert_eq!(h.get_by_role_and_label(Role::SpinButton, "Local cache budget (in MB)").accesskit_node().numeric_value(), Some(4000.0));
+    let cache_budget = h.get_by_role_and_label(Role::SpinButton, "Local cache budget (in MB)");
+    assert_eq!(cache_budget.value().as_deref(), Some("Auto"), "the caches have no size of their own by default");
+    assert_eq!(cache_budget.accesskit_node().numeric_value(), Some(0.0));
     for label in ["Show keyboard helper", "Show world axes", "Save preprocessed scene files", "Enable live preview baking process"] {
         assert!(toggled(&h, label), "{label} is ticked");
         assert!(!h.get_by_label(label).accesskit_node().is_disabled(), "{label} can be changed");
@@ -117,6 +119,48 @@ fn the_general_page_starts_at_the_reference_defaults() {
     let prefs = Prefs::default();
     assert_eq!(prefs.language, texturecraft_ui_egui::i18n::SYSTEM_LANGUAGE, "the default follows the system language");
     assert_eq!((prefs.rotation_speed, prefs.zoom_speed, prefs.wheel_speed), (2.0, 1.0, 1.0));
+}
+
+#[test]
+fn gpu_budget_can_be_set_and_restored_to_auto_by_keyboard() {
+    let mut harness = harness(Session::closed().unwrap());
+    open_settings(&mut harness);
+    let label = "Auto GPU memory budget";
+    let toggle = harness.get_by_role_and_label(Role::CheckBox, label);
+    assert_eq!(toggle.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    toggle.scroll_to_me();
+    harness.run_steps(3);
+    harness.get_by_role_and_label(Role::CheckBox, label).focus();
+    harness.run_steps(2);
+
+    harness.key_press(egui::Key::Space);
+    harness.run_steps(3);
+    let input = harness.get_by_role_and_label(Role::SpinButton, "GPU memory budget");
+    assert!(!input.accesskit_node().is_disabled());
+    input.set_value_accesskit(256.0);
+    harness.run_steps(3);
+
+    assert_eq!(harness.state().ui.windows.settings_draft.as_ref().unwrap().prefs.gpu_memory_budget_mb, 256);
+    harness.get_by_role_and_label(Role::CheckBox, label).focus();
+    harness.run_steps(2);
+    harness.key_press(egui::Key::Space);
+    harness.run_steps(3);
+
+    assert_eq!(harness.state().ui.windows.settings_draft.as_ref().unwrap().prefs.gpu_memory_budget_mb, 0);
+    assert!(harness.query_by_role_and_label(Role::SpinButton, "GPU memory budget").is_none());
+}
+
+#[test]
+fn plus_leaves_a_saved_auto_cache_budget_for_a_cap() {
+    let mut h = harness(texturecraft_engine::sample_session(128, 32).unwrap());
+    open_settings(&mut h);
+    h.state_mut().ui.windows.settings_draft.as_mut().unwrap().prefs.cache_budget_mib = Some(0);
+    h.run_steps(3);
+
+    click(&mut h, "+, Larger cache budget");
+
+    let cap = h.state().ui.windows.settings_draft.as_ref().unwrap().prefs.cache_budget_mib;
+    assert!(cap.is_some_and(|mib| mib > 0), "a saved 0 is Auto, and + starts a cap from it: {cap:?}");
 }
 
 #[test]
@@ -173,18 +217,18 @@ fn the_resource_sliders_step_by_one_and_follow_the_arrow_keys() {
     assert_eq!(threads.min_numeric_value(), Some(1.0));
     let reserved = h.get_by_role_and_label(Role::Slider, "Cores kept for the UI").accesskit_node();
     assert_eq!((reserved.min_numeric_value(), reserved.max_numeric_value()), (Some(0.0), Some(cores)));
-    let ram = h.get_by_role_and_label(Role::Slider, "Max RAM while saving").accesskit_node();
+    let ram = h.get_by_role_and_label(Role::Slider, "Max RAM for file work").accesskit_node();
     assert_eq!((ram.min_numeric_value(), ram.max_numeric_value()), (Some(0.0), Some(100.0)));
-    for label in ["Max CPU threads for work", "Cores kept for the UI", "Max RAM while saving"] {
+    for label in ["Max CPU threads for work", "Cores kept for the UI", "Max RAM for file work"] {
         assert_eq!(h.get_by_role_and_label(Role::Slider, label).accesskit_node().numeric_value_step(), Some(1.0), "{label} moves in steps of 1");
     }
     assert_eq!(h.query_all_by_label(&format!("{cores} cores in total")).count(), 2, "both core sliders name the total");
 
     let ram_percent = |h: &Harness<'_, TextureCraftApp>| h.state().ui.windows.settings_draft.as_ref().unwrap().prefs.save_ram_percent;
     let before = ram_percent(&h);
-    h.get_by_role_and_label(Role::Slider, "Max RAM while saving").scroll_to_me();
+    h.get_by_role_and_label(Role::Slider, "Max RAM for file work").scroll_to_me();
     h.run_steps(3);
-    h.get_by_role_and_label(Role::Slider, "Max RAM while saving").focus();
+    h.get_by_role_and_label(Role::Slider, "Max RAM for file work").focus();
     h.run_steps(2);
 
     press_key(&mut h, Key::ArrowRight);
@@ -268,8 +312,8 @@ fn a_control_the_app_lacks_is_disabled_and_says_so_on_hover() {
         h.run_steps(6);
         assert!(h.query_by_label(NOT_AVAILABLE).is_some(), "hovering {label} says it is not available yet");
     }
-    for step in ["−", "+"] {
-        assert!(h.query_all_by_label(step).any(|node| node.accesskit_node().is_disabled()), "the cache budget's {step} is disabled");
+    for step in ["−, Smaller cache budget", "+, Larger cache budget"] {
+        assert!(h.query_all_by_label(step).any(|node| !node.accesskit_node().is_disabled()), "the cache budget's {step} can be used");
     }
     for label in ["Rotation speed", "Zoom speed", "Wheel speed"] {
         assert!(h.query_by_label(label).is_some(), "{label} is shown");

@@ -160,3 +160,27 @@ fn a_command_without_a_default_key_runs_from_the_key_it_is_bound_to() {
     h.run_steps(2);
     assert_eq!(h.state().session.doc.project.layers.len(), before + 1, "F7 added a fill layer");
 }
+
+#[test]
+fn ctrl_shift_v_pastes_the_copied_layer_as_an_instance_only_when_one_is_copied() {
+    let mut h = harness();
+    let paste_instance = Modifiers::COMMAND | Modifiers::SHIFT;
+    let layers_before = h.state().session.doc.project.layers.len();
+
+    h.event(press(Key::V, paste_instance, false));
+    h.run_steps(2);
+
+    assert_eq!(h.state().session.doc.project.layers.len(), layers_before, "nothing is copied, so the key does nothing");
+
+    texturecraft_engine::execute(&mut h.state_mut().session, "layer.copy", &serde_json::Value::Null).unwrap();
+    h.run_steps(2);
+    h.event(press(Key::V, paste_instance, false));
+    h.run_steps(2);
+
+    let session = &h.state().session;
+    assert_eq!(session.doc.project.layers.len(), layers_before + 1);
+    assert!(
+        session.selected_layer().is_some_and(|layer| session.doc.project.layer(layer).is_ok_and(|layer| layer.instance_source().is_some())),
+        "the new layer is an instance"
+    );
+}

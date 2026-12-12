@@ -8,6 +8,7 @@ use texturecraft_geom::{Bvh, Mesh};
 
 /// A self-contained bake task that can run on another thread
 pub struct BakeTask {
+    pub(super) mesh_id: u64,
     pub low_base_color: super::MaterialColors,
     pub ts: usize,
     pub mesh: Arc<Mesh>,
@@ -45,11 +46,16 @@ impl BakeTask {
         let maps = self.maps();
         let total = maps.len();
         let mut combined: Option<StreamedBake> = None;
+        let mut ray_routes = Vec::new();
 
         let mut passes = BakePasses::new(self.request());
         let previous = self.previous_floats();
-        for (index, map) in maps.iter().copied().enumerate() {
-            let mut output = passes.bake_map_in(map, progress, &self.excluded_tiles, self.region(&previous), self.tracer.as_deref()).map_err(bake_error)?;
+        let outputs = passes.maps_in(progress, &self.excluded_tiles, self.region(&previous), self.tracer.as_deref()).map_err(bake_error)?;
+        for (index, (map, output)) in outputs.enumerate() {
+            let mut output = output.map_err(bake_error)?;
+            if output.tracer != "CPU" && !ray_routes.contains(&output.tracer) {
+                ray_routes.push(output.tracer.clone());
+            }
             super::preserve_tiles::restore(&mut output, &self.previous_maps, &self.excluded_tiles, self.tiles)?;
             let Some(data) = output.maps.remove(&map) else { continue };
             if combined.is_none() {
@@ -69,6 +75,8 @@ impl BakeTask {
                         output.maps.into_iter().map(|(map, pixels)| (map, Arc::new(texturecraft_compose::Texels::new(pixels)))).collect();
                     retained.insert(map, data);
                     combined = Some(StreamedBake {
+                        mesh_id: self.mesh_id,
+                        texture_set: self.ts,
                         resolution: output.resolution,
                         height: output.height,
                         maps: retained,
@@ -81,10 +89,17 @@ impl BakeTask {
         }
 
         match combined {
-            Some(output) => Ok(output),
+            Some(mut output) => {
+                if !ray_routes.is_empty() {
+                    output.tracer = ray_routes.join(", ");
+                }
+                Ok(output)
+            }
             None => {
                 let output = self.run(progress)?;
                 Ok(StreamedBake {
+                    mesh_id: self.mesh_id,
+                    texture_set: self.ts,
                     resolution: output.resolution,
                     height: output.height,
                     maps: output.maps.into_iter().map(|(map, pixels)| (map, Arc::new(texturecraft_compose::Texels::new(pixels)))).collect(),

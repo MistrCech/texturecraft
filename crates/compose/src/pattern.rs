@@ -674,6 +674,7 @@ pub fn decal_axes(d: &Decal) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
     if !d.size.iter().all(|v| v.is_finite() && *v > 0.0) {
         return None;
     }
+
     let n = Vec3::from(d.normal).try_normalize()?;
     let up0 = (Vec3::from(d.up) - n * n.dot(Vec3::from(d.up))).try_normalize().unwrap_or_else(|| n.any_orthonormal_vector());
     let right0 = up0.cross(n);

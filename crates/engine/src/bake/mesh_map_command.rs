@@ -101,6 +101,7 @@ fn chosen_tracer(installed: Option<&Arc<dyn Tracer>>, enabled: bool) -> Option<A
     if cfg!(coverage) {
         return None;
     }
+
     installed.filter(|_| enabled).cloned()
 }
 
@@ -191,6 +192,7 @@ impl Session {
         let sources = self.task_bake_sources(set, settings.maps.enabled());
 
         Ok(BakeTask {
+            mesh_id: self.mesh_id,
             low_base_color,
             ts: texture_set,
             mesh: self.bake_mesh(texture_set)?,
@@ -232,7 +234,17 @@ impl Session {
     /// The merged high polys texture set `texture_set` bakes from, unless it bakes from the low poly
     fn bake_high(&self, texture_set: usize) -> Result<Option<MergedHigh>> {
         let set = self.doc.project.texture_set(texture_set)?;
-        Ok(if set.bake.high_poly.use_low_as_high { None } else { self.doc.bake_meshes.merged.clone() })
+        if set.bake.high_poly.use_low_as_high {
+            return Ok(None);
+        }
+
+        // High polys that could not be merged must not quietly bake from the low poly
+        let meshes = &self.doc.bake_meshes;
+        if meshes.merged.is_none() && !meshes.high.is_empty() {
+            return Err(EngineError::Other("the high poly meshes together hold more vertices or indices than one mesh can address".into()));
+        }
+
+        Ok(meshes.merged.clone())
     }
 
     /// Texture set `texture_set`'s cage mesh when it bakes from a high poly with a Custom File cage
@@ -277,6 +289,10 @@ impl Session {
 
     /// Apply a streamed bake like [`Session::apply_bake`], keeping the buffers the preview that showed them shares
     pub fn apply_streamed_bake(&mut self, texture_set: usize, output: StreamedBake) -> Result<()> {
+        if self.mesh_id != output.mesh_id || texture_set != output.texture_set {
+            return Err(EngineError::Other("The bake belongs to another mesh or texture set.".into()));
+        }
+
         let tracer = output.tracer.clone();
         self.edit("Bake mesh maps", |session| {
             session.store_bake_maps(texture_set, output.resolution, output.height, output.maps, Some((&output.sources, output.painted_stroke)))
@@ -331,7 +347,7 @@ impl Session {
     pub fn add_high_poly_bytes(&mut self, file_name: &str, bytes: Vec<u8>) -> Result<String> {
         let file = texturecraft_formats::MeshFile { name: file_name.to_string(), bytes, warnings: Vec::new() };
         let load = HighPolyLoad::prepare(&self.doc.bake_meshes, file)?;
-        Ok(self.apply_high_poly_load(load))
+        self.apply_high_poly_load(load)
     }
 
     /// Remove high-definition mesh `index` as one undo step
@@ -342,7 +358,9 @@ impl Session {
 
         let before = self.doc.clone();
         let removed = self.doc.bake_meshes.high.remove(index);
-        self.doc.bake_meshes.rebuild();
+        if let Err(e) = self.doc.bake_meshes.rebuild() {
+            self.log.warn("Baker", e);
+        }
         self.push_history(REMOVE_HIGH_POLY_LABEL, before);
         Ok(removed)
     }
@@ -381,7 +399,7 @@ impl Session {
             name
         } else {
             let load = HighPolyLoad::prepare(&self.doc.bake_meshes, file)?;
-            self.apply_high_poly_load(load)
+            self.apply_high_poly_load(load)?
         };
         Ok(json!({ "name": name, "meshes": meshes_json(self) }))
     }
@@ -394,7 +412,9 @@ impl Session {
                 Err(e) => self.log.warn("Baker", format!("skipped high poly mesh: {e}")),
             }
         }
-        self.doc.bake_meshes.rebuild();
+        if let Err(e) = self.doc.bake_meshes.rebuild() {
+            self.log.warn("Baker", e);
+        }
         if let Some((name, bytes)) = cage {
             match self.cage_from_bytes(&name, bytes) {
                 Ok(cage) => self.doc.bake_meshes.cage = Some(cage),
@@ -451,7 +471,7 @@ fn high_remove(s: &mut Session, p: &Value) -> Result<Value> {
         if !s.doc.bake_meshes.high.is_empty() {
             let before = s.doc.clone();
             s.doc.bake_meshes.high.clear();
-            s.doc.bake_meshes.rebuild();
+            s.doc.bake_meshes.merged = None;
             s.push_history(REMOVE_HIGH_POLY_LABEL, before);
         }
         return Ok(meshes_json(s));
@@ -852,6 +872,11 @@ fn settings(session: &mut Session, params: &Value) -> Result<Value> {
 }
 
 fn bake_run(session: &mut Session, params: &Value) -> Result<Value> {
+    // The bake leaves the cores kept for the UI free
+    texturecraft_formats::file_work::run_file_work(|| bake_sets(session, params))
+}
+
+fn bake_sets(session: &mut Session, params: &Value) -> Result<Value> {
     let next: Vec<_> = updated_settings(session, params, "bake.run")?
         .into_iter()
         .filter(|(index, _)| session.doc.project.texture_sets.get(*index).is_some_and(|texture_set| texture_set.has_enabled_bake_tiles()))
@@ -877,6 +902,7 @@ fn bake_run(session: &mut Session, params: &Value) -> Result<Value> {
                 Ok(tracer) => tracers.push(tracer),
                 Err(error) => {
                     session.bake_log.set_failed(index, &error.to_string());
+
                     // The edit rolls back the sets baked before this one too
                     session.bake_log.discard();
                     return Err(error);
@@ -889,6 +915,7 @@ fn bake_run(session: &mut Session, params: &Value) -> Result<Value> {
         session.log.info("Baker", format!("Baked texture set {index} ({tracer})"));
     }
     session.update();
+
     Ok(json!({ "baked": sets, "tracer": tracers }))
 }
 

@@ -470,44 +470,49 @@ fn bench_8k_resize() {
 #[ignore]
 fn bench_layer_thumbs_4k() {
     use texturecraft_engine::compose::ThumbTarget;
-    use texturecraft_engine::core::Channel;
     use texturecraft_engine::thumbs::{GbufCache, ThumbSnapshot};
-    let s = stack(4096);
-    let ts = s.ts();
-    let mut gbufs = GbufCache::default();
-    let t = Instant::now();
-    let snap = ThumbSnapshot::new(&s, ts, &mut gbufs).unwrap();
-    let first = t.elapsed();
-    let t = Instant::now();
-    let _again = ThumbSnapshot::new(&s, ts, &mut gbufs).unwrap();
-    let cached = t.elapsed();
-    let p = &s.doc.project;
+
+    let session = stack(4096);
+    let texture_set = session.ts();
+    let mut surface_cache = GbufCache::default();
+    let started = Instant::now();
+    let snapshot = ThumbSnapshot::new(&session, texture_set, &mut surface_cache, None).unwrap();
+    let cold = started.elapsed();
+
+    let started = Instant::now();
+    let _warm_snapshot = ThumbSnapshot::new(&session, texture_set, &mut surface_cache, None).unwrap();
+    let warm = started.elapsed();
+
+    let layers = &session.doc.project.layers;
     let mut targets = Vec::new();
-    for l in p.layers.values() {
-        targets.push(("content", ThumbTarget::Content { layer: l.id, channel: Channel::BaseColor }));
-        if l.mask.is_some() {
-            targets.push(("mask", ThumbTarget::Mask { layer: l.id }));
+    for layer in layers.values() {
+        targets.push(("content", ThumbTarget::Content { layer: layer.id, channel: Channel::BaseColor }));
+        if layer.mask.is_some() {
+            targets.push(("mask", ThumbTarget::Mask { layer: layer.id }));
         }
-        for e in l.mask.iter().flat_map(|m| m.effects.iter()).chain(l.content_effects.iter()) {
-            targets.push(("stage", ThumbTarget::Stage { effect: e.id, channel: Channel::BaseColor }));
+        for effect in layer.mask.iter().flat_map(|mask| &mask.effects).chain(&layer.content_effects) {
+            targets.push(("stage", ThumbTarget::Stage { effect: effect.id, channel: Channel::BaseColor }));
         }
     }
-    let mut per: std::collections::BTreeMap<&str, (Duration, usize, Duration)> = Default::default();
-    let all = Instant::now();
+
+    let mut timings: std::collections::BTreeMap<&str, (Duration, usize, Duration)> = Default::default();
+    let all_started = Instant::now();
     for (kind, target) in &targets {
-        let t = Instant::now();
-        let _ = snap.render(*target);
-        let d = t.elapsed();
-        let e = per.entry(kind).or_default();
-        e.0 += d;
-        e.1 += 1;
-        e.2 = e.2.max(d);
+        let started = Instant::now();
+        let _ = snapshot.render(*target);
+        let elapsed = started.elapsed();
+
+        let (sum, count, longest) = timings.entry(kind).or_default();
+        *sum += elapsed;
+        *count += 1;
+        *longest = (*longest).max(elapsed);
     }
-    let total = all.elapsed();
-    eprintln!("layer thumbnails, 4096 set, {} layers, 64 px:", p.layers.len());
-    eprintln!("  snapshot: {:.2} ms first (with the 64 px G-buffer), {:.2} ms after", first.as_secs_f64() * 1e3, cached.as_secs_f64() * 1e3);
-    for (kind, (sum, n, max)) in per {
-        eprintln!("  {kind:8} {n:3} × avg {:.2} ms, max {:.2} ms", sum.as_secs_f64() * 1e3 / n as f64, max.as_secs_f64() * 1e3);
+    let total = all_started.elapsed();
+
+    eprintln!("layer thumbnails, 4096 set, {} layers, 64 px:", layers.len());
+    eprintln!("  snapshot: {:.2} ms first (with the 64 px G-buffer), {:.2} ms after", cold.as_secs_f64() * 1e3, warm.as_secs_f64() * 1e3);
+    for (kind, (sum, count, longest)) in timings {
+        eprintln!("  {kind:8} {count:3} × avg {:.2} ms, max {:.2} ms", sum.as_secs_f64() * 1e3 / count as f64, longest.as_secs_f64() * 1e3);
     }
     eprintln!("  every target once: {:.1} ms ({} pictures)", total.as_secs_f64() * 1e3, targets.len());
 }

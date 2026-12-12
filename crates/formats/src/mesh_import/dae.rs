@@ -8,18 +8,10 @@ use crate::{FormatError, Result, malformed};
 const KIND: &str = "COLLADA";
 
 fn limits() -> craft_mesh::Limits {
-    craft_mesh::Limits {
-        max_vertices: super::MAX_VERTICES,
-        max_triangles: texturecraft_geom::MAX_TRIANGLES,
-        max_face_corners: super::MAX_VERTICES,
-        max_meshes: super::MAX_VERTICES,
-        max_parts: super::MAX_VERTICES,
-        max_materials: super::MAX_VERTICES,
-        max_nodes: 1_000_000,
-        max_depth: 256,
-        max_data_bytes: super::MAX_MESH_FILE_BYTES as usize,
-        max_extras: super::MAX_CAMERAS,
-    }
+    const MAX_NODE_VISITS: usize = 1_000_000;
+    const MAX_HIERARCHY_DEPTH: usize = 256;
+
+    craft_mesh::Limits { max_nodes: MAX_NODE_VISITS, max_depth: MAX_HIERARCHY_DEPTH, ..super::mesh_reader_limits() }
 }
 
 fn convert(e: craft_mesh::Error) -> FormatError {
@@ -35,8 +27,8 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
 }
 
 fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
-    let lim = limits();
-    let cameras_doc = craft_mesh::dae::read_document_with_cameras(bytes, &lim).map_err(convert)?;
+    let limits = limits();
+    let cameras_doc = craft_mesh::dae::read_document_with_cameras(bytes, &limits).map_err(convert)?;
     let doc = cameras_doc.document();
     let to_mat = |m: craft_mesh::Mat4| Mat4::from_cols_array(&m.map(|v| v as f32));
     let global = to_mat(doc.global_transform());
@@ -51,16 +43,14 @@ fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
     let mut visits = 0usize;
     while let Some((id, parent, depth)) = stack.pop() {
         visits += 1;
-        if visits > lim.max_nodes || depth > lim.max_depth {
+        if visits > limits.max_nodes || depth > limits.max_depth {
             return Err(FormatError::TooLarge("the COLLADA node hierarchy is too large, too deep or cyclic".into()));
         }
+
         let node = scene.nodes.get(id).ok_or_else(|| malformed(KIND, "node index out of range"))?;
         let world = parent * to_mat(node.transform);
 
         for cam in cameras_doc.cameras_for_node(id) {
-            if cameras.len() >= super::MAX_CAMERAS {
-                break;
-            }
             let (fov, ortho) = match cam.projection {
                 craft_mesh::Projection::Perspective { yfov, .. } => (yfov.to_degrees() as f32, None),
                 craft_mesh::Projection::Orthographic { ymag, .. } => (40.0, Some(ymag as f32)),
@@ -75,7 +65,7 @@ fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
             sink.part = node.name.clone();
             let uvs = mesh.uv_sets.first();
             for part in &mesh.parts {
-                // An explicit empty name is a binding; only an absent material uses the default.
+                // An explicit empty name is a binding; only an absent material uses the default
                 let material = part.material.and_then(|m| scene.materials.get(m)).map_or("Default", |m| m.name.as_str());
                 for face in part.faces() {
                     let mut corners = Vec::with_capacity(face.len());
@@ -104,5 +94,6 @@ fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
 
     let mut raw = sink.finish();
     raw.cameras = cameras;
+
     Ok(raw)
 }

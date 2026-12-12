@@ -108,6 +108,10 @@ fn version_two_requires_republishing_before_install() {
 
 #[test]
 fn imports_as_a_linked_fill_with_its_maps() {
+    if run_in_private_process() {
+        return;
+    }
+
     let mut s = session();
     let id = install(&mut s);
     assert_eq!(s.selected_layer(), Some(id));

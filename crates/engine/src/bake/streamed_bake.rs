@@ -7,6 +7,8 @@ use texturecraft_core::{BakeSource, BakedMap};
 /// so the preview and the document hold one buffer per map, never two
 #[derive(Clone, Debug)]
 pub struct StreamedBake {
+    pub(super) mesh_id: u64,
+    pub(super) texture_set: usize,
     pub resolution: u32,
     pub height: u32,
     pub maps: BTreeMap<BakedMap, Arc<texturecraft_compose::Texels>>,

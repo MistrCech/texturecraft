@@ -1,7 +1,9 @@
-//! The built-in alpha library: brush stamp shapes generated in code (no image files). Each alpha
-//! is rendered once, on first use, into a mip-mapped grayscale image that strokes sample
-//! bilinearly at the level matching the stamp size, so a library alpha costs no more per texel
-//! than a procedural one and nothing is allocated per stamp.
+//! The built-in alpha library: brush stamp shapes generated in code (no image files). The GPU
+//! brush generates each alpha on the GPU at the size the texture set needs (the generators
+//! ported to WGSL, [`LibraryAlpha::gpu_spec`]). Without a GPU, each alpha is rendered once on the
+//! CPU, on first use, into a mip-mapped grayscale image of [`BASE`] texels a side that strokes
+//! sample bilinearly at the level matching the stamp size; the CPU generators are also the GPU's
+//! oracle.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::{PI, TAU};
@@ -15,12 +17,14 @@ pub use crate::alpha_option::AlphaOption;
 
 use crate::brush::smoothstep;
 
-/// Size in pixels of the finest mip level.
+/// Size in pixels of the CPU image's finest mip level (GPU compositing off) and of the picture a
+/// library alpha saves into a project as a fill source.
 pub const BASE: usize = 512;
 /// Size of the coarsest mip level.
-const MIN_LEVEL: usize = 4;
-/// Edge anti-aliasing width in stamp units (about 1.5 base pixels; the stamp spans −1..1).
-const AA: f32 = 3.0 / BASE as f32;
+pub const MIN_LEVEL: usize = 4;
+/// Edge anti-aliasing width in stamp units (the stamp spans −1..1): a property of the shapes, the
+/// same at every rendered size.
+pub const AA: f32 = 3.0 / 512.0;
 const SEED: u32 = 0x7C0A;
 
 /// A shape over the stamp square: local coordinates −1..1 (y up) → coverage 0..1.
@@ -59,9 +63,18 @@ pub struct LibraryAlpha {
     /// Shelf group ("Basic", "Grunge", …).
     pub category: &'static str,
     maker: Maker,
+    /// The generator's number in the GPU shader: its place in [`SHAPES`], [`GLYPH_KIND`] for letters
+    kind: u32,
     options: &'static [AlphaOption],
     image: OnceLock<Arc<AlphaImage>>,
 }
+
+#[path = "alpha/alpha_spec.rs"]
+mod alpha_spec;
+pub use alpha_spec::AlphaSpec;
+
+/// The GPU generator number of the stencil letters
+pub const GLYPH_KIND: u32 = SHAPES.len() as u32;
 
 /// Bound the pixel buffer and supersampling work for a single alpha render
 const MAX_RENDER_SIDE: usize = 4096;
@@ -70,6 +83,85 @@ const MAX_SAMPLES_PER_AXIS: usize = 4;
 impl LibraryAlpha {
     pub fn options(&self) -> &'static [AlphaOption] {
         self.options
+    }
+
+    /// The GPU generator's input for this alpha with `params` (the CPU generator's settings,
+    /// derived the same way; `alpha_gen.wgsl` evaluates the shape)
+    pub fn gpu_spec(&self, params: &LibraryAlphaParams) -> AlphaSpec {
+        let mut values = Vec::new();
+        let mut items = Vec::new();
+        let thickness = THICKNESS.value(params);
+        let softness = SOFTNESS.value(params);
+        let scale = SCALE.value(params);
+        let density = DENSITY.value(params);
+        let breakup = BREAKUP.value(params);
+        match self.maker {
+            Maker::Glyph(strokes) => {
+                values.push(thickness);
+                items.extend(glyph_segments(strokes).into_iter().map(|(a, b)| [a[0], a[1], b[0], b[1]]));
+            }
+            Maker::Shape(_) => match self.id.as_str() {
+                "ring" => values.push(0.2 * thickness),
+                "cross" => values.push(0.22 * thickness),
+                "star_5" => values.push((0.4 * thickness).min(0.9)),
+                "star_4" => values.push((0.1 * thickness).min(0.9)),
+                "star_6" => values.push((0.55 * thickness).min(0.9)),
+                "arrow" => values.push(0.16 * thickness),
+                "dots_grid" => {
+                    let count = DOT_ROWS.value(params);
+                    let step = 1.8 / count;
+                    let radius = (0.14 * thickness).min(step * 0.48);
+                    let offset = if count == DOT_ROWS.default { 0.675 } else { 0.9 - step * 0.5 };
+                    values.extend([count, step, radius, offset]);
+                }
+                "scratches" => {
+                    for (a, b, width, intensity) in scratch_lines(params) {
+                        items.extend([[a[0], a[1], b[0], b[1]], [width, intensity, 0.0, 0.0]]);
+                    }
+                }
+                "chips" => values.extend([scale, density, CHIP_DETAIL.value(params).trunc(), breakup]),
+                "splatter" => {
+                    values.push(breakup);
+                    items.extend(splatter_drops(params).into_iter().map(|[x, y, radius]| [x, y, radius, 0.0]));
+                }
+                "sponge" => values.extend([scale, density, breakup]),
+                "grunge_spots" => values.extend([scale, density, SPOT_DETAIL.value(params).trunc()]),
+                "cracks" => values.extend([scale, thickness, breakup]),
+                "speckle" => values.extend([40.0 * scale, 0.78 - 0.15 * (density - 1.0)]),
+                "fur" => {
+                    for (p, width, bounds) in fur_strands(params) {
+                        items.extend([[p[0][0], p[0][1], p[1][0], p[1][1]], [p[2][0], p[2][1], p[3][0], p[3][1]], bounds, [width, 0.0, 0.0, 0.0]]);
+                    }
+                }
+                "leaf" => {
+                    let (sin, cos) = (PI / 6.0).sin_cos();
+                    values.extend([VEIN_COUNT.value(params), thickness, sin, cos]);
+                }
+                "wood_knot" => values.extend([30.0 * scale, breakup]),
+                "bolt_head" => values.extend([BOLT_SIDES.value(params).trunc(), softness]),
+                "screw_slot" | "screw_cross" => values.push(0.08 * thickness),
+                "stitches" => {
+                    let count = STITCH_COUNT.value(params).trunc();
+                    let step = 1.5 / (count - 1.0).max(1.0);
+                    let offset = if count == 1.0 { 0.0 } else { -0.75 };
+                    values.extend([count, step, (0.05 * thickness).min(step * 0.45), offset]);
+                }
+                "vent" => {
+                    let count = VENT_COUNT.value(params).trunc();
+                    let step = 1.2 / (count - 1.0).max(1.0);
+                    let offset = if count == 1.0 { 0.0 } else { -0.6 };
+                    values.extend([count, step, (0.07 * thickness).min(step * 0.45), offset]);
+                }
+                "fabric" => values.push(7.0 * scale),
+                "bricks" => values.extend([1.6 * scale, 3.2 * scale, thickness]),
+                _ => values.push(softness),
+            },
+        }
+        let mut packed = [0.0; 8];
+        for (slot, value) in packed.iter_mut().zip(values) {
+            *slot = value;
+        }
+        AlphaSpec { kind: self.kind, seed: random_seed(params), values: packed, items }
     }
 
     /// Keep only this alpha's valid non-default settings.
@@ -224,6 +316,7 @@ impl AlphaImage {
         if !d.is_finite() {
             return 0;
         }
+
         let (mut level, mut size) = (0, BASE as f32);
         while level + 1 < self.levels.len() && size * 0.5 >= d {
             size *= 0.5;
@@ -241,6 +334,7 @@ impl AlphaImage {
         if !(fx > -1.0 && fx < nf && fy > -1.0 && fy < nf) {
             return 0.0;
         }
+
         let (x0, y0) = (fx.floor(), fy.floor());
         let (tx, ty) = (fx - x0, fy - y0);
         let (x0, y0) = (x0 as isize, y0 as isize);
@@ -253,11 +347,12 @@ impl AlphaImage {
 }
 
 static LIBRARY: LazyLock<Vec<LibraryAlpha>> = LazyLock::new(|| {
-    let entry = |id: String, label: String, category, options, maker| LibraryAlpha { id, label, category, maker, options, image: OnceLock::new() };
-    let shapes = SHAPES.iter().map(|&(id, label, cat, options, make)| entry(id.into(), label.into(), cat, options, Maker::Shape(make)));
-    let glyphs = GLYPHS
-        .iter()
-        .map(|&(c, strokes)| entry(format!("letter_{}", c.to_ascii_lowercase()), format!("Stencil {c}"), LETTERS, &[THICKNESS], Maker::Glyph(strokes)));
+    let entry = |id: String, label: String, category, options, maker, kind| LibraryAlpha { id, label, category, maker, kind, options, image: OnceLock::new() };
+    let shapes =
+        SHAPES.iter().enumerate().map(|(kind, &(id, label, cat, options, make))| entry(id.into(), label.into(), cat, options, Maker::Shape(make), kind as u32));
+    let glyphs = GLYPHS.iter().map(|&(c, strokes)| {
+        entry(format!("letter_{}", c.to_ascii_lowercase()), format!("Stencil {c}"), LETTERS, &[THICKNESS], Maker::Glyph(strokes), GLYPH_KIND)
+    });
     shapes.chain(glyphs).collect()
 });
 
@@ -458,14 +553,13 @@ fn dots_grid(params: &LibraryAlphaParams) -> Gen {
 // ---------------------------------------------------------------------------------------------
 // Grunge
 
-fn scratches(params: &LibraryAlphaParams) -> Gen {
+/// [a, b, half width, intensity] of the scratches' thin lines along a dominant direction
+fn scratch_lines(params: &LibraryAlphaParams) -> Vec<([f32; 2], [f32; 2], f32, f32)> {
     let seed = random_seed(params);
     let count = SCRATCH_COUNT.value(params) as u32;
     let width = THICKNESS.value(params);
     let breakup = BREAKUP.value(params);
-
-    // [a, b, half width, intensity] of thin lines along a dominant direction
-    let lines: Vec<([f32; 2], [f32; 2], f32, f32)> = (0..count)
+    (0..count)
         .map(|i| {
             let (cx, cy) = (rnd(i, 0, seed) * 1.2 - 0.6, rnd(i, 1, seed) * 1.2 - 0.6);
             let ang = 0.5 + (rnd(i, 2, seed) - 0.5) * 0.6 * breakup;
@@ -473,7 +567,11 @@ fn scratches(params: &LibraryAlphaParams) -> Gen {
             let (dx, dy) = (ang.cos() * half, ang.sin() * half);
             ([cx - dx, cy - dy], [cx + dx, cy + dy], (0.004 + rnd(i, 4, seed) * 0.012) * width, 0.5 + rnd(i, 5, seed) * 0.5)
         })
-        .collect();
+        .collect()
+}
+
+fn scratches(params: &LibraryAlphaParams) -> Gen {
+    let lines = scratch_lines(params);
     Box::new(move |x, y| {
         let m = lines.iter().fold(0.0f32, |m, &(a, b, w, k)| {
             let (d, t) = seg(x, y, a, b);
@@ -504,19 +602,23 @@ fn chips(params: &LibraryAlphaParams) -> Gen {
     })
 }
 
-fn splatter(params: &LibraryAlphaParams) -> Gen {
+/// The splatter's droplets [x, y, radius] around a ragged central blob
+fn splatter_drops(params: &LibraryAlphaParams) -> Vec<[f32; 3]> {
     let seed = random_seed(params);
     let count = SPLAT_COUNT.value(params) as u32;
     let thickness = THICKNESS.value(params);
-    let breakup = BREAKUP.value(params);
-
-    // Droplets [x, y, radius] around a ragged central blob
-    let drops: Vec<[f32; 3]> = (0..count)
+    (0..count)
         .map(|i| {
             let (a, d) = (rnd(i, 0, seed) * TAU, 0.42 + rnd(i, 1, seed).powf(0.7) * 0.45);
             [a.cos() * d, a.sin() * d, (0.015 + rnd(i, 2, seed).powi(2) * 0.07) * thickness]
         })
-        .collect();
+        .collect()
+}
+
+fn splatter(params: &LibraryAlphaParams) -> Gen {
+    let seed = random_seed(params);
+    let breakup = BREAKUP.value(params);
+    let drops = splatter_drops(params);
     Box::new(move |x, y| {
         let a = y.atan2(x);
         let edge = 0.36 + 0.3 * (fbm(a.cos() * 1.5 + 4.0, a.sin() * 1.5, 0.0, 3, seed) - 0.5) * breakup;
@@ -577,13 +679,12 @@ fn speckle(params: &LibraryAlphaParams) -> Gen {
 // ---------------------------------------------------------------------------------------------
 // Organic
 
-fn fur(params: &LibraryAlphaParams) -> Gen {
+/// Fur strands rising from the bottom and bending sideways: 4 points, half width, bounding box
+fn fur_strands(params: &LibraryAlphaParams) -> Vec<([[f32; 2]; 4], f32, [f32; 4])> {
     let seed = random_seed(params);
     let count = FUR_COUNT.value(params) as u32;
     let thickness = THICKNESS.value(params);
-
-    // Strands rising from the bottom and bending sideways: 4 points, half width, bounding box
-    let strands: Vec<([[f32; 2]; 4], f32, [f32; 4])> = (0..count)
+    (0..count)
         .map(|i| {
             let (x0, y0) = (rnd(i, 0, seed) * 1.4 - 0.7, -0.85 + rnd(i, 1, seed) * 0.3);
             let (length, bend) = (0.8 + rnd(i, 2, seed) * 0.7, (rnd(i, 3, seed) - 0.5) * 0.9);
@@ -595,7 +696,11 @@ fn fur(params: &LibraryAlphaParams) -> Gen {
             let bb = p.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]);
             (p, w, [bb[0] - w, bb[1] - w, bb[2] + w, bb[3] + w])
         })
-        .collect();
+        .collect()
+}
+
+fn fur(params: &LibraryAlphaParams) -> Gen {
+    let strands = fur_strands(params);
     Box::new(move |x, y| {
         let mut m = 0.0f32;
         for (p, w, bb) in &strands {
@@ -769,19 +874,24 @@ const GLYPHS: [(char, &str); 36] = [
 
 /// A glyph from [`GLYPHS`] strokes, drawn with round caps.
 fn glyph(strokes: &str, thickness: f32) -> Gen {
+    let segs = glyph_segments(strokes);
+    Box::new(move |x, y| fill(segs.iter().map(|&(a, b)| seg(x, y, a, b).0).fold(f32::MAX, f32::min) - 0.11 * thickness))
+}
+
+/// The straight segments of a glyph's strokes, in stamp units
+fn glyph_segments(strokes: &str) -> Vec<([f32; 2], [f32; 2])> {
     const UNIT: f32 = 0.27;
     let point = |p: &[u8]| match p {
         [x, y] => Some([(x.wrapping_sub(b'0') as f32 - 2.0) * UNIT, (3.0 - y.wrapping_sub(b'0') as f32) * UNIT]),
         _ => None,
     };
-    let segs: Vec<([f32; 2], [f32; 2])> = strokes
+    strokes
         .split_whitespace()
         .flat_map(|run| {
             let pts: Vec<[f32; 2]> = run.as_bytes().chunks(2).filter_map(point).collect();
             pts.windows(2).filter_map(|w| if let [a, b] = w { Some((*a, *b)) } else { None }).collect::<Vec<_>>()
         })
-        .collect();
-    Box::new(move |x, y| fill(segs.iter().map(|&(a, b)| seg(x, y, a, b).0).fold(f32::MAX, f32::min) - 0.11 * thickness))
+        .collect()
 }
 
 #[cfg(test)]

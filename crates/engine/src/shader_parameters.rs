@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use texturecraft_core::Project;
 use texturecraft_formats::ExportedFile;
+use texturecraft_formats::export::{file_name_key, sanitize_file_stem};
 
 use crate::Result;
 use crate::commands::bad;
@@ -31,12 +32,13 @@ pub fn shader_parameters(project: &Project, sets: &[usize]) -> Value {
 
 /// The JSON file's name for project `name`
 pub fn shader_parameters_file(name: &str) -> String {
-    format!("{}_shaders.json", texturecraft_formats::export::sanitize_file_stem(name))
+    format!("{}_shaders.json", sanitize_file_stem(name))
 }
 
-/// Refuse the file name `name` when one of the export's texture paths (`/`-separated, relative to the export folder) is that file or lies in a folder of that name, ignoring case
+/// Refuse `name` when it matches one of the export's relative file names or top-level folders.
 pub fn check_shader_parameters_name<'a>(name: &str, texture_paths: impl IntoIterator<Item = &'a str>) -> std::result::Result<(), String> {
-    if texture_paths.into_iter().any(|path| path.split('/').next().is_some_and(|root| root.eq_ignore_ascii_case(name))) {
+    let key = file_name_key(name);
+    if texture_paths.into_iter().any(|path| file_name_key(path.split_once('/').map_or(path, |(root, _)| root)) == key) {
         return Err(format!("\"{name}\" is already used by a texture file or folder"));
     }
 

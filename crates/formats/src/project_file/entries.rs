@@ -97,6 +97,12 @@ pub fn set_save_resources(reserved_cores: usize, ram_percent: u8) {
     limits::set(reserved_cores, ram_percent);
 }
 
+/// Cores file work leaves to the UI (Settings › Resources › Cores kept for the UI)
+#[cfg(not(target_arch = "wasm32"))]
+pub fn reserved_cores() -> usize {
+    limits::get().0
+}
+
 /// Logical CPUs and currently available RAM in bytes, using the same readings as project saves.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn available_save_resources() -> (usize, u64) {
@@ -212,6 +218,7 @@ pub(super) mod parallel {
                         state_guard.in_flight = state_guard.in_flight.saturating_add(weight);
                         break entry_index;
                     }
+
                     state_guard = wait(cv, state_guard);
                 }
             };
@@ -302,6 +309,7 @@ pub(super) mod parallel {
                             if let Some(result) = state_guard.ready.remove(&entry_index) {
                                 break result;
                             }
+
                             state_guard = wait(&cv, state_guard);
                         }
                     };

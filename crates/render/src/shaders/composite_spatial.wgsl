@@ -73,7 +73,7 @@ fn filter_value(slot: u32, pixel: vec2<u32>) -> vec4<f32> {
     return bitcast<vec4<f32>>(vec4(output[start], output[start + 1u], output[start + 2u], output[start + 3u]));
 }
 
-// The field the layer_content or layer_mask loop resumed from (its preceding stage), or none
+// Field the current evaluation resumed from, or the missing field sentinel
 var<private> preceding_field: u32 = 0xffffffffu;
 
 // A stage may reuse its unused output coverage word for pre-blur gray
@@ -104,12 +104,20 @@ fn previous_field(start: u32, count: u32) -> u32 {
     return 0u;
 }
 
+// Folder levels a stack can open: texturecraft_core::project::MAX_DEPTH + 1 (a render test keeps them equal)
+const FOLDER_LEVELS: u32 = 17u;
+
 // The prepare flags encode wrapping and input kind
 const INPUT_LAYER: u32 = 2u;
 const INPUT_COLOR: u32 = 4u;
 const OWN_VIEW: u32 = 8u;
 const NO_FIELDS: u32 = 32u;
 const INPUT2: u32 = 16u;
+
+// Evaluate a generator ramp first and sample filter inputs after the layer pass
+const PREPARE_GENERATOR: u32 = 0u;
+const PREPARE_LAYERS: u32 = 1u;
+const PREPARE_INPUTS: u32 = 2u;
 
 @compute @workgroup_size(8, 8)
 fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -150,7 +158,6 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         let layer = layers[params.filter_stage.z];
         let count = params.filter_stage.w & 0x07ffffffu;
 
-        // Share mask and content call sites so each is inlined once
         let flags = params.filter_stage.w;
         let capture = enable_anchor_reads && (flags & 0x20000000u) != 0u;
         let anchor_mask = enable_anchor_reads && !capture && (flags & 0x10000000u) != 0u;
@@ -158,12 +165,7 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         let mask = anchor_mask || (!capture && !generator && (flags & 0x80000000u) != 0u);
         var triangle = 0xffffffffu;
         if (capture || anchor_mask) && (params.coverage.w & GEOMETRY_MASKS) != 0u {
-            triangle = textureLoad(surface_uv, vec2<i32>(pixel), 0).x;
-        }
-        if generator {
-            generator_second_stage = (flags & SECOND_GENERATOR_STAGE) != 0u;
-            let source = layers[params.program.x + layer.effects.x + count];
-            prepared = vec4(generator_ramp(source, texel), 0.0, 0.0, 1.0);
+            triangle = textureLoad(surface_uv, surface_texel(pixel), 0).x;
         }
 
         // Use the same stack traversal for lower layers, capture and input reads
@@ -181,73 +183,179 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         let channel = params.anchor.x;
         let color_channel = channel == 0u || (channel >= 7u && channel <= 11u);
         var result = params.anchor_default.rgb;
-        var parents: array<vec3<f32>, 17>;
-        var group_masks: array<f32, 17>;
+
+        // Match the folder capture's black or white starting color
+        let flatten_start = params.packages[3];
+        if flatten_start.z == 1u {
+            result = vec3(bitcast<f32>(flatten_start.w));
+        }
+        var parents: array<vec3<f32>, FOLDER_LEVELS>;
+        var group_masks: array<f32, FOLDER_LEVELS>;
         var depth = 0u;
-        for (var i = first; i < end; i++) {
-            let input = i == input_step;
-            var source = layers[select(i, params.field_layout.z - 1u, input)];
-            if capture && !input {
+
+        let second = (params.field_layout.w & INPUT2) != 0u;
+        let sources = select(1u, 2u, second);
+
+        // Resume the preparation phase after each shared evaluation
+        var phase = select(PREPARE_LAYERS, PREPARE_GENERATOR, generator);
+        var request = EVALUATE_NONE;
+        var request_operation: Operation;
+        var request_count = 0u;
+        var request_kind = STACK_CONTENT;
+        var mask_value = 1.0;
+        var layer_index = first;
+        var input_index = select(0u, 1u, params.field_layout.z == 0u || input_layer);
+        loop {
+            let evaluating = request;
+            request = EVALUATE_NONE;
+            var evaluated = vec4(0.0);
+            if evaluating != EVALUATE_NONE {
+                evaluated = layer_stack(request_operation, texel, request_count, request_kind);
+            }
+
+            if phase == PREPARE_GENERATOR {
+                if evaluating == EVALUATE_NONE {
+                    generator_second_stage = (flags & SECOND_GENERATOR_STAGE) != 0u;
+                    request = EVALUATE_CONTENT;
+                    request_operation = layers[params.program.x + layer.effects.x + count];
+                    request_kind = STACK_GENERATOR;
+                    continue;
+                }
+
+                prepared = evaluated;
+                phase = PREPARE_LAYERS;
+                continue;
+            }
+
+            if phase == PREPARE_INPUTS {
+                if input_index >= sources {
+                    break;
+                }
+
+                if evaluating == EVALUATE_NONE {
+                    request = EVALUATE_CONTENT;
+                    request_operation = layers[select(params.field_layout.z, params.anchor.z, input_index == 1u) - 1u];
+                    request_kind = STACK_SOURCE;
+                    continue;
+                }
+
+                let source = evaluated;
+                if input_index == 1u {
+                    stage_input2 = source.rgb;
+                } else {
+                    stage_input = select(vec3(source.x), source.rgb, (params.field_layout.w & INPUT_COLOR) != 0u);
+                }
+                input_index++;
+                continue;
+            }
+
+            if layer_index >= end {
+                if capture {
+                    prepared = vec4(result, 1.0);
+                }
+                phase = PREPARE_INPUTS;
+                continue;
+            }
+
+            if evaluating == EVALUATE_NONE && flatten_start.z >= 2u && layer_index + 2u == flatten_start.z {
+                result = vec3(bitcast<f32>(flatten_start.w));
+            }
+            let input = layer_index == input_step;
+            var source = layers[select(layer_index, params.field_layout.z - 1u, input)];
+            if evaluating == EVALUATE_NONE && capture && !input {
                 if composite_groups && source.ids.y == END_GROUP {
                     depth -= 1u;
                     let weight = group_masks[depth] * bitcast<f32>(srgb[source.ids.z + channel]);
                     result = mix(parents[depth], result, weight);
+                    layer_index++;
                     continue;
                 }
 
                 if !(composite_groups && source.ids.y == BEGIN_GROUP) && source.ids.x != channel {
+                    layer_index++;
                     continue;
                 }
             }
 
-            // The mask: a capture's folders and layers (with their height masks), or the stage's
-            var value = 1.0;
-            if !input && (capture || mask) {
-                value = 0.0;
-                if !(capture || anchor_mask) || geometry_allows(source.constraints.x, triangle) {
-                    value = layer_mask(source, texel, select(count, source.effects.y, capture));
-                    if capture {
-                        value = mask_with_height(source, texel, value);
+            // Apply height masks to captured folders and layers
+            if evaluating == EVALUATE_NONE {
+                mask_value = 1.0;
+            }
+            if evaluating != EVALUATE_CONTENT && !input && (capture || mask) {
+                if evaluating == EVALUATE_NONE {
+                    mask_value = 0.0;
+                    if !(capture || anchor_mask) || geometry_allows(source.constraints.x, triangle) {
+                        request = EVALUATE_MASK;
+                        request_operation = source;
+                        request_count = select(count, source.effects.y, capture);
+                        request_kind = STACK_MASK;
+                        continue;
                     }
+                } else if evaluating == EVALUATE_MASK {
+                    mask_value = evaluated.x;
+                    if capture {
+                        let height_op = mask_height_op(source, mask_value);
+                        if height_op != 0u {
+                            request = EVALUATE_HEIGHT;
+                            request_operation = layers[height_op - 1u];
+                            request_count = request_operation.effects.w;
+                            request_kind = STACK_CONTENT;
+                            continue;
+                        }
+
+                        mask_value = mask_with_height(source, mask_value, 0.0);
+                    }
+                } else {
+                    mask_value = mask_with_height(source, mask_value, evaluated.x);
                 }
                 if mask {
-                    prepared = select(vec4(value, 0.0, 0.0, 1.0), vec4(vec3(value), 1.0), anchor_mask);
+                    prepared = select(vec4(mask_value, 0.0, 0.0, 1.0), vec4(vec3(mask_value), 1.0), anchor_mask);
+                    layer_index++;
                     continue;
                 }
 
                 if composite_groups && source.ids.y == BEGIN_GROUP {
                     parents[depth] = result;
-                    group_masks[depth] = value;
+                    group_masks[depth] = select(mask_value, 1.0, (source.ids.w & OPEN_GROUP) != 0u);
                     depth += 1u;
+                    layer_index++;
                     continue;
                 }
 
-                if value <= 0.0 {
+                if mask_value <= 0.0 {
+                    layer_index++;
                     continue;
                 }
             }
 
-            // The content
-            var source_count = count;
-            if input {
-                source_count = source.effects.w;
-            } else if capture {
-                source_count = select(source.effects.w, min(source.effects.w, params.anchor.z), i >= params.anchor.y);
-            } else {
-                // A mask's own-layer view reads default material with identity stages
-                reading_own_layer = (params.field_layout.w & OWN_VIEW) != 0u;
-                if (params.field_layout.w & NO_FIELDS) != 0u {
-                    source.spatial.y = 0u;
+            if evaluating != EVALUATE_CONTENT {
+                var source_count = count;
+                if input {
+                    source_count = source.effects.w;
+                } else if capture {
+                    source_count = select(source.effects.w, min(source.effects.w, params.anchor.z), layer_index >= params.anchor.y);
+                } else {
+                    // A mask's own-layer view reads default material with identity stages
+                    reading_own_layer = (params.field_layout.w & OWN_VIEW) != 0u;
+                    if (params.field_layout.w & NO_FIELDS) != 0u {
+                        source.spatial.y = 0u;
+                    }
                 }
+                request = EVALUATE_CONTENT;
+                request_operation = source;
+                request_count = source_count;
+                request_kind = STACK_CONTENT;
+                continue;
             }
-            let content = layer_content(source, texel, source_count);
+
+            let content = evaluated;
             reading_own_layer = false;
             if input {
                 // A layer operation's content times its coverage
                 stage_input = vec3(content.x * content.a);
             } else if capture {
                 let mode = u32(source.balance.z);
-                let weight = source.low.w * value * select(content.a, 1.0, mode == 2u && content.a > 0.0);
+                let weight = source.low.w * mask_value * select(content.a, 1.0, mode == 2u && content.a > 0.0);
                 if weight > 0.0 {
                     if color_channel {
                         result = mix(result, blend_rgb(mode, result, content.rgb), weight);
@@ -258,21 +366,7 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
             } else {
                 prepared = vec4(content.rgb * content.a, content.a);
             }
-        }
-        if capture {
-            prepared = vec4(result, 1.0);
-        }
-
-        // Read both input sources through one base-content call site
-        let second = (params.field_layout.w & INPUT2) != 0u;
-        let sources = select(1u, 2u, second);
-        for (var k = select(0u, 1u, params.field_layout.z == 0u || input_layer); k < sources; k++) {
-            let source = base_content(layers[select(params.field_layout.z, params.anchor.z, k == 1u) - 1u], texel);
-            if k == 1u {
-                stage_input2 = source.rgb;
-            } else {
-                stage_input = select(vec3(source.x), source.rgb, (params.field_layout.w & INPUT_COLOR) != 0u);
-            }
+            layer_index++;
         }
         geometric_weight = 1.0;
     }

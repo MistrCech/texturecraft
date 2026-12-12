@@ -30,6 +30,67 @@ fn height_strength_changes_restart_the_gpu_scene_without_displacement() {
     assert_ne!(gpu_scene_key(&session), before, "the GPU shader must receive the new bump strength");
 }
 
+/// A refused CPU resize releases the previous export pixels but keeps the displayed texture.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_cpu_resize_cannot_save_the_previous_frame() {
+    let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let harness = egui_kittest::Harness::builder()
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|context| crate::TextureCraftApp::new(context, session()));
+    let context = harness.ctx.clone();
+    let mut app = harness.into_state();
+    app.render.shown = Some((1, 1, vec![0; 4]));
+    let texture = context.load_texture("previous render", egui::ColorImage::filled([1, 1], egui::Color32::BLACK), egui::TextureOptions::LINEAR);
+    let texture_id = texture.id();
+    app.render.texture = Some(texture);
+    let oversized = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(u32::MAX as f32));
+
+    let mut output = context.run_ui(Default::default(), |ui| super::show_cpu(&mut app, ui, oversized));
+    output.textures_delta.clear();
+
+    assert!(app.render.cpu_error.is_some(), "the replacement render refuses a dimension that cannot fit");
+    assert!(app.render.shown.is_none(), "Save cannot reuse the previous render's pixels");
+    assert_eq!(app.render.texture.as_ref().map(egui::TextureHandle::id), Some(texture_id));
+}
+
+/// Leaving Rendering mode after its first allocation fails permits another attempt.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn leaving_a_failed_first_render_clears_its_error() {
+    let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let harness = egui_kittest::Harness::builder()
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|context| crate::TextureCraftApp::new(context, session()));
+    let context = harness.ctx.clone();
+    let mut app = harness.into_state();
+    let oversized = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(u32::MAX as f32));
+
+    app.ui.mode = crate::state::Mode::Rendering;
+    context.run_ui(Default::default(), |ui| super::show_cpu(&mut app, ui, oversized)).textures_delta.clear();
+    assert!(app.render.cpu_error.is_some());
+    assert!(app.render.texture.is_none());
+
+    app.ui.mode = crate::state::Mode::Painting;
+    context.run_ui(Default::default(), |ui| crate::viewport::central(&mut app, ui)).textures_delta.clear();
+
+    assert!(app.render.cpu_error.is_none(), "a new render of the same scene must be able to retry");
+}
+
+#[test]
+fn saving_a_cpu_frame_twice_preserves_its_pixels() {
+    let pixels = vec![10, 20, 30, 255, 40, 50, 60, 255];
+    let mut view = super::RenderView { shown: Some((2, 1, pixels.clone())), ..Default::default() };
+
+    for _ in 0..2 {
+        let png = view.encode_shown_png().unwrap();
+        let decoded = craft_image_codecs::decode(&png).unwrap();
+
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.to_rgba8(), pixels);
+    }
+}
+
 /// A cached environment identifies its source without retaining deleted pixels.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -131,6 +192,16 @@ fn draw_gpu(app: &mut crate::TextureCraftApp, context: &egui::Context, time: f64
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn independent_viewports_can_render_while_both_are_open() {
+    let Some(first) = gpu_app() else { return };
+    let second = gpu_app().expect("the second viewport can use the same adapter");
+
+    assert!(first.gpu.is_some(), "the first viewport has a renderer");
+    assert!(second.gpu.is_some(), "the second viewport has a renderer");
+}
+
 /// A first completed callback must survive a slow frame's switch to full resolution.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -152,6 +223,107 @@ fn settling_after_the_first_gpu_frame_keeps_its_image() {
     assert_eq!(view.size, (128, 96));
     assert!(view.has_image, "resizing must read the completed callback before replacing its status");
     assert_eq!(view.held, Some(previous_texture));
+}
+
+/// An error the GPU reports while tracing is shown and the scene stays off the CPU tracer, until it changes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_gpu_trace_error_is_shown_without_a_cpu_render() {
+    let Some(mut app) = gpu_app() else { return };
+
+    let context = egui::Context::default();
+    draw_gpu(&mut app, &context, 0.0).drop_without_applying_deltas();
+    let error = "The GPU reported an error in GPU path tracing: a test";
+    app.render.gpu.as_ref().unwrap().status.lock().unwrap().error = Some(error.into());
+
+    for frame in 1..=2 {
+        draw_gpu(&mut app, &context, f64::from(frame) * 0.01).drop_without_applying_deltas();
+        assert!(app.render.job.is_none(), "frame {frame}: no CPU render");
+        assert_eq!(app.render.gpu_failure.as_ref().map(|(_, shown)| shown.as_str()), Some(error));
+    }
+    assert!(app.toasts.iter().any(|toast| toast.text.contains(error)));
+}
+
+/// After a GPU error the retained image can still be saved: the save reads it back although
+/// no more samples are traced
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_gpu_render_still_reads_its_image_back_for_saving() {
+    let Some(mut app) = gpu_app() else { return };
+
+    let context = egui::Context::default();
+    draw_gpu(&mut app, &context, 0.0).drop_without_applying_deltas();
+    let error = "The GPU reported an error in GPU path tracing: a test";
+    app.render.gpu.as_ref().unwrap().status.lock().unwrap().error = Some(error.into());
+    draw_gpu(&mut app, &context, 0.01).drop_without_applying_deltas();
+    assert!(app.render.gpu_failure.is_some());
+
+    // "Save render..." asks for the copy
+    *app.render.gpu.as_ref().unwrap().read.lock().unwrap() = super::Read::Wanted;
+    draw_gpu(&mut app, &context, 0.02).drop_without_applying_deltas();
+    assert!(!matches!(*app.render.gpu.as_ref().unwrap().read.lock().unwrap(), super::Read::Wanted), "the failed render copies its image for the save");
+}
+
+/// A save while the failure view shows the retained smaller image copies that image, not the
+/// new full-size texture the failed trace never resolved
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_render_saves_the_image_it_shows() {
+    let Some(mut app) = gpu_app() else { return };
+
+    let context = egui::Context::default();
+    draw_gpu(&mut app, &context, 0.0).drop_without_applying_deltas();
+    let view = app.render.gpu.as_ref().unwrap();
+    let retained = (view.out.width(), view.out.height());
+    view.status.lock().unwrap().samples = 1;
+
+    // The camera settles: the view grows to full size and keeps the smaller image up
+    draw_gpu(&mut app, &context, MOTION_SETTLE_S + 0.1).drop_without_applying_deltas();
+    let view = app.render.gpu.as_ref().unwrap();
+    assert!(view.held.is_some() && (view.out.width(), view.out.height()) != retained);
+    let error = "The GPU reported an error in GPU path tracing: a test";
+    view.status.lock().unwrap().error = Some(error.into());
+    draw_gpu(&mut app, &context, MOTION_SETTLE_S + 0.11).drop_without_applying_deltas();
+    assert!(app.render.gpu_failure.is_some());
+
+    // "Save render..." asks for the copy: it holds the retained image
+    *app.render.gpu.as_ref().unwrap().read.lock().unwrap() = super::Read::Wanted;
+    draw_gpu(&mut app, &context, MOTION_SETTLE_S + 0.12).drop_without_applying_deltas();
+    let view = app.render.gpu.as_ref().unwrap();
+    let read = view.read.lock().unwrap();
+    let readback = match &*read {
+        super::Read::Copied(readback) => {
+            readback.map();
+            readback
+        }
+        super::Read::Mapping(readback) => readback,
+        _ => panic!("the failed render copies its image for the save"),
+    };
+    let device = &app.render_state.as_ref().unwrap().device;
+    device.poll(texturecraft_render::wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    let (width, height, _) = readback.take().flatten().expect("the copy maps");
+    assert_eq!((width, height), retained, "the save copies the image on screen");
+}
+
+/// An error of the scene traced before a change is not held against the changed scene,
+/// which renders on the GPU
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_gpu_trace_error_of_a_previous_scene_is_discarded() {
+    let Some(mut app) = gpu_app() else { return };
+
+    let context = egui::Context::default();
+    draw_gpu(&mut app, &context, 0.0).drop_without_applying_deltas();
+    let error = "The GPU reported an error in GPU path tracing: a test";
+    app.render.gpu.as_ref().unwrap().status.lock().unwrap().error = Some(error.into());
+
+    // The scene changes before the next frame reads the error
+    texturecraft_engine::execute(&mut app.session, "textureSet.settings", &serde_json::json!({"heightStrength": 5.0})).unwrap();
+    app.session.update();
+    draw_gpu(&mut app, &context, 0.01).drop_without_applying_deltas();
+    assert!(app.render.gpu_failure.is_none() && app.render.gpu_error.is_none(), "the changed scene is not refused");
+    assert!(app.render.job.is_none(), "no CPU render");
+    assert_eq!(app.render.gpu.as_ref().unwrap().scene_key, gpu_scene_key(&app.session), "the changed scene is traced");
 }
 
 /// A finished low-sample render must wake again to release its retained preview.

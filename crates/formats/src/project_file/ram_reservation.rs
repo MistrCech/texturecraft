@@ -57,20 +57,16 @@ impl RamReservation {
     }
 
     pub fn save_bytes(&mut self, project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>) -> Result<Vec<u8>> {
-        self.save_bytes_reporting(project_file).map(|(bytes, _)| bytes)
-    }
-
-    /// Return archive bytes and whether oversized stroke replay data was omitted
-    pub fn save_bytes_reporting(&mut self, project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>) -> Result<(Vec<u8>, bool)> {
         self.check_save()?;
         let mut out = Cursor::new(Vec::new());
-        let replay_omitted = write_project(&mut out, project_file, None)?;
-        Ok((out.into_inner(), replay_omitted))
+        write_project(&mut out, project_file, None)?;
+        Ok(out.into_inner())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&mut self, path: &std::path::Path, project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>) -> Result<()> {
-        self.save_reporting(path, project_file, None).map(|_| ())
+        self.check_save()?;
+        super::write_project_atomic(path, project_file, None)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -80,19 +76,8 @@ impl RamReservation {
         project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>,
         progress: &SaveProgress,
     ) -> Result<()> {
-        self.save_reporting(path, project_file, Some(progress)).map(|_| ())
-    }
-
-    /// Save the archive and report whether oversized stroke replay data was omitted
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn save_reporting(
-        &mut self,
-        path: &std::path::Path,
-        project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>,
-        progress: Option<&SaveProgress>,
-    ) -> Result<bool> {
         self.check_save()?;
-        super::write_project_atomic(path, project_file, progress)
+        super::write_project_atomic(path, project_file, Some(progress))
     }
 
     fn check_save(&self) -> Result<()> {

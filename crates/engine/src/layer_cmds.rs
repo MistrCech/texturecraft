@@ -397,6 +397,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     if name.chars().count() > 256 {
         return Err(bad("layer.rename", "name is longer than 256 characters"));
     }
+
     s.edit("Rename layer", |s| {
         s.doc.project.layer_mut(id)?.name = name;
         Ok(())
@@ -681,7 +682,7 @@ fn fill_set(session: &mut Session, params: &Value) -> Result<Value> {
         // `normalFormat` alone: the convention of the channel's image
         if let Some(format) = format_existing_image {
             match source.as_mut().or_else(|| fill.sources.get_mut(&channel)) {
-                Some(Source::Image { normal_format, .. }) => *normal_format = format,
+                Some(Source::Image { normal_format, .. } | Source::ImageTiles { normal_format, .. }) => *normal_format = format,
                 _ => return Err(bad(FILL_SET, "`normalFormat` needs an image on the channel")),
             }
         }
@@ -724,6 +725,7 @@ fn fill_set(session: &mut Session, params: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
+
     Ok(Value::Null)
 }
 

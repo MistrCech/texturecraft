@@ -54,7 +54,7 @@ fn p1_source_ops(op: Operation, count: u32) -> u32 {
     return added;
 }
 
-// The operation's sources as generator_read_sources read them
+// The operation's sources as generator_collect_reads lists them
 fn p1_sources(op: Operation, texel: LayerTexel) -> array<vec4<f32>, 2> {
     var values = array<vec4<f32>, 2>(vec4(0.0), vec4(0.0));
     let count = min(p1_word(op, P1_SOURCE_COUNT), P1_MAX_SOURCES);

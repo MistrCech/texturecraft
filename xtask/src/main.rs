@@ -73,6 +73,7 @@ fn metadata() -> Result<serde_json::Value, String> {
     if !out.status.success() {
         return Err(format!("cargo metadata failed:\n{}", String::from_utf8_lossy(&out.stderr)));
     }
+
     serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: bad JSON: {e}"))
 }
 
@@ -132,6 +133,7 @@ fn cmd_wasm() -> Result<(), String> {
             println!("skip: {pkg} (not a workspace member yet)");
             continue;
         }
+
         // One package per invocation, so no crate passes only thanks to features another enables.
         let mut c = cargo();
         c.args(["check", "--target", "wasm32-unknown-unknown", "-p", pkg]);

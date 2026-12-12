@@ -1,6 +1,6 @@
 //! TextureCraft desktop app.
 //!
-//! Usage: `texturecraft [project.tcraft | mesh.glb] [--control <port>] [--empty] [--version]`
+//! Usage: `texturecraft [project.tcraft | mesh.glb] [--control <port> [--read-root <dir>] [--write-root <dir>]] [--empty] [--version]`
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -10,6 +10,7 @@ mod build_channel;
 mod build_flavor;
 mod control_server;
 mod gpu;
+mod gpu_restart;
 mod launch_profile;
 mod nightly_session;
 mod process_identity;
@@ -21,6 +22,7 @@ mod xwayland_pen;
 use std::ffi::OsString;
 
 use launch_profile::Profile;
+use texturecraft_automation::AuthorizedWorkspace;
 use texturecraft_engine::Session;
 use texturecraft_ui_egui::os_window::{self, LaunchIdentity};
 use texturecraft_ui_egui::titlebar::TitleBar;
@@ -49,6 +51,7 @@ fn version() -> String {
     if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 {
         return build_flavor::version(build_flavor::COMPILED);
     }
+
     let sha = env!("TEXTURECRAFT_BUILD_SHA");
     let short = sha.get(..7).unwrap_or(sha);
     let date = env!("TEXTURECRAFT_BUILD_DATE");
@@ -62,57 +65,75 @@ fn version() -> String {
 struct Args {
     file: Option<String>,
     control: Option<u16>,
+    /// `--read-root` / `--write-root` (or the `--automation-` spellings): confine the control channel.
+    roots: bool,
     /// With `--control`: start with an empty material ball instead of the sample project
     empty: bool,
     gpu: Option<String>,
     power_pref: Option<eframe::wgpu::PowerPreference>,
+    /// `--gpu` and `--power-pref` as given, for a restart after a driver reset
+    restart_options: Vec<OsString>,
 }
 
 fn parse_args_from<I: IntoIterator<Item = String>>(it: I) -> Result<Option<Args>, String> {
-    let mut args = Args { file: None, control: None, empty: false, gpu: None, power_pref: None };
+    let mut args = Args { file: None, control: None, roots: false, empty: false, gpu: None, power_pref: None, restart_options: Vec::new() };
     let mut it = it.into_iter();
-    // Everything after `--` is a file, even when it looks like an option: the Launcher's nightly
-    // protocol passes the selected file that way (and a file may be called `--version`).
+
+    // The launcher passes file names after the option terminator
     let mut after_delimiter = false;
     while let Some(a) = it.next() {
         if after_delimiter {
-            // A Launcher hand-off may carry more than one file. Opening the first one beats a
-            // silent exit on a Windows build, which has no console to show the refusal on.
+            // Open the first file from a multi-file launcher handoff
             if args.file.is_none() {
                 args.file = Some(a);
             }
             continue;
         }
+
         match a.as_str() {
             "--" => after_delimiter = true,
             "--version" | "-V" => {
                 println!("{}", version());
                 return Ok(None);
             }
+
             "--help" | "-h" => {
                 println!(
-                    "{}\n\nUsage: texturecraft [project.tcraft | mesh file] [--control <port>] [--gpu <name>] [--power-pref <high|low|none>] [--empty]",
+                    "{}\n\nUsage: texturecraft [project.tcraft | mesh file] [--control <port> [--read-root <dir>] [--write-root <dir>]] [--gpu <name>] [--power-pref <high|low|none>] [--empty]",
                     version()
                 );
                 return Ok(None);
             }
+
             "--control" => {
                 let p = it.next().ok_or("--control needs a port")?;
                 args.control = Some(p.parse().map_err(|_| format!("invalid port `{p}`"))?);
             }
+            "--read-root" | "--write-root" | "--automation-read-root" | "--automation-write-root" => {
+                let dir = it.next().ok_or_else(|| format!("{a} needs a directory"))?;
+
+                // Same fail-closed check as `texturecraft-cli serve`: the root must open
+                let root = Some(std::path::Path::new(&dir));
+                let opened = if a.ends_with("read-root") { AuthorizedWorkspace::new(root, None) } else { AuthorizedWorkspace::new(None, root) };
+                opened.map_err(|e| e.to_string())?;
+                args.roots = true;
+            }
             "--gpu" => {
                 let g = it.next().ok_or("--gpu needs a GPU name or pattern")?;
+                args.restart_options.extend([a.clone().into(), g.clone().into()]);
                 args.gpu = Some(g);
             }
             "--power-pref" => {
                 let p = it.next().ok_or("--power-pref needs high, low, or none")?;
                 args.power_pref = Some(gpu::parse_power_preference(&p)?);
+                args.restart_options.extend([a.clone().into(), p.into()]);
             }
             "--empty" => args.empty = true,
             f if !f.starts_with('-') => args.file = Some(f.to_string()),
             other => return Err(format!("unknown option `{other}`")),
         }
     }
+
     Ok(Some(args))
 }
 
@@ -221,6 +242,33 @@ struct Shell {
     /// Cmd+Q ends the process inside AppKit's terminate, after eframe's `on_exit` and before
     /// `eframe::run_native` returns, so the Nightly session record is finished here, not there.
     exit_hook: Option<Box<dyn FnOnce()>>,
+    /// The pen reader for the main window (craft-tablet); `None` without a window.
+    tablet: Option<craft_tablet::egui::Tablet>,
+    /// The options a restart after a driver reset starts with ([`launch_options`])
+    restart_options: Vec<OsString>,
+    restart_host: Box<dyn gpu_restart::RestartHost>,
+}
+
+impl Shell {
+    /// After a driver reset the app has saved the project and the window cannot draw: tell the
+    /// user, end this run as a close would and start TextureCraft again
+    fn restart_after_gpu_reset(&mut self) {
+        let Some(reset) = self.app.gpu_reset().cloned() else {
+            return;
+        };
+
+        // The pipeline cache is not saved: it would read from the lost device
+        let exit_hook = self.exit_hook.take();
+        let finish = || {
+            texturecraft_engine::link_cmds::stop_running_cooks();
+            if let Some(hook) = exit_hook {
+                hook();
+            }
+        };
+        let restarted = gpu_restart::restart(&reset, &self.restart_options, self.restart_host.as_mut(), finish);
+        log::logger().flush();
+        std::process::exit(if restarted { 0 } else { 1 });
+    }
 }
 
 impl eframe::App for Shell {
@@ -233,6 +281,11 @@ impl eframe::App for Shell {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // The pen first: its pressure (the frame's pen force, not a touch) and, on native Wayland, its pointer input reach the app's hook
+        if let Some(tablet) = self.tablet.as_mut() {
+            tablet.raw_input_hook(ctx, raw);
+        }
+
         // Restore the frameless style after winit changes the window flags
         if let Some(guard) = self.window_frame.as_mut() {
             guard();
@@ -240,22 +293,72 @@ impl eframe::App for Shell {
 
         // The app's own hook: a drag holding the pointer reads its moves from it
         self.app.raw_input_hook(ctx, raw);
+
+        // The app's hook is the first to see a driver reset, before anything draws
+        self.restart_after_gpu_reset();
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.app.logic(ctx, frame);
+        self.restart_after_gpu_reset();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         texturecraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         self.app.ui(ui, frame);
+        self.restart_after_gpu_reset();
     }
 
     fn on_exit(&mut self) {
+        // MaterialCraft cooks must not outlive the desktop process
+        texturecraft_engine::link_cmds::stop_running_cooks();
+
+        self.app.save_shader_cache();
+
         if let Some(hook) = self.exit_hook.take() {
             hook();
         }
     }
+}
+
+/// Agents in the open window: while agents may use TextureCraft (with the suite's `AI-MCP` flag the
+/// ArtCraft Launcher's switch, Settings › AI agents; without it Edit › Settings › AI Agents › *Let AI
+/// agents use this window*), the agent link serves the control channel for `texturecraft-cli mcp` and publishes
+/// `agent-connection.json` in the settings folder `dir` (`texturecraft_ui_egui::agents`), with the
+/// agent settings Edit › Settings › AI Agents saves there. `--control` manages its own server for the
+/// whole run instead.
+fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control: Option<u16>) -> texturecraft_ui_egui::agents::Agents {
+    use texturecraft_automation::agents::{LAUNCHER_APP_ID, read_agents_file, write_settings};
+    // A file a crashed (or, on macOS, quit) launch left behind names a port nothing serves.
+    if let Some(dir) = &dir {
+        craft_control::agents::remove_stale_connection(dir);
+    }
+    let wake = ctx.clone();
+    let switch = craft_control::agents::AgentSwitch::watch(LAUNCHER_APP_ID, move || wake.request_repaint());
+    // The settings and the consent from one read, so they come from the same saved revision.
+    let (settings, connect_agents) = dir.as_deref().map(read_agents_file).unwrap_or_default();
+    let save_dir = dir.clone();
+    let save: texturecraft_ui_egui::agents::SaveFn = Box::new(move |settings, connect_agents| match &save_dir {
+        Some(dir) => write_settings(dir, settings, connect_agents),
+        None => Err("TextureCraft has no settings folder, so the agent settings can't be saved".into()),
+    });
+    let agents = texturecraft_ui_egui::agents::Agents::new(dir, version(), switch, settings, connect_agents, save);
+    match control {
+        Some(port) => agents.launched_with_control(port),
+        None => agents,
+    }
+}
+
+/// The options a restart starts with: this launch's Nightly profile (with the terminator the
+/// profile pair needs before other options) and `--gpu` / `--power-pref`
+fn launch_options(profile: &Profile, restart_options: Vec<OsString>) -> Vec<OsString> {
+    let mut options = Vec::new();
+    if let Profile::NightlyV1(root) = profile {
+        options.extend([craft_nightly::LAUNCH_PROFILE_FLAG.into(), craft_nightly::NIGHTLY_V1_CONTRACT.into(), craft_nightly::PROFILE_ROOT_FLAG.into()]);
+        options.extend([root.as_os_str().to_owned(), "--".into()]);
+    }
+    options.extend(restart_options);
+    options
 }
 
 /// A script driving the app gets no network check and no update prompt over its window.
@@ -288,6 +391,7 @@ fn report_launch_profile_error(error: &str) {
             eprintln!("texturecraft: {error}");
             return;
         }
+
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let _ = rfd::MessageDialog::new()
             .set_title(os_window::name_for(LaunchIdentity::NightlyV1))
@@ -310,6 +414,7 @@ fn prepare_launch() -> Option<Vec<OsString>> {
         let _ = writeln!(std::io::stdout(), "{}", build_flavor::version(build_flavor::COMPILED));
         return None;
     }
+
     let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
         report_launch_profile_error(&error.to_string());
         std::process::exit(2)
@@ -321,6 +426,7 @@ fn prepare_launch() -> Option<Vec<OsString>> {
         let _ = writeln!(std::io::stdout(), "{}", build_flavor::version(build_flavor::COMPILED));
         return None;
     }
+
     let identity = if early.profile.is_nightly() { LaunchIdentity::NightlyV1 } else { LaunchIdentity::Stable };
     if let Err(error) = initialize_nightly_process_identity().map_err(|error| error.to_string()).and_then(|()| os_window::select_identity(identity)) {
         report_launch_profile_error(&error);
@@ -380,18 +486,25 @@ fn main() {
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // A message box needs the main thread on macOS; other threads' panics are only logged
-        fatal(&format!("internal error: {info}"), std::thread::current().name() == Some("main"));
+        fatal(&format!("internal error: {info}{}", texturecraft_ui_egui::gpu_incident::crash_report()), std::thread::current().name() == Some("main"));
         previous_hook(info);
     }));
 
     // Scripted runs use temporary files to protect saved settings
-    // An explicit eframe path keeps app.ron with ui.json and errors.log despite the app ID
     let no_prefs_path =
         std::env::var_os("TEXTURECRAFT_NO_PREFS").map(|_| std::env::temp_dir().join(format!("texturecraft-noprefs-{}.ron", std::process::id())));
+
+    // An explicit eframe path keeps app.ron beside ui.json despite the app ID
     let persistence_path = no_prefs_path.clone().or_else(|| storage_dir().map(|dir| dir.join("app.ron")));
     let ui_file = no_prefs_path.as_ref().map(|path| path.with_extension("json")).or_else(|| storage_dir().map(|folder| folder.join("ui.json")));
-    if let Some(file) = &ui_file {
-        let log = if persistence_path.is_some() { file.with_extension("performance.log") } else { file.with_file_name("performance.log") };
+    let diagnostic_log = texturecraft_engine::log::gpu_diagnostics_enabled()
+        .then(|| std::env::var_os("TEXTURECRAFT_GPU_DIAGNOSTICS_LOG"))
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(log) = diagnostic_log.or_else(|| {
+        ui_file.as_ref().map(|file| if persistence_path.is_some() { file.with_extension("performance.log") } else { file.with_file_name("performance.log") })
+    }) {
         texturecraft_engine::log::set_performance_log_path(log);
     }
     if let Some(file) = &ui_file {
@@ -446,9 +559,14 @@ fn main() {
     }
 
     let control = args.control;
+    let confined = args.roots;
+    let restart_options = launch_options(launch_profile::current(), args.restart_options);
+    let restart_host = Box::new(gpu_restart::SystemRestart { controlled: control.is_some() });
 
-    // Nightly records one owner per profile so the next launch can report an unclean exit
-    // The record carries no document name, path or diagnostics
+    // Agent discovery applies only to the persistent non-nightly profile
+    let agents_dir = (!nightly && no_prefs_path.is_none()).then(storage_dir);
+
+    // A per-profile owner record detects unclean exits without recording document details
     let (nightly_session, session_health_warning) = match nightly_session::Session::begin_with_health(
         launch_profile::current().root(),
         build_flavor::BUILT_VERSION,
@@ -491,6 +609,7 @@ fn main() {
 
             texturecraft_ui_egui::framework::install(&cc.egui_ctx, frame_decision, backend)?;
             let frame_guard = window_frame::service(cc, matches!(title_bar, TitleBar::App(_)));
+            TextureCraftApp::configure_shader_cache(build_flavor::BUILT_VERSION);
             let mut app = TextureCraftApp::new(cc, session);
             app.title_bar = title_bar;
             app.set_startup_update_check(checks_for_updates_at_start(control));
@@ -498,7 +617,10 @@ fn main() {
                 texturecraft_ui_egui::import_ui::ask(&mut app, texturecraft_engine::import_cmds::ImportTask::path(f));
             }
             if let Some(port) = control {
-                app.control = Some(control_server::start(port, cc.egui_ctx.clone()));
+                app.control = Some(control_server::start(port, cc.egui_ctx.clone(), confined));
+            }
+            if let Some(dir) = agents_dir {
+                app.agents = Some(agents(&cc.egui_ctx, dir, control));
             }
             if previous_nightly_unclean || session_health_warning {
                 use texturecraft_ui_egui::i18n::tr;
@@ -509,7 +631,15 @@ fn main() {
                 });
                 notice_shown_in_window.store(previous_nightly_unclean, std::sync::atomic::Ordering::Relaxed);
             }
-            Ok(Box::new(Shell { app, window_frame: frame_guard, exit_hook: Some(Box::new(finish_at_exit)) }))
+            let tablet = craft_tablet::egui::Tablet::start(&cc.egui_ctx, cc.winit_window().cloned(), craft_tablet::egui::Options::new("texturecraft"));
+            Ok(Box::new(Shell {
+                app,
+                window_frame: frame_guard,
+                exit_hook: Some(Box::new(finish_at_exit)),
+                tablet: Some(tablet),
+                restart_options,
+                restart_host,
+            }))
         }),
     );
 
@@ -555,18 +685,42 @@ fn fatal(msg: &str, dialog: bool) {
 mod tests {
     use super::*;
 
+    /// `texturecraft-cli mcp` finds the window's connection file in the folder the app keeps its
+    /// settings in; it looks it up without eframe, so the two must name the same folder.
+    #[test]
+    fn the_cli_looks_for_agents_in_the_apps_settings_folder() {
+        assert_eq!(texturecraft_automation::agents::stable_settings_dir(), eframe::storage_dir(APP_NAME));
+    }
+
     #[test]
     fn parses_gpu_and_power_preference_args() {
         let args = parse_args_from(["--gpu".to_string(), "nvidia".to_string()]).unwrap().unwrap();
+
         assert_eq!(args.gpu.as_deref(), Some("nvidia"));
         assert_eq!(args.power_pref, None);
 
         let args = parse_args_from(["--power-pref".to_string(), "high".to_string()]).unwrap().unwrap();
+
         assert_eq!(args.power_pref, Some(eframe::wgpu::PowerPreference::HighPerformance));
 
         let args = parse_args_from(["--power-pref".to_string(), "low".to_string(), "--gpu".to_string(), "3080".to_string()]).unwrap().unwrap();
+
         assert_eq!(args.power_pref, Some(eframe::wgpu::PowerPreference::LowPower));
         assert_eq!(args.gpu.as_deref(), Some("3080"));
+    }
+
+    #[test]
+    fn parses_and_validates_control_roots() {
+        let dir = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        let file = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+
+        assert!(!parse_args_from(["--empty".to_owned()]).unwrap().unwrap().roots);
+        for flag in ["--read-root", "--write-root", "--automation-read-root", "--automation-write-root"] {
+            let args = parse_args_from([flag.to_owned(), dir.clone()]).unwrap().unwrap();
+            assert!(args.roots, "{flag}");
+            assert!(parse_args_from([flag.to_owned()]).is_err(), "{flag} needs a directory");
+            assert!(parse_args_from([flag.to_owned(), file.clone()]).is_err(), "{flag} rejects files");
+        }
     }
 
     #[test]
@@ -615,6 +769,27 @@ mod tests {
         {
             use std::os::unix::ffi::OsStringExt as _;
             assert!(launch_arguments(vec![OsString::from_vec(vec![b'a', 0xff, b'b'])]).is_err());
+        }
+    }
+
+    /// After a driver reset the new process must start in the same profile, on the same GPU, with the saved project
+    #[test]
+    fn a_restart_keeps_the_profile_and_the_gpu_choice_and_opens_the_project() {
+        use launch_profile::{BuildFlavor, StartupOptions};
+
+        let spec = profile_root::spec();
+        let root = std::path::PathBuf::from(if cfg!(windows) { r"C:\NightlyData\profiles\texturecraft" } else { "/nightly-data/profiles/texturecraft" });
+        for (flavor, profile) in [(BuildFlavor::Stable, Profile::Stable), (BuildFlavor::NightlyV1, Profile::NightlyV1(root))] {
+            for gpu in [Vec::new(), vec![OsString::from("--gpu"), OsString::from("nvidia")]] {
+                let arguments = gpu_restart::restart_arguments(&launch_options(&profile, gpu.clone()), Some(std::path::Path::new("--copy.tcraft")));
+
+                let launch = craft_nightly::parse_startup(flavor, &spec, arguments.clone(), &StartupOptions::new()).unwrap();
+                let args = parse_args_from(launch_arguments(launch.passthrough_args).unwrap()).unwrap().unwrap();
+
+                assert_eq!(launch.profile, profile, "{arguments:?}");
+                assert_eq!(args.file.as_deref(), Some("--copy.tcraft"), "{arguments:?}");
+                assert_eq!(args.restart_options, gpu, "{arguments:?}");
+            }
         }
     }
 
@@ -694,7 +869,14 @@ mod tests {
         let builder = egui_kittest::Harness::builder()
             .with_size(egui::vec2(DEFAULT_SIZE[0], DEFAULT_SIZE[1]))
             .with_context_setup(texturecraft_ui_egui::framework::install_headless);
-        let mut harness = builder.build_eframe(|cc| Shell { app: TextureCraftApp::new(cc, session), window_frame: None, exit_hook: None });
+        let mut harness = builder.build_eframe(|cc| Shell {
+            app: TextureCraftApp::new(cc, session),
+            window_frame: None,
+            exit_hook: None,
+            tablet: None,
+            restart_options: Vec::new(),
+            restart_host: Box::new(gpu_restart::SystemRestart { controlled: true }),
+        });
         harness.run_steps(4);
         let layer = harness.state_mut().app.run("layer.add.fill", serde_json::json!({})).unwrap()["layer"].clone();
         harness.state_mut().app.run("layer.fill.projection", serde_json::json!({"layer": layer, "projection": "triplanar"})).unwrap();

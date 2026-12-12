@@ -6,6 +6,11 @@ pub(super) const BEGIN_GROUP: u32 = 200;
 pub(super) const END_GROUP: u32 = 201;
 pub(super) const PASSTHROUGH_GROUP: u32 = u32::MAX;
 
+/// The bit of a BEGIN_GROUP's `ids[3]` (beside its END_GROUP's operation) that draws the folder
+/// whole for a flatten probe: its mask still publishes its anchor points, but counts as 1
+/// (`OPEN_GROUP` in WGSL)
+pub(super) const OPEN_GROUP: u32 = 0x8000_0000;
+
 #[path = "composite_group/group_plan.rs"]
 mod group_plan;
 #[path = "composite_group/stack_work.rs"]

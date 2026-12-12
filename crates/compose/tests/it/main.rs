@@ -1,3 +1,4 @@
+mod cache_and_instances;
 mod generator_custom_grunge;
 mod generator_dripping_rust;
 mod generator_fixture;

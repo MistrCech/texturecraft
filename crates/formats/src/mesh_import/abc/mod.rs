@@ -15,18 +15,9 @@ const DEFAULT_MATERIAL: &str = "Default";
 const MAX_DEPTH: usize = 256;
 
 fn limits() -> craft_mesh::Limits {
-    craft_mesh::Limits {
-        max_vertices: super::MAX_VERTICES,
-        max_triangles: texturecraft_geom::MAX_TRIANGLES,
-        max_face_corners: super::MAX_VERTICES,
-        max_meshes: super::MAX_VERTICES,
-        max_parts: super::MAX_VERTICES,
-        max_materials: super::MAX_VERTICES,
-        max_nodes: 1_000_000,
-        max_depth: MAX_DEPTH,
-        max_data_bytes: super::MAX_MESH_FILE_BYTES as usize,
-        max_extras: 100_000,
-    }
+    const MAX_NODES: usize = 1_000_000;
+
+    craft_mesh::Limits { max_nodes: MAX_NODES, max_depth: MAX_DEPTH, ..super::mesh_reader_limits() }
 }
 
 fn convert(e: craft_mesh::Error) -> FormatError {
@@ -59,6 +50,7 @@ fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
         if visits > lim.max_nodes || depth > lim.max_depth {
             return Err(FormatError::TooLarge("Alembic objects are nested too deeply or shared too often".into()));
         }
+
         let node = scene.nodes.get(id).ok_or_else(|| malformed(KIND, "node index out of range"))?;
         let world = parent * to_mat(node.transform);
 

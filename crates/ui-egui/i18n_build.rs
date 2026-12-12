@@ -4,7 +4,7 @@ use std::path::Path;
 
 /// The catalogs' Rust includes and the distinct characters they use, sorted: the web build cuts
 /// its CJK interface face to those characters.
-#[allow(dead_code)] // used by tests/i18n_build.rs, not by build.rs
+#[allow(dead_code)] // used by tests/it/i18n_build.rs, not by build.rs
 pub fn collect(dir: Option<&Path>, required: bool) -> Result<(String, Vec<char>), String> {
     collect_into(dir, required, None)
 }

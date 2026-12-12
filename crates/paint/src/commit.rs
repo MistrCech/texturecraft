@@ -25,6 +25,9 @@ struct Blend<'a> {
     value: &'a [f32],
     stencil_color: bool,
     carried: Option<&'a TileImage>,
+    /// The stroke alpha of this image when it differs from the stroke's (a smudge of one layer
+    /// gives each channel only where the layer has it)
+    alpha: Option<&'a TileImage>,
     gray: Option<&'a MaskGray>,
 }
 
@@ -36,14 +39,15 @@ fn over(img: &mut TileImage, b: &Blend, src: &CommitSource, mut staged: Option<S
     let comps = img.comps();
     let empty = empty_texel(b.kind, comps);
     let key = BlendKey::new(b, src);
+    let stroke_alpha = b.alpha.unwrap_or(src.alpha);
 
     // Compute replacement tiles in parallel while undo snapshots share the old tiles
     let image = &*img;
-    let tiles: Vec<_> = src.tiles.iter().map(|&t| (t, staged.as_mut().and_then(|s| s.take(image, src.alpha, &key, &empty, t)))).collect();
+    let tiles: Vec<_> = src.tiles.iter().map(|&t| (t, staged.as_mut().and_then(|s| s.take(image, stroke_alpha, &key, &empty, t)))).collect();
     let updated: Vec<((u32, u32), Vec<u16>)> = tiles
         .into_par_iter()
         .filter_map(|((tx, ty), staged)| {
-            let a = src.alpha.tile(tx, ty)?;
+            let a = stroke_alpha.tile(tx, ty)?;
             if let Some((data, true)) = staged {
                 return Some(((tx, ty), data));
             }
@@ -189,6 +193,12 @@ struct StagedTile {
     data: Vec<u16>,
 }
 
+impl StagedTile {
+    fn matches_source(&self, source: Option<&TileData>, components: usize) -> bool {
+        self.data.len() == TILE_AREA * components && self.from.as_ref().map(Arc::as_ptr) == source.map(Arc::as_ptr)
+    }
+}
+
 /// The staged tiles of one image and what pre-blended ones were blended with.
 #[derive(Debug, Default)]
 struct StagedImage {
@@ -197,61 +207,72 @@ struct StagedImage {
 }
 
 impl StagedImage {
-    /// The staged tile `t` for a commit with `key` and the stroke `alpha`, when it still
+    /// The staged tile at `coordinates` for a commit with `key` and the stroke `alpha`, when it still
     /// matches `image` (the document can change while a stroke is drawn, e.g. through an
     /// agent's command): `(data, true)` when it is final, `(copy of the image tile, false)`
     /// when it still needs blending.
-    fn take(&mut self, image: &TileImage, alpha: &TileImage, key: &BlendKey, empty: &[u16], t: (u32, u32)) -> Option<(Vec<u16>, bool)> {
-        let mut e = self.tiles.remove(&t)?;
-        let current = image.tile_handle(t.0, t.1);
-        let same = |a: Option<&TileData>, b: Option<&TileData>| match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        };
-        if !same(e.from.as_ref(), current) || e.data.len() != TILE_AREA * image.comps() {
+    fn take(&mut self, image: &TileImage, alpha: &TileImage, key: &BlendKey, empty: &[u16], coordinates: (u32, u32)) -> Option<(Vec<u16>, bool)> {
+        let mut tile = self.tiles.remove(&coordinates)?;
+        let current = image.tile_handle(coordinates.0, coordinates.1);
+        if !tile.matches_source(current, image.comps()) {
             return None;
         }
 
-        if e.alpha.is_some() && self.key.as_ref() == Some(key) && same(e.alpha.as_ref(), alpha.tile_handle(t.0, t.1)) {
-            return Some((e.data, true));
+        if let Some(staged_alpha) = &tile.alpha
+            && self.key.as_ref() == Some(key)
+            && alpha.tile_handle(coordinates.0, coordinates.1).is_some_and(|current_alpha| Arc::ptr_eq(staged_alpha, current_alpha))
+        {
+            return Some((tile.data, true));
         }
 
-        if e.alpha.is_some() {
+        if tile.alpha.is_some() {
             // Discard blends for superseded stroke alpha
-            fill_from(&mut e.data, e.from.as_deref().map(Vec::as_slice), empty);
+            fill_from(&mut tile.data, tile.from.as_deref().map(Vec::as_slice), empty);
         }
-        Some((e.data, false))
+
+        Some((tile.data, false))
     }
 
-    /// Prepare the tiles `src.tiles` of `img` (re-blending those staged before): a copy of the
+    /// Prepare the tiles `source.tiles` of `image` (re-blending those staged before): a copy of the
     /// image tile, blended with the stroke when it has no stencil or carried values
     /// (those blend at the commit)
-    fn stage(&mut self, img: Option<&TileImage>, comps: usize, b: &Blend, src: &CommitSource) {
-        let key = BlendKey::new(b, src);
+    fn stage(&mut self, image: Option<&TileImage>, components: usize, blend: &Blend, source: &CommitSource) {
+        let key = BlendKey::new(blend, source);
         if self.key.as_ref() != Some(&key) {
             // A changed dependency invalidates the staged blend
             self.tiles.clear();
             self.key = Some(key);
         }
-        let blend = src.per_texel.is_none() && b.carried.is_none();
-        let empty = empty_texel(b.kind, comps);
-        let todo: Vec<((u32, u32), Option<StagedTile>)> = src.tiles.iter().map(|t| (*t, self.tiles.remove(t))).collect();
+
+        let stroke_alpha = blend.alpha.unwrap_or(source.alpha);
+        let preblend = source.per_texel.is_none() && blend.carried.is_none();
+        let empty = empty_texel(blend.kind, components);
+        let todo: Vec<((u32, u32), Option<StagedTile>)> = source.tiles.iter().map(|t| (*t, self.tiles.remove(t))).collect();
         let staged: Vec<((u32, u32), StagedTile)> = todo
             .into_par_iter()
             .filter_map(|((tx, ty), old)| {
-                let from = img.and_then(|i| i.tile_handle(tx, ty));
-
-                // Erasing can only change an existing tile
-                if from.is_none() && src.erase {
+                let alpha = stroke_alpha.tile_handle(tx, ty);
+                if blend.alpha.is_some() && alpha.is_none() {
                     return None;
                 }
 
-                let mut data = old.map(|o| o.data).unwrap_or_default();
+                let from = image.and_then(|i| i.tile_handle(tx, ty));
+
+                // Erasing can only change an existing tile
+                if from.is_none() && source.erase {
+                    return None;
+                }
+
+                // Pickups and stencils reuse the unblended destination until its source tile changes
+                let mut data = match old {
+                    Some(tile) if !preblend && tile.alpha.is_none() && tile.matches_source(from, components) => return Some(((tx, ty), tile)),
+                    Some(tile) => tile.data,
+                    None => Vec::new(),
+                };
                 fill_from(&mut data, from.map(|f| f.as_slice()), &empty);
-                let alpha = src.alpha.tile_handle(tx, ty).filter(|_| blend).cloned();
+                let alpha = alpha.filter(|_| preblend).cloned();
                 if let Some(a) = &alpha {
-                    blend_tile(&mut data, comps, a, (tx, ty), b, src, None);
+                    blend_tile(&mut data, components, a, (tx, ty), blend, source, None);
                 }
                 Some(((tx, ty), StagedTile { from: from.cloned(), alpha, data }))
             })
@@ -324,6 +345,7 @@ fn layer_blend<'a>(c: Channel, values: &'a BTreeMap<Channel, [f32; 3]>, src: &Co
         value: value.get(..c.components()).unwrap_or(value),
         stencil_color: c == Channel::BaseColor,
         carried: src.carried.and_then(|m| m.get(&c)),
+        alpha: src.carried_alpha.and_then(|m| m.get(&c)),
         gray: None,
     }
 }
@@ -339,7 +361,7 @@ fn mask_value(gray: &MaskGray) -> [f32; 1] {
 /// How a mask stroke painting `gray` blends (`value` from [`mask_value`])
 fn mask_blend<'a>(gray: &'a MaskGray, value: &'a [f32; 1]) -> Blend<'a> {
     let gray = matches!(gray, MaskGray::Image { .. }).then_some(gray);
-    Blend { kind: ChannelKind::Scalar, value, stencil_color: false, carried: None, gray }
+    Blend { kind: ChannelKind::Scalar, value, stencil_color: false, carried: None, alpha: None, gray }
 }
 
 /// Per-texel override of a stroke: `(x, y)` → (base color, alpha factor), None = no paint; a None color keeps the stroke's own value
@@ -356,6 +378,9 @@ pub struct CommitSource<'a> {
     pub per_texel: Option<TexelFn<'a>>,
     /// Clone and smudge: straight values per channel carried by the stroke (replace `values`).
     pub carried: Option<&'a BTreeMap<Channel, TileImage>>,
+    /// Smudge of one layer: per channel, the stroke alpha that replaces `alpha` (see
+    /// [`crate::Pickup::channel_alphas`]).
+    pub carried_alpha: Option<&'a BTreeMap<Channel, TileImage>>,
     /// Scalar values sampled from a mask by clone or smudge.
     pub carried_mask: Option<&'a TileImage>,
 }
@@ -364,7 +389,11 @@ pub struct CommitSource<'a> {
 /// channel of the layer, or only those in `values` when it is not empty). `staging` holds the
 /// tiles prepared while the stroke was drawn (empty for one-shot fills).
 pub fn commit_layer(pixels: &mut PixelStore, layer: LayerId, size: (u32, u32), values: &BTreeMap<Channel, [f32; 3]>, src: CommitSource, staging: &mut Staging) {
-    let channels = commit_channels(pixels, layer, values, src.erase);
+    let mut channels = commit_channels(pixels, layer, values, src.erase);
+    if let Some(alphas) = src.carried_alpha {
+        channels.retain(|channel| alphas.get(channel).is_none_or(|alpha| src.tiles.iter().any(|&(x, y)| alpha.is_allocated(x, y))));
+    }
+
     for &c in &channels {
         pixels.layer_mut(layer, c, size);
     }
@@ -396,7 +425,7 @@ pub fn commit_layer_texels(pixels: &mut PixelStore, layer: LayerId, size: (u32, 
         let src = CommitSource { per_texel: Some(&per_texel), erase: false, carried: None, ..src };
         let zero = [0.0f32; 3];
         let value = zero.get(..c.components()).unwrap_or(&zero);
-        over(img, &Blend { kind: c.kind(), value, stencil_color: true, carried: None, gray: None }, &src, None);
+        over(img, &Blend { kind: c.kind(), value, stencil_color: true, carried: None, alpha: None, gray: None }, &src, None);
     });
 }
 
@@ -421,12 +450,12 @@ pub fn commit_mask_texels(
     let per_texel = |x: u32, y: u32| grey(x, y).map(|(g, a)| (Some([unit(g); 3]), unit(a)));
     let src = CommitSource { per_texel: Some(&per_texel), ..src };
     let img = pixels.mask_mut(effect, size);
-    over(img, &Blend { kind: ChannelKind::Scalar, value: &[0.0], stencil_color: true, carried: None, gray: None }, &src, None);
+    over(img, &Blend { kind: ChannelKind::Scalar, value: &[0.0], stencil_color: true, carried: None, alpha: None, gray: None }, &src, None);
 }
 
 /// Commit a stroke into a coverage-only image (1 component), e.g. the quick mask
 pub fn commit_coverage(img: &mut TileImage, src: CommitSource) {
-    over(img, &Blend { kind: ChannelKind::Scalar, value: &[], stencil_color: false, carried: None, gray: None }, &src, None);
+    over(img, &Blend { kind: ChannelKind::Scalar, value: &[], stencil_color: false, carried: None, alpha: None, gray: None }, &src, None);
 }
 
 #[cfg(test)]
@@ -434,7 +463,7 @@ mod tests {
     use super::*;
 
     fn src<'a>(alpha: &'a TileImage, tiles: &'a BTreeSet<(u32, u32)>, opacity: f32, erase: bool) -> CommitSource<'a> {
-        CommitSource { alpha, tiles, opacity, erase, per_texel: None, carried: None, carried_mask: None }
+        CommitSource { alpha, tiles, opacity, erase, per_texel: None, carried: None, carried_alpha: None, carried_mask: None }
     }
 
     fn alpha(v: f32) -> (TileImage, BTreeSet<(u32, u32)>) {

@@ -6,14 +6,9 @@ pub struct SaveOutput {
     pub(super) project_id: u64,
     pub(super) saved_revision: Option<u64>,
     pub(super) adopt: bool,
-    pub(super) replay_omitted: bool,
 }
 
 impl SaveOutput {
-    pub fn replay_omitted(&self) -> bool {
-        self.replay_omitted
-    }
-
     /// Apply the saved path without clearing edits made since the snapshot.
     pub fn apply(&self, session: &mut Session) {
         if session.project_id != self.project_id {
@@ -30,8 +25,5 @@ impl SaveOutput {
         }
 
         session.log.info("Project", format!("Saved {}", self.path));
-        if self.replay_omitted {
-            session.log.warn("Project", super::REPLAY_OMITTED_WARNING);
-        }
     }
 }

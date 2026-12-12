@@ -1,5 +1,10 @@
 //! Cheap shelf previews on a unit sphere: plain materials and library filters (smart ones use [`crate::orb_preview`])
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use rayon::prelude::*;
 use texturecraft_compose::pattern::{Coords, procedural};
 use texturecraft_core::{
@@ -8,6 +13,7 @@ use texturecraft_core::{
 };
 use texturecraft_geom::glam::{Vec2, Vec3};
 
+use crate::composite_device::{CompositeDevice, CompositeJob};
 use crate::materials::{Builder, build};
 
 /// Linear material values of one preview pixel.
@@ -107,10 +113,31 @@ fn magnified(f: Filter, k: f32) -> Filter {
 
 /// Preview of library filter `id` (see [`crate::filter_lib`]): a sample material (colorful
 /// clouds, checker roughness, cell bumps) with the filter on its content, composited by the
-/// compositor on a plane and laid over the sphere (None for an unknown id).
-pub fn filter(id: &str, size: usize) -> Option<Vec<Option<Sample>>> {
-    let res = u32::try_from(size).ok()?.max(1);
-    let kind = match crate::filter_lib::build(id, &serde_json::Value::Null).ok()? {
+/// compositor on a plane and laid over the sphere (None for an unknown id). `device` composites
+/// on the GPU unless it refuses the material; its error is returned, not redone on the CPU.
+pub fn filter(id: &str, size: usize, device: Option<&dyn CompositeDevice>) -> Result<Option<Vec<Option<Sample>>>, String> {
+    filter_with_cancel(id, size, device, None)
+}
+
+/// Render a shelf filter while its owner still wants the result.
+pub fn filter_with_cancel(
+    id: &str,
+    size: usize,
+    device: Option<&dyn CompositeDevice>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Vec<Option<Sample>>>, String> {
+    let Ok(res) = u32::try_from(size) else { return Ok(None) };
+    let res = res.max(1);
+    let Some(project) = filter_project(id, res) else { return Ok(None) };
+    render_filter_preview(&project, size, res, device, cancel)
+}
+
+/// The small material used by an actual filter tile. Preparing its pipeline needs only this
+/// description, so native startup can warm it without baking surfaces or rendering pixels.
+pub fn filter_project(id: &str, res: u32) -> Option<Project> {
+    let res = res.max(1);
+    let kind = crate::filter_lib::build(id, &serde_json::Value::Null).ok()?;
+    let kind = match kind {
         // Transform changes nothing as the library adds it: its picture shows it scaled and turned
         EffectKind::Filter(Filter::Transform(transform)) => {
             EffectKind::Filter(Filter::Transform(TileTransform { scaling: [2.0, 2.0], rotation: 30.0, ..transform }))
@@ -121,12 +148,10 @@ pub fn filter(id: &str, size: usize) -> Option<Vec<Option<Sample>>> {
 
     // The filters that shape a mask's edge read where values cross 0.5: they get black and white shapes, where the clouds would leave them black
     let shapes = matches!(kind, EffectKind::Filter(Filter::BevelSmooth(_) | Filter::DirectionalDistance(_)));
-    render_filter_preview(kind, size, res, shapes)
+    sample_material(kind, res, shapes)
 }
 
-fn render_filter_preview(kind: EffectKind, size: usize, res: u32, shapes: bool) -> Option<Vec<Option<Sample>>> {
-    let mesh = texturecraft_geom::primitives::plane(2.0, 2);
-    let gbuf = texturecraft_geom::UvGBuffer::new(&mesh, 0, res, res);
+fn sample_material(kind: EffectKind, res: u32, shapes: bool) -> Option<Project> {
     let mut p = Project::new("preview", "");
     p.texture_sets.push(TextureSet::new("preview", 0, res));
     let procedural =
@@ -143,33 +168,74 @@ fn render_filter_preview(kind: EffectKind, size: usize, res: u32, shapes: bool) 
     let mut layer = Layer::new(p.alloc_id(), "sample", LayerKind::Fill(fill), &CHANNELS);
     layer.content_effects.push(Effect::new(p.alloc_id(), kind));
     p.insert_layer(0, layer, None, false).ok()?;
+    Some(p)
+}
+
+fn render_filter_preview(
+    p: &Project,
+    size: usize,
+    res: u32,
+    device: Option<&dyn CompositeDevice>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Vec<Option<Sample>>>, String> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if cancelled() {
+        return Err("the preview was cancelled".into());
+    }
+
+    let mesh = Arc::new(texturecraft_geom::primitives::plane(2.0, 2));
+    let gbuf = Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, res, res));
     let (pixels, baked, images) = (Default::default(), Default::default(), Default::default());
+    let side = res as usize;
+    let texels = (0..side * side).map(|index| ((index % side) as u32, (index / side) as u32));
+    let job = CompositeJob { project: p, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0, padding: None, cancel };
+    let samples = match crate::composite_device::samples(device, &job, texels)? {
+        Some(samples) => samples,
+        None => {
+            if cancelled() {
+                return Err("the preview was cancelled".into());
+            }
+
+            cpu_samples(p, &mesh, &gbuf, (&pixels, &baked, &images), res)
+        }
+    };
+    if cancelled() {
+        return Err("the preview was cancelled".into());
+    }
+
+    Ok(Some(sphere_normals(size).enumerate().map(|(i, n)| n.and_then(|_| samples.get(i).copied())).collect()))
+}
+
+/// The preview material's values at every texel, composited on the CPU
+fn cpu_samples(
+    p: &Project,
+    mesh: &texturecraft_geom::Mesh,
+    gbuf: &texturecraft_geom::UvGBuffer,
+    (pixels, baked, images): (&texturecraft_compose::PixelStore, &texturecraft_compose::BakedMaps, &texturecraft_compose::ImageStore),
+    res: u32,
+) -> Vec<Sample> {
     let inp = texturecraft_compose::Inputs {
-        project: &p,
+        project: p,
         ts: 0,
-        mesh: &mesh,
-        gbuf: &gbuf,
-        pixels: &pixels,
-        baked: &baked,
+        mesh,
+        gbuf,
+        pixels,
+        baked,
         block_scales: p.texture_set(0).map(|set| set.block_scales()).unwrap_or_default(),
         preview: None,
-        images: &images,
+        images,
         graphs: texturecraft_compose::GraphStore::empty(),
         bounds: mesh.bounds(),
     };
     let mut out = texturecraft_compose::Composite::new(&CHANNELS, res);
     texturecraft_compose::composite_tiles(&inp, &mut out, &texturecraft_compose::all_tiles(res, res));
-    Some(
-        sphere_normals(size)
-            .enumerate()
-            .map(|(i, n)| {
-                n?;
-                let (x, y) = ((i % size) as u32, (i / size) as u32);
-                let [base, metal, rough, height] = CHANNELS.map(|c| out.value(c, x, y));
-                Some(Sample { base, metallic: metal[0], roughness: rough[0], height: height[0] })
-            })
-            .collect(),
-    )
+    (0..res)
+        .flat_map(|y| (0..res).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let [base, metal, rough, height] = CHANNELS.map(|c| out.value(c, x, y));
+            Sample { base, metallic: metal[0], roughness: rough[0], height: height[0] }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -200,16 +266,16 @@ mod tests {
             assert!(finite(&center), "{id}");
             assert!(pixels[0].is_none(), "corners are outside the sphere");
         }
-        assert!(material("nope", size).is_none() && filter("nope", size).is_none());
+        assert!(material("nope", size).is_none() && filter("nope", size, None).unwrap().is_none());
 
         let size = 24;
         for library_filter in crate::filter_lib::FILTERS {
             let id = library_filter.id;
-            let pixels = filter(id, size).unwrap_or_else(|| panic!("{id}"));
+            let pixels = filter(id, size, None).unwrap().unwrap_or_else(|| panic!("{id}"));
             let center = pixels[size / 2 * size + size / 2].unwrap_or_else(|| panic!("{id}"));
             assert!(finite(&center), "{id}");
         }
-        let (plain, warped) = (filter("levels", size).unwrap(), filter("warp", size).unwrap());
+        let (plain, warped) = (filter("levels", size, None).unwrap().unwrap(), filter("warp", size, None).unwrap().unwrap());
         assert!(plain != warped, "the warp shows in its preview");
     }
 
@@ -219,9 +285,10 @@ mod tests {
         let size = SIDE_PX as usize;
 
         // Use the same checker input with an inactive filter
-        let checker = render_filter_preview(EffectKind::Filter(Filter::InvertOff), size, SIDE_PX, true).unwrap();
+        let plain = sample_material(EffectKind::Filter(Filter::InvertOff), SIDE_PX, true).unwrap();
+        let checker = render_filter_preview(&plain, size, SIDE_PX, None, None).unwrap().unwrap();
         for id in ["bevelSmooth", "directionalDistance"] {
-            let pixels = filter(id, size).unwrap();
+            let pixels = filter(id, size, None).unwrap().unwrap();
             assert!(pixels != checker, "{id}: the preview shows the unchanged checker");
             let lit: Vec<f32> = pixels.into_iter().flatten().map(|sample| sample.base.iter().sum::<f32>() / 3.0).collect();
             let bright = lit.iter().filter(|value| **value > 0.25).count();

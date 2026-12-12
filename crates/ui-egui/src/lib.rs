@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 mod alpha_choice;
 mod alpha_sheet;
 mod anchor_properties;
@@ -68,8 +70,11 @@ mod generator_section_rows;
 mod generator_slot;
 mod generator_wear_rows;
 pub mod gpu;
+pub mod gpu_incident;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod gpu_port_gate;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_reset;
 mod graph_params;
 mod gray_slider;
 mod grid_tile;
@@ -140,6 +145,7 @@ mod placement;
 mod pointer_lock;
 mod popup_drag;
 mod press_edit;
+mod preview_device;
 mod preview_dots;
 mod preview_image;
 mod preview_request;
@@ -175,6 +181,7 @@ mod section_page;
 #[cfg(not(target_arch = "wasm32"))]
 mod session_log_file;
 pub mod settings_window;
+mod shader_compile_notice;
 pub mod shader_settings;
 pub mod shelf;
 pub mod shelf_custom_preview;
@@ -219,6 +226,7 @@ pub mod ui_state_store;
 pub mod unavailable;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod updates_ui;
+mod user_activity;
 pub mod uv_paint_point;
 mod uv_tile_grid;
 mod uv_view_map;
@@ -226,6 +234,8 @@ mod view_mode_picker;
 pub mod viewport;
 mod viewport_mesh_bounds;
 mod warp_checker;
+#[cfg(target_arch = "wasm32")]
+pub mod web_assets;
 pub mod web_files;
 pub mod widgets;
 pub mod windows;
@@ -244,6 +254,7 @@ pub use control::ControlRequest;
 pub use high_poly_job::HighPolyJob;
 pub use running_bake::RunningBake;
 pub use state::UiState;
+pub use texturecraft_render::gpu_memory;
 
 /// The app as the updater knows it: its releases, and the icon and color of its update prompt.
 #[cfg(not(target_arch = "wasm32"))]
@@ -307,7 +318,13 @@ pub struct Toast {
     announce: bool,
 }
 
+mod paint_release;
+
 pub struct TextureCraftApp {
+    paint_release: paint_release::PaintRelease,
+    /// When the user last gave input, and the flag preview work checks before it starts (`user_activity`)
+    activity_clock: user_activity::ActivityClock,
+    activity: Arc<user_activity::UserActivity>,
     pub session: Session,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) session_log_file: Option<session_log_file::SessionLogFile>,
@@ -328,9 +345,14 @@ pub struct TextureCraftApp {
     ui_store: ui_state_store::UiStateStore,
     pub gpu: Option<gpu::GpuLink>,
     pub control: Option<std::sync::mpsc::Receiver<ControlRequest>>,
+    /// Agents in the open window through the ArtCraft Launcher's switch (set by the host).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub agents: Option<agents::Agents>,
     pub toasts: Vec<Toast>,
     /// Texture sets the GPU could not hold, and the text of the one sticky toast naming them.
     pub(crate) gpu_memory: (Vec<String>, Option<String>),
+    /// The viewport's notice while composite pipelines compile (`ui.inspect`'s `shaderCompile`)
+    pub(crate) shader_compile: Option<shader_compile_notice::ShaderCompileNotice>,
     pub bake: Option<BakeJob>,
     /// What the bake running now has done so far, for the summary when it ends
     pub bake_report: bake_report::BakeReport,
@@ -351,6 +373,7 @@ pub struct TextureCraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     link_imports: Vec<link_import::LinkImport>,
     pub thumbs: thumbs::Thumbs,
+    histograms: histogram_cache::Histograms,
     /// The Layers panel's thumbnails and folded groups.
     pub layer_panel: layer_panel::LayerPanel,
     /// The Mesh Map Bakers rows' thumbnails
@@ -410,6 +433,10 @@ pub struct TextureCraftApp {
     pub(crate) docks: docking::LiveDock,
     /// The framework dialogs (the update dialogs), run once per pass after TextureCraft's own UI.
     pub framework_dialogs: craft_ui::dialog::DialogHost,
+    /// The native file panels behind the framework host's file service (Browse on the AI Agents page),
+    /// shown once per pass.
+    #[cfg(not(target_arch = "wasm32"))]
+    framework_files: craft_dialogs::service::FilePanels,
     /// Who TextureCraft is to the framework's dialogs.
     pub(crate) framework_host: std::sync::Arc<craft_host::Host>,
     /// The Copy, Cut and Paste the runtime took from a floating panel's window (`framework::clipboard_events`), for the
@@ -428,6 +455,12 @@ pub struct TextureCraftApp {
     project_name_editor_opening: Option<u64>,
     #[cfg(not(target_arch = "wasm32"))]
     autosave_notice: autosave_notice::AutosaveNotice,
+    /// Raised by the viewport device's lost callback when the driver reset the GPU (`gpu_reset`)
+    #[cfg(not(target_arch = "wasm32"))]
+    device_lost: Arc<std::sync::atomic::AtomicBool>,
+    /// What to tell the user and reopen after a driver reset, for the host to act on
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_reset: Option<gpu_reset::GpuReset>,
     /// The brightness and accent the style was last built for.
     styled: Option<(theme::Brightness, theme::Accent)>,
     /// Whether the window had focus last frame.
@@ -486,6 +519,9 @@ impl TextureCraftApp {
         let end_ms = now_ms();
         let ui_frame_ms = (end_ms - ui_start_ms) as f32;
         self.ui_ms = if self.ui_ms == 0.0 { ui_frame_ms } else { self.ui_ms * FRAME_AVERAGE_KEEP + ui_frame_ms * (1.0 - FRAME_AVERAGE_KEEP) };
+        if !self.histograms.shown {
+            self.histograms.hide();
+        }
         self.profiler.end_frame(end_ms, ui_frame_ms);
     }
 
@@ -501,10 +537,25 @@ impl TextureCraftApp {
         theme::install(&cc.egui_ctx);
         popup_drag::install(&cc.egui_ctx);
 
+        // The framework's file picks (Browse on the AI Agents page) go to native panels shown by `ui`
+        #[cfg(not(target_arch = "wasm32"))]
+        let (framework_files_service, framework_files) = {
+            let ctx = cc.egui_ctx.clone();
+            craft_dialogs::service::FileService::new(craft_dialogs::Wake::new(move || ctx.request_repaint()))
+        };
+
         // Bakes cast their rays on a GPU device of their own (created on the first bake)
         #[cfg(not(target_arch = "wasm32"))]
         texturecraft_engine::bake::install_gpu_tracer(Arc::new(texturecraft_render::gpu_bake::GpuBaker::new()));
-        let gpu = cc.wgpu_render_state.as_ref().map(|render_state| gpu::init(render_state, &cc.egui_ctx));
+        let activity = Arc::<user_activity::UserActivity>::default();
+        let device_lost = Arc::<std::sync::atomic::AtomicBool>::default();
+        let (gpu, gpu_error) = match cc.wgpu_render_state.as_ref().map(|rs| gpu::init(rs, &cc.egui_ctx, activity.clone(), device_lost.clone())).transpose() {
+            Ok(gpu) => (gpu, None),
+            Err(error) => {
+                session.log.error("GPU", error.clone());
+                (None, Some(error))
+            }
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let graph_accelerator = cc.wgpu_render_state.as_ref().filter(|_| gpu.as_ref().is_some_and(gpu::GpuLink::supports_gpu_layers)).map(|render_state| {
             Arc::new(texturecraft_render::gpu_graph::GraphAccelerator::new(
@@ -530,6 +581,9 @@ impl TextureCraftApp {
 
         let project_id = session.project_id;
         let mut app = TextureCraftApp {
+            paint_release: Default::default(),
+            activity_clock: Default::default(),
+            activity: activity.clone(),
             camera_glide: None,
             orbit_snap: None,
             uv_rotation_snap: None,
@@ -544,8 +598,11 @@ impl TextureCraftApp {
             ui_store,
             gpu,
             control: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
             toasts: Vec::new(),
             gpu_memory: (Vec::new(), None),
+            shader_compile: None,
             bake: None,
             bake_report: Default::default(),
             auto_rebake: Default::default(),
@@ -559,7 +616,8 @@ impl TextureCraftApp {
             link_cooks: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             link_imports: Vec::new(),
-            thumbs: thumbs::Thumbs::default(),
+            thumbs: thumbs::Thumbs::with_activity(activity),
+            histograms: Default::default(),
             layer_panel: layer_panel::LayerPanel::default(),
             bake_map_thumbnails: bake_mode::MapThumbnails::default(),
             live_preview: bake_mode::LivePreview::default(),
@@ -595,6 +653,11 @@ impl TextureCraftApp {
             title_bar: titlebar::TitleBar::default(),
             docks: docking::LiveDock::default(),
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            framework_files,
+            #[cfg(not(target_arch = "wasm32"))]
+            framework_host: std::sync::Arc::new(framework::host().with_files(std::sync::Arc::new(framework_files_service))),
+            #[cfg(target_arch = "wasm32")]
             framework_host: framework::host(),
             #[cfg(not(target_arch = "wasm32"))]
             fired_clipboard: Vec::new(),
@@ -606,6 +669,10 @@ impl TextureCraftApp {
             project_name_editor_opening: None,
             #[cfg(not(target_arch = "wasm32"))]
             autosave_notice: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            device_lost,
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_reset: None,
             styled: None,
             focused: true,
             #[cfg(not(target_arch = "wasm32"))]
@@ -628,6 +695,10 @@ impl TextureCraftApp {
             bindings: keymap::Bindings::default(),
             settings_bindings: keymap::Bindings::default(),
         };
+
+        if let Some(error) = gpu_error {
+            app.toast_sticky(error);
+        }
 
         // The test harness has no window: its file dialogs answer Cancelled, never on the desktop
         #[cfg(not(target_arch = "wasm32"))]
@@ -955,6 +1026,11 @@ impl TextureCraftApp {
         }
 
         ctx.request_repaint_after(BAKE_POLL_INTERVAL);
+        if self.paint_release.pending() {
+            // Publish the released stroke before a completed bake creates its undo step
+            return;
+        }
+
         if let Some(running) = &mut job.current {
             let set_index = running.set_index;
 
@@ -967,6 +1043,7 @@ impl TextureCraftApp {
                     self.session.bake_preview_map(set_index, map);
                     return;
                 }
+
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
@@ -989,6 +1066,7 @@ impl TextureCraftApp {
                     self.end_failed_bake(set_index, &error.to_string());
                     return;
                 }
+
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.end_failed_bake(set_index, i18n::tr("The bake worker stopped"));
@@ -1029,11 +1107,14 @@ impl TextureCraftApp {
                 let worker_done = maps_done.clone();
                 let (sender, maps) = std::sync::mpsc::channel();
                 let receiver = spawn_worker("texturecraft-bake", move || {
-                    task.run_streaming(&worker_progress, &mut |map| {
-                        worker_done.fetch_add(1, Ordering::Relaxed);
-                        if sender.send(map).is_err() {
-                            worker_progress.cancel();
-                        }
+                    // The bake leaves the cores kept for the UI free
+                    texturecraft_engine::formats::file_work::run_file_work(|| {
+                        task.run_streaming(&worker_progress, &mut |map| {
+                            worker_done.fetch_add(1, Ordering::Relaxed);
+                            if sender.send(map).is_err() {
+                                worker_progress.cancel();
+                            }
+                        })
                     })
                 });
 
@@ -1155,8 +1236,11 @@ impl TextureCraftApp {
 
         match self.session.resize_task_to(ts, width, height) {
             Ok(task) => {
+                // Recorded strokes repaint on the GPU brush in every view and mode while GPU compositing is on
+                #[cfg(not(target_arch = "wasm32"))]
+                let task = task.with_brush_device(self.gpu.as_ref().filter(|_| self.ui.prefs.gpu_compositing).and_then(gpu::GpuLink::resize_brush_device));
                 let progress = Arc::new(texturecraft_engine::ResizeProgress::default());
-                let p = progress.clone();
+                let worker_progress = progress.clone();
                 #[cfg(not(target_arch = "wasm32"))]
                 let gpu = self
                     .render_state
@@ -1165,9 +1249,9 @@ impl TextureCraftApp {
                     .map(|state| (state.device.clone(), state.queue.clone()));
                 let rx = spawn_worker("texturecraft-resize", move || {
                     #[cfg(not(target_arch = "wasm32"))]
-                    return resize_for_view(task, &p, gpu);
+                    return resize_for_view(task, &worker_progress, gpu);
                     #[cfg(target_arch = "wasm32")]
-                    return task.run_for_browser(&p);
+                    return task.run_for_browser(&worker_progress);
                 });
                 self.resize = Some(ResizeJob { progress, rx, project: self.session.project_id });
             }
@@ -1221,17 +1305,8 @@ impl TextureCraftApp {
             self.start_resize_to(ts, width, height);
             return;
         }
-        match result.and_then(|out| {
-            let target = out.target().0;
-            self.session.apply_resize(out)?;
-            Ok(target)
-        }) {
-            Ok(target) => {
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.replace_resized_view(self.session.project_id, target);
-                }
-            }
-            Err(error) => self.toast(error.to_string(), true),
+        if let Err(error) = result.and_then(|out| self.session.apply_resize(out)) {
+            self.toast(error.to_string(), true);
         }
     }
 
@@ -1334,7 +1409,7 @@ impl TextureCraftApp {
     /// and written on a worker thread; the project data is shared copy-on-write).
     #[cfg(not(target_arch = "wasm32"))]
     fn autosave(&mut self, ctx: &egui::Context, now: f64) {
-        if self.save_job.is_some() {
+        if self.paint_release.pending() || self.save_job.is_some() {
             return;
         }
 
@@ -1355,16 +1430,15 @@ impl TextureCraftApp {
         };
 
         self.next_autosave = now + period;
-        let dir = user_dir("autosave");
+        let dir = user_dir(autosave_name::AUTOSAVE_DIR);
         let path = self.autosave_path(&dir);
         let snapshot = self.session.project_snapshot();
         let reporter = self.autosave_notice.reporter(ctx);
         let spawn_reporter = self.autosave_notice.reporter(ctx);
         let target = path.clone();
         let spawned = std::thread::Builder::new().name("texturecraft-autosave".into()).spawn(move || {
-            let result = std::fs::create_dir_all(&dir)
-                .map_err(|e| e.to_string())
-                .and_then(|_| reservation.save_reporting(&path, &snapshot, None).map_err(|error| error.to_string()));
+            let result =
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| reservation.save(&path, &snapshot).map_err(|error| error.to_string()));
             drop(snapshot);
 
             // Report while the reservation still holds off the next autosave, so results arrive in the order of the attempts
@@ -1433,6 +1507,14 @@ impl TextureCraftApp {
 impl eframe::App for TextureCraftApp {
     /// A drag that holds the pointer reads the pointer's moves as moves of a pointer no screen edge stops
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // First, before anything uses the GPU: a driver reset saves the project for the host to restart with
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.gpu_was_reset() {
+            return;
+        }
+
+        self.poll_paint_release(ctx);
+        self.paint_release.order_input(raw_input, ctx, self.session.project_id);
         self.before_input(ctx);
         pointer_lock::rewrite(ctx, raw_input);
     }
@@ -1450,6 +1532,11 @@ impl eframe::App for TextureCraftApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.gpu_was_reset() {
+            return;
+        }
+
         let logic_start_ms = now_ms();
         let now = ctx.input(|input| input.time);
         let frame_seconds = (now - self.last_time) as f32;
@@ -1457,6 +1544,11 @@ impl eframe::App for TextureCraftApp {
             self.fps = self.fps * FRAME_AVERAGE_KEEP + (1.0 / frame_seconds) * (1.0 - FRAME_AVERAGE_KEEP);
         }
         self.last_time = now;
+
+        // Previews and thumbnails start only once the user has stopped painting, dragging and typing
+        let busy = self.session.stroke_active() || self.paint_release.pending() || self.camera_glide.is_some();
+        let user_active = self.activity_clock.frame(ctx, busy, &self.activity);
+        self.layer_panel.set_user_active(user_active);
 
         let style = (self.ui.prefs.brightness, self.ui.prefs.accent);
         if self.styled != Some(style) {
@@ -1475,11 +1567,28 @@ impl eframe::App for TextureCraftApp {
             } else {
                 None
             };
+            self.session.depth_device = if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::depth_device) } else { None };
+            preview_device::set(if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::composite_device) } else { None });
+
+            // A preview that failed on the GPU stays empty (no CPU preview stands in): say why
+            for error in preview_device::take_errors() {
+                let text = i18n::trf("GPU error: {error}", &[("error", &error)]);
+                if !self.toasts.iter().any(|toast| toast.text == text) {
+                    self.toast(text, true);
+                }
+            }
+
+            // Flattening runs on the GPU unless the GPU is turned off or composites nothing
+            self.session.flatten_device = if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::flatten_device) } else { None };
         }
-        control::poll(self, ctx);
+        if !self.paint_release.blocks_project_requests() {
+            control::poll(self, ctx);
+        }
         shelf_updates::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        self.run_file_dialog_answers();
+        if !self.paint_release.blocks_project_requests() {
+            self.run_file_dialog_answers();
+        }
         web_files::poll(self);
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
 
@@ -1552,6 +1661,9 @@ impl eframe::App for TextureCraftApp {
         menus::shortcuts(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if let Some((events, held)) = self.paint_release.take_replayed_shortcuts(self.session.project_id) {
+                menus::dispatch_forwarded_shortcuts(self, ctx, events, held);
+            }
             let events = std::mem::take(&mut self.fired_clipboard);
             menus::forwarded_shortcuts(self, ctx, events, egui::Modifiers::NONE);
         }
@@ -1582,7 +1694,13 @@ impl eframe::App for TextureCraftApp {
 
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.gpu_was_reset() {
+            return;
+        }
+
         let ctx = ui.ctx().clone();
+        self.histograms.shown = false;
         let ui_start_ms = now_ms();
 
         if import_ui::show_preview(self, ui) {
@@ -1655,6 +1773,8 @@ impl eframe::App for TextureCraftApp {
         if !import_ui::active(self) || self.ui.windows.unsaved.is_some() {
             self.file_dialogs.show_pending(frame);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.framework_files.pump(Some(&*frame));
 
         // Last, so no widget's pointer replaces it: an armed eyedropper is the pointer over the whole window
         if self.picking_color.is_some() {
@@ -1663,6 +1783,16 @@ impl eframe::App for TextureCraftApp {
         pointer_lock::settle(&ctx);
 
         self.finish_ui_frame(ui_start_ms);
+        // Once widgets have consumed this input, a busy replay queue can yield to project requests
+        if self.paint_release.replay_has_more_input() && !ctx.will_discard() {
+            control::poll(self, &ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.run_file_dialog_answers();
+        }
+
+        // A device lost while this frame ran: the host restarts before the frame is painted
+        #[cfg(not(target_arch = "wasm32"))]
+        self.gpu_was_reset();
     }
 }
 
@@ -1698,6 +1828,7 @@ pub fn data_folder(pref: &str) -> std::path::PathBuf {
     if chosen.is_absolute() {
         return chosen.to_path_buf();
     }
+
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into());
     std::path::Path::new(&home).join("Documents").join("TextureCraft")
 }
@@ -1710,12 +1841,32 @@ pub fn local_cache_folder(pref: &str) -> std::path::PathBuf {
         return chosen.to_path_buf();
     }
 
-    let cache = if has_data_root() {
+    default_cache_folder().join("previews")
+}
+
+/// Where large temporary files go (cooked material maps, MaterialCraft hand-offs): `work` in the
+/// chosen local cache directory, else in the app's default cache folder
+#[cfg(not(target_arch = "wasm32"))]
+pub fn work_cache_folder(pref: &str) -> std::path::PathBuf {
+    let chosen = std::path::Path::new(pref.trim());
+    let cache = if chosen.is_absolute() { chosen.to_path_buf() } else { default_cache_folder() };
+    cache.join("work")
+}
+
+/// Where compiled GPU pipelines are kept between runs (Vulkan), one file per GPU, driver and app version.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn shader_cache_folder() -> std::path::PathBuf {
+    default_cache_folder().join("shaders")
+}
+
+/// The cache root in the Nightly profile or the user's cache directory, with a data-folder fallback.
+#[cfg(not(target_arch = "wasm32"))]
+fn default_cache_folder() -> std::path::PathBuf {
+    if has_data_root() {
         data_dir().join("cache")
     } else {
         craft_update::Paths::per_user(UPDATE_APP.id).map_or_else(|_| data_dir().join("cache"), |paths| paths.cache)
-    };
-    cache.join("previews")
+    }
 }
 
 /// The Nightly profile's data folder, or the folder chosen in Settings › Files.
@@ -1724,6 +1875,7 @@ pub fn data_dir() -> std::path::PathBuf {
     if let Some(root) = DATA_ROOT.get() {
         return root.clone();
     }
+
     DATA_FOLDER.get().cloned().unwrap_or_else(|| data_folder(""))
 }
 
@@ -1739,7 +1891,7 @@ pub fn library_dir() -> std::path::PathBuf {
     user_dir("library")
 }
 
-/// Milliseconds since the first call (0 on the web, where `std::time` is unavailable).
+/// Monotonic milliseconds for frame deadlines and elapsed times.
 pub fn now_ms() -> f64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1747,7 +1899,9 @@ pub fn now_ms() -> f64 {
         START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
     }
     #[cfg(target_arch = "wasm32")]
-    0.0
+    {
+        eframe::web::now_sec() * 1000.0
+    }
 }
 
 /// The dismissable notice under the menu bar.

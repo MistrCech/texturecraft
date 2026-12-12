@@ -1,8 +1,9 @@
 use super::{
-    Arc, AtlasMips, ColorPart, IMAGE_ROWS, ImageRegion, ImageRes, MAX_ATLAS_BYTES, MAX_COLOR_ATLAS_BYTES, MAX_PENDING_UPLOAD_BYTES, RawPlane, RgbaLevel,
-    RgbaRegion, Weak, arrange_images, atlas_texture,
+    Arc, AtlasIdentity, AtlasMips, ColorImage, ColorPart, IMAGE_ROWS, ImageRegion, ImageRes, RawPlane, RgbaLevel, RgbaRegion, Weak, arrange_images,
+    atlas_texture,
 };
-use super::{AtlasIdentity, ColorImage, CompositeTiming, time_composite};
+
+use crate::gpu_memory::upload_budget::{UploadBudget, begin_band};
 
 pub(crate) struct TileImageAtlas {
     pub(super) images: Vec<AtlasIdentity>,
@@ -10,7 +11,11 @@ pub(crate) struct TileImageAtlas {
     pub(super) color: Vec<RgbaRegion>,
     pub(super) color_mips: Vec<AtlasMips>,
     pub(super) raw: Vec<(Weak<Vec<f32>>, ImageRegion)>,
+    /// Projector planes in a composite share its surface mesh
+    projector_mesh: Option<Weak<texturecraft_geom::Mesh>>,
     pub(crate) view: wgpu::TextureView,
+    /// Bytes of its texture, counted against the memory budget
+    pub(crate) bytes: u64,
 }
 
 impl TileImageAtlas {
@@ -28,7 +33,9 @@ impl TileImageAtlas {
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        self.images.iter().all(AtlasIdentity::is_live) && self.raw.iter().all(|(texels, _)| texels.strong_count() != 0)
+        self.projector_mesh.as_ref().is_none_or(|mesh| mesh.strong_count() != 0)
+            && self.images.iter().all(AtlasIdentity::is_live)
+            && self.raw.iter().all(|(texels, _)| texels.strong_count() != 0)
     }
 
     pub(crate) fn empty_view(device: &wgpu::Device) -> wgpu::TextureView {
@@ -73,29 +80,34 @@ impl TileImageAtlas {
     }
 
     /// Upload `gray` (one plane each), `color` (one to four planes each by encoding, plus the
-    /// chosen halved levels) and `raw` (one exact-f32 plane each) into one array texture.
+    /// chosen halved levels) and `raw` (one exact-f32 plane each, `depth` rasterizing the planes
+    /// the GPU writes) into one array texture. A `preview` compositor's upload waits for its
+    /// earlier bands without holding the device.
     pub(crate) fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
         gray: &[&Arc<ImageRes>],
         color: &[(ColorImage<'_>, AtlasMips)],
         raw: &[RawPlane],
-        mut timing: Option<&mut CompositeTiming>,
+        depth: Option<&crate::gpu_image_source::GpuProjectorDepth>,
+        budget: Option<&UploadBudget>,
+        preview: bool,
     ) -> Result<Self, String> {
         let limits = device.limits();
         let size = |image: &Arc<ImageRes>| [image.width.max(1), image.height.max(1)];
 
         // Per colour image: the image, then each level, with its encoding
-        let color_parts: Vec<Vec<ColorPart>> = color.iter().map(|&(image, mips)| image.parts(mips)).collect();
+        let color_parts: Vec<Vec<ColorPart>> = color.iter().map(|&(image, mips)| image.parts(mips, budget)).collect::<Result<_, _>>()?;
         let sizes: Vec<_> = gray
             .iter()
             .map(|image| size(image))
             .chain(color_parts.iter().flatten().flat_map(|&(_, size, encoding)| std::iter::repeat_n(size, encoding.planes())))
             .chain(raw.iter().map(|plane| plane.size.map(|side| side.max(1))))
             .collect();
-        let budget = if color.is_empty() && raw.is_empty() { MAX_ATLAS_BYTES } else { MAX_COLOR_ATLAS_BYTES };
-        let (extent, regions) =
-            arrange_images(&sizes, limits.max_texture_dimension_2d, limits.max_texture_array_layers, device.adapter_info().backend, budget)?;
+        let (extent, regions) = arrange_images(&sizes, limits.max_texture_dimension_2d, limits.max_texture_array_layers, device.adapter_info().backend)?;
+        let bytes = extent.into_iter().map(u64::from).product::<u64>() * size_of::<u32>() as u64;
+        if let Some(budget) = budget {
+            budget.reserve(bytes)?;
+        }
         let texture = atlas_texture(device, extent[0], extent[1], extent[2]);
         let mut pixels = Vec::new();
         let mut pending = 0;
@@ -104,27 +116,19 @@ impl TileImageAtlas {
             let [width, height] = region.size;
             for top in (0..height).step_by(IMAGE_ROWS) {
                 let rows = (height - top).min(IMAGE_ROWS as u32);
+                let bytes = u64::from(width) * u64::from(rows) * 4;
+                begin_band(device, queue, budget, &mut pending, bytes, preview)?;
                 pixels.clear();
-                time_composite(timing.as_deref_mut().map(|t| &mut t.packing), || pack(top, rows, width, &mut pixels));
-                time_composite(timing.as_deref_mut().map(|t| &mut t.upload), || {
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            origin: wgpu::Origin3d { x: region.origin[0], y: region.origin[1] + top, z: region.origin[2] },
-                            ..texture.as_image_copy()
-                        },
-                        bytemuck::cast_slice(&pixels),
-                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None },
-                        wgpu::Extent3d { width, height: rows, depth_or_array_layers: 1 },
-                    );
-                });
-                pending += u64::from(width) * u64::from(rows) * 4;
-                if pending >= MAX_PENDING_UPLOAD_BYTES {
-                    time_composite(timing.as_deref_mut().map(|t| &mut t.upload_wait), || {
-                        let submission = queue.submit([]);
-                        device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|error| error.to_string())
-                    })?;
-                    pending = 0;
-                }
+                pack(top, rows, width, &mut pixels);
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        origin: wgpu::Origin3d { x: region.origin[0], y: region.origin[1] + top, z: region.origin[2] },
+                        ..texture.as_image_copy()
+                    },
+                    bytemuck::cast_slice(&pixels),
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None },
+                    wgpu::Extent3d { width, height: rows, depth_or_array_layers: 1 },
+                );
             }
             Ok(())
         };
@@ -156,11 +160,28 @@ impl TileImageAtlas {
         }
         let mut raw_layout = Vec::new();
         for (plane, region) in raw.iter().zip(remaining) {
-            upload(region, &mut |top, rows, width, words| {
-                let first = top as usize * width as usize;
-                let end = first + rows as usize * width as usize;
-                words.extend((first..end).map(|index| plane.texels.get(index).copied().unwrap_or_default().to_bits()));
-            })?;
+            match &plane.raster {
+                Some(grid) => {
+                    if let Some(budget) = budget {
+                        budget.check()?;
+                    }
+                    let depth = depth.ok_or("The GPU projector depth passes are missing.")?;
+                    let job = grid.pack()?;
+                    if let Some(budget) = budget {
+                        budget.reserve(bytes.saturating_add(job.gpu_bytes()))?;
+                    }
+                    depth.raster_into((device, queue), &job, &texture, region.origin)?;
+                    if let Some(budget) = budget {
+                        crate::gpu_memory::upload_budget::settle(device, queue)?;
+                        budget.reserve(bytes)?;
+                    }
+                }
+                None => upload(region, &mut |top, rows, width, words| {
+                    let first = top as usize * width as usize;
+                    let end = first + rows as usize * width as usize;
+                    words.extend((first..end).map(|index| plane.texels.get(index).copied().unwrap_or_default().to_bits()));
+                })?,
+            }
             raw_layout.push((Arc::downgrade(&plane.texels), *region));
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
@@ -170,7 +191,9 @@ impl TileImageAtlas {
             color: color_layout,
             color_mips: color.iter().map(|&(_, mips)| mips).collect(),
             raw: raw_layout,
+            projector_mesh: raw.iter().find_map(|plane| plane.raster.as_ref()).map(|grid| grid.mesh.clone()),
             view,
+            bytes,
         })
     }
 }

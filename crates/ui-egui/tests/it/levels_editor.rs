@@ -5,13 +5,12 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable, by};
 use serde_json::{Value, json};
 use texturecraft_engine::core::{Channel, EffectKind, LayerId, Levels};
-use texturecraft_engine::{Session, execute};
+use texturecraft_engine::{HistogramRequest, PanelHistogram, Session, execute};
 use texturecraft_ui_egui::TextureCraftApp;
 
 use crate::{BAKE_RESOLUTION, FRAME_SECONDS, PROPERTIES_WINDOW, REDRAW_FRAMES, SETTLE_FRAMES, STARTUP_FRAMES, TEXTURE_RESOLUTION};
 
-/// Histogram buckets (histogram_cache.rs) and Auto's share (levels_properties.rs)
-const HISTOGRAM_BUCKETS: usize = 64;
+/// Auto's minimum share of the sampled texels (levels_properties.rs)
 const AUTO_MIN_SHARE: f64 = 0.001;
 
 /// Labels of the five handles
@@ -178,21 +177,43 @@ fn reset_and_invert_are_one_undo_step_each() {
     assert_eq!(undo_steps(&harness), steps + 2);
 }
 
+/// The UI histogram samples an overview. The full-resolution histogram command has a different contract.
+fn sampled_mask_range(session: &Session, effect: LayerId) -> (f32, f32) {
+    let request = HistogramRequest::Levels(effect, Channel::BaseColor);
+    let (_, snapshot) = request.snapshot(session).unwrap();
+    let Some(PanelHistogram::Levels(histogram)) = request.count(&snapshot, None, &Default::default()).unwrap() else { panic!("expected mask counts") };
+    let counts = histogram.all;
+    let total: u32 = counts.iter().sum();
+    let holds = |count: &u32| f64::from(*count) > f64::from(total) * AUTO_MIN_SHARE;
+    (counts.iter().position(holds).unwrap() as f32 / counts.len() as f32, (counts.iter().rposition(holds).unwrap() + 1) as f32 / counts.len() as f32)
+}
+
+/// Click once and observe the first edit, including when a worker still has to publish the counts.
+fn apply_auto(harness: &mut Harness<'_, TextureCraftApp>, effect: LayerId) -> Levels {
+    let before = levels(harness, effect);
+    button(harness, "Auto").click();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        harness.run_steps(1);
+        let edited = levels(harness, effect);
+        if edited != before {
+            return edited;
+        }
+
+        assert!(std::time::Instant::now() < deadline, "Auto did not apply the sampled histogram");
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn auto_fits_the_input_range_to_the_histogram() {
     let (mut harness, effect) = levels_harness("effect.add.levels", json!({"target": "mask", "gamma": 1.5}));
-    let counts = harness.state().session.effect_histogram(effect, Channel::BaseColor, HISTOGRAM_BUCKETS).unwrap().all;
-    let total: u32 = counts.iter().sum();
-    let holds = |count: &u32| f64::from(*count) > f64::from(total) * AUTO_MIN_SHARE;
-    let low = counts.iter().position(holds).unwrap() as f32 / HISTOGRAM_BUCKETS as f32;
-    let high = (counts.iter().rposition(holds).unwrap() + 1) as f32 / HISTOGRAM_BUCKETS as f32;
+    let (low, high) = sampled_mask_range(&harness.state().session, effect);
 
     assert!(low > 0.0 || high < 1.0, "the clouds don't fill the whole range: {low}..{high}");
 
-    button(&harness, "Auto").click();
-    harness.run_steps(3);
+    let edited = apply_auto(&mut harness, effect);
 
-    let edited = levels(&harness, effect);
     assert_eq!((edited.in_low, edited.in_high), (low, high));
     assert_eq!(edited.gamma, 1.5, "Auto leaves gamma");
 
@@ -438,17 +459,23 @@ fn number_fields_commit_on_focus_loss() {
 }
 
 #[test]
-fn replacing_effects_releases_old_histograms() {
-    let (mut harness, _) = levels_harness("effect.add.levels", json!({"target": "mask"}));
+fn replacing_effects_discards_the_old_histogram() {
+    let (mut harness, old) = levels_harness("effect.add.levels", json!({"target": "mask"}));
+    let old_range = apply_auto(&mut harness, old);
 
-    for _ in 0..20 {
-        execute(&mut harness.state_mut().session, "effect.remove", &Value::Null).unwrap();
-        execute(&mut harness.state_mut().session, "effect.add.levels", &json!({"target": "mask"})).unwrap();
-        harness.run_steps(3);
-    }
+    let session = &mut harness.state_mut().session;
+    execute(session, "effect.remove", &json!({"effect": old.0})).unwrap();
+    execute(session, "effect.add.fill", &json!({"target": "mask", "value": 0.875})).unwrap();
+    let added = execute(session, "effect.add.levels", &json!({"target": "mask"})).unwrap();
+    let replacement = LayerId(added["effect"].as_u64().unwrap());
+    let expected = sampled_mask_range(session, replacement);
 
-    let cached = harness.ctx.data(|data| data.count::<(u64, std::sync::Arc<texturecraft_engine::compose::EffectHistogram>)>());
-    assert_eq!(cached, 1, "only the current effect's histogram remains cached");
+    assert_ne!((old_range.in_low, old_range.in_high), expected, "the replacement reads a constant instead of clouds");
+    harness.run_steps(1);
+
+    let edited = apply_auto(&mut harness, replacement);
+
+    assert_eq!((edited.in_low, edited.in_high), expected, "Auto applied the previous effect's histogram");
 }
 
 /// Whether `text` was painted this frame (section captions are painted, not widgets)

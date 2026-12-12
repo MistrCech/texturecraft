@@ -491,6 +491,7 @@ fn source<'a>(step: &ReplayStep, canvas: &'a StrokeCanvas, opacity: f32) -> Comm
         erase: step.mode == PaintMode::Erase,
         per_texel: None,
         carried: None,
+        carried_alpha: None,
         carried_mask: None,
     }
 }

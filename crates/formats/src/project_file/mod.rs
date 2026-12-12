@@ -36,33 +36,47 @@
 
 use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::sync::Arc;
 
 use texturecraft_compose::graphs::{Cooked, GraphUse};
 use texturecraft_compose::{BakedMaps, GraphStore, PixelStore, Texels};
-use texturecraft_core::project::REBUILT_MESH_UVS_VERSION;
-use texturecraft_core::{BakePaintTarget, BakedMap, Channel, FORMAT_VERSION, LayerId, Project, StoredStrokes, TANGENT_BENT_NORMAL_VERSION};
+use texturecraft_core::{BakePaintTarget, BakedMap, FORMAT_VERSION, LayerId, Project, StoredStrokes, TANGENT_BENT_NORMAL_VERSION};
 use texturecraft_geom::glam::Vec2;
 use texturecraft_texel::{TILE, TILE_AREA, TileImage};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use self::decoded_entry::decode_entry;
 use self::entries::Entry;
+use self::import_entries::ImportEntries;
 use self::load_budget::LoadBudget;
-use self::uv_layout::{MAX_UV_LAYOUT_BYTES, UV_LAYOUT_ENTRY, read_uv_layout, uv_layout_bytes, write_uv_layout};
+use self::uv_layout::{UV_LAYOUT_ENTRY, uv_layout_bytes, write_uv_layout};
 use crate::{FormatError, MAX_IMAGE_SIZE, Result, malformed};
+#[cfg(test)]
+use texturecraft_core::project::REBUILT_MESH_UVS_VERSION;
 
+mod decoded_entry;
 mod entries;
+mod import_entries;
 mod load_budget;
+mod load_threads;
 mod project_open_limit;
 mod ram_operation;
 mod ram_reservation;
 mod save_progress;
+#[cfg(not(target_arch = "wasm32"))]
+mod shared_file;
 pub mod strokes;
+#[cfg(not(target_arch = "wasm32"))]
+use self::shared_file::SharedFile as Origin;
+#[cfg(target_arch = "wasm32")]
+type Origin = ();
 mod uv_layout;
 #[cfg(not(target_arch = "wasm32"))]
-pub use entries::{DEFAULT_RAM_PERCENT, DEFAULT_RESERVED_CORES, available_save_resources, configured_ram_budget, save_ram_budget, set_save_resources};
+pub use entries::{
+    DEFAULT_RAM_PERCENT, DEFAULT_RESERVED_CORES, available_save_resources, configured_ram_budget, reserved_cores, save_ram_budget, set_save_resources,
+};
 pub use project_open_limit::{DEFAULT_PROJECT_OPEN_LIMIT_GIB, project_open_limit_gib, set_project_open_limit_gib};
 pub use ram_reservation::RamReservation;
 pub use save_progress::SaveProgress;
@@ -71,12 +85,8 @@ const KIND: &str = "project file";
 const MAGIC: &[u8; 4] = b"TCTX";
 const BIN_VERSION: u32 = craft_tcraft::VERSION;
 const BIN_HEADER_BYTES: usize = craft_tcraft::HEADER_BYTES as usize;
-const MAX_JSON: u64 = 256 << 20;
-const MAX_STROKE_REPLAY: u64 = 32 << 20;
 const STROKE_REPLAY_ENTRY: &str = "paint_strokes.json";
 const MAX_THUMBNAIL: u64 = 64 << 20;
-const MAX_RESOURCE: u64 = 512 << 20;
-const MAX_ENTRIES: usize = 100_000;
 /// Bound ZIP index parsing before the archive exposes its entry count.
 const MAX_ZIP_METADATA_BYTES: u64 = 32 << 20;
 /// Largest graph text (they carry the images their graph embeds).
@@ -87,8 +97,6 @@ const MAX_COOK_INDEX: u64 = 16 << 20;
 const MAX_COOK_SIDE: u32 = 8192;
 /// Version of `cooked/index.json`.
 const COOK_INDEX_VERSION: u32 = 1;
-/// Largest image (texels) of a texture set or baked map: UV-tiled sets hold several tiles.
-const MAX_TEXELS: u64 = 1 << 28;
 
 mod bake_paint_data;
 mod recovery;
@@ -171,14 +179,14 @@ fn write_project_atomic(
     path: &std::path::Path,
     project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>,
     progress: Option<&SaveProgress>,
-) -> Result<bool> {
+) -> Result<()> {
     let (temporary_path, file) = crate::create_temp(path)?;
-    let result = (|| -> Result<bool> {
+    let result = (|| -> Result<()> {
         let mut file = std::io::BufWriter::new(file);
-        let replay_omitted = write_project(&mut file, project_file, progress)?;
+        write_project(&mut file, project_file, progress)?;
         file.into_inner().map_err(|error| error.into_error())?.sync_all()?;
         std::fs::rename(&temporary_path, path)?;
-        Ok(replay_omitted)
+        Ok(())
     })();
 
     if result.is_err() {
@@ -263,7 +271,7 @@ fn write_texels(w: &mut dyn Write, res: u32, h: u32, comps: usize, data: &Texels
 }
 
 /// The zip entries of a project file, in file order. Bodies run later, possibly on other threads.
-fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>) -> Result<(Vec<Entry<'_>>, bool)> {
+fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>) -> Result<Vec<Entry<'_>>> {
     project_file.validate_mesh_uvs()?;
 
     let deflate = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).large_file(true);
@@ -279,15 +287,10 @@ fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>
     let json = serde_json::to_vec_pretty(project.as_ref()).map_err(|e| FormatError::Invalid(e.to_string()))?;
     let mut out = vec![Entry { name: "project.json".into(), options: deflate, weight: json.len() as u64, body: Box::new(move |w| w.write_all(&json)) }];
 
-    let mut replay_omitted = false;
     if let Some(replay) = &project_file.stroke_replay {
         let bytes = replay.bytes()?;
         let weight = bytes.len() as u64;
-        if weight > MAX_STROKE_REPLAY {
-            replay_omitted = true;
-        } else {
-            out.push(Entry { name: STROKE_REPLAY_ENTRY.into(), options: deflate, weight, body: Box::new(move |w| w.write_all(&bytes)) });
-        }
+        out.push(Entry { name: STROKE_REPLAY_ENTRY.into(), options: deflate, weight, body: Box::new(move |w| w.write_all(&bytes)) });
     }
     if let Some((ext, bytes)) = &project_file.mesh {
         let bytes = bytes.borrow();
@@ -410,18 +413,18 @@ fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>
             body: Box::new(move |w| w.write_all(&strokes::encode_image(&values))),
         });
     }
-    Ok((out, replay_omitted))
+    Ok(out)
 }
 
-fn write_project<W: Write + Seek>(out: W, pf: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>, progress: Option<&SaveProgress>) -> Result<bool> {
+fn write_project<W: Write + Seek>(out: W, pf: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>, progress: Option<&SaveProgress>) -> Result<()> {
     let mut zip = ZipWriter::new(out);
-    let (mut entries, replay_omitted) = entries(pf)?;
+    let mut entries = entries(pf)?;
     if let Some(progress) = progress {
         progress.track(&mut entries);
     }
     entries::write_entries(&mut zip, entries)?;
     zip.finish().map_err(zip_err)?;
-    Ok(replay_omitted)
+    Ok(())
 }
 
 /// What `cooked/index.json` holds.
@@ -527,124 +530,41 @@ fn graph_entries<'a>(
 // Load.
 
 pub fn load_project_bytes(bytes: &[u8]) -> Result<ProjectFile> {
-    crate::guard(KIND, || load(Cursor::new(bytes)))
+    crate::guard(KIND, || load(Cursor::new(bytes), &|| Ok(Cursor::new(bytes))))
 }
 
-/// Open a project with its layer pixels, baked maps and cooked graph results loaded on demand.
+/// Open a project, deferring only regenerable cooked graph results.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_project(path: &std::path::Path) -> Result<ProjectFile> {
-    let origin = Origin::new(path)?;
-    let limit_bytes = u64::from(project_open_limit_gib()) << 30;
-    crate::guard(KIND, || load_with_budget(origin.reader(), LoadBudget::new(limit_bytes), Some(&origin)))
+    let file = std::fs::File::open(path).and_then(shared_file::SharedFile::new).map_err(|error| read_path_error(path, error))?;
+
+    load_open_project(path, &file)
 }
 
-/// Retain the opened archive so lazy layers in undo history survive an atomic save replacing its path.
-#[derive(Clone)]
-struct Origin {
-    file: Arc<std::sync::Mutex<std::fs::File>>,
-    len: u64,
+#[cfg(not(target_arch = "wasm32"))]
+fn read_path_error(path: &std::path::Path, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("cannot read {}: {error}", path.display()))
 }
 
-impl Origin {
-    #[cfg(not(target_arch = "wasm32"))]
-    fn new(path: &std::path::Path) -> io::Result<Self> {
-        let file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
-        Ok(Self { file: Arc::new(std::sync::Mutex::new(file)), len })
+#[cfg(not(target_arch = "wasm32"))]
+fn load_open_project(path: &std::path::Path, file: &shared_file::SharedFile) -> Result<ProjectFile> {
+    let limit = u64::from(project_open_limit_gib()) << 30;
+    let project = crate::guard(KIND, || load_with_budget(std::io::BufReader::new(file.clone()), LoadBudget::new(limit), &|| file.open_worker(), Some(file)));
+
+    // Compare with the length used by the reader's end-relative seeks
+    if file.current_len().map_err(|error| read_path_error(path, error))? != file.len() {
+        return Err(FormatError::Invalid(format!("{} changed while it was read: try again once it is saved", path.display())));
     }
 
-    fn reader(&self) -> io::BufReader<OriginReader> {
-        io::BufReader::new(OriginReader { origin: self.clone(), position: 0 })
-    }
-
-    fn open(&self) -> Result<ZipArchive<craft_zip::MetadataReader<io::BufReader<OriginReader>>>> {
-        open_archive(self.reader(), MAX_ZIP_METADATA_BYTES)
-    }
-}
-
-/// A separate logical cursor for each archive reader. Only the seek and read share a lock.
-struct OriginReader {
-    origin: Origin,
-    position: u64,
-}
-
-impl Read for OriginReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut file = self.origin.file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        file.seek(SeekFrom::Start(self.position))?;
-        let len = file.read(buf)?;
-        self.position += len as u64;
-        Ok(len)
-    }
-}
-
-impl Seek for OriginReader {
-    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        self.position = match from {
-            SeekFrom::Start(position) => Some(position),
-            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
-            SeekFrom::End(offset) => self.origin.len.checked_add_signed(offset),
-        }
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid archive seek"))?;
-        Ok(self.position)
-    }
-}
-
-/// The tiles of the entry `name` (a `size` image of `comps` components) read from `origin`, slot by slot.
-fn lazy_tiles(origin: &Origin, name: &str, size: (u32, u32), comps: usize) -> Option<Vec<Option<texturecraft_texel::TileData>>> {
-    let mut zip = origin.open().ok()?;
-    let mut f = zip.by_name(name).ok()?;
-    let limit_bytes = u64::from(project_open_limit_gib()) << 30;
-    let img = read_tiles(&mut f, size, comps, &mut LoadBudget::new(limit_bytes), name).ok()?;
-    Some((0..img.tiles_y()).flat_map(|ty| (0..img.tiles_x()).map(move |tx| (tx, ty))).map(|(tx, ty)| img.tile_handle(tx, ty).cloned()).collect())
-}
-
-/// The image of entry `name`: its header read and checked now, its tiles from `origin` when needed.
-fn lazy_image(
-    f: &mut impl Read,
-    origin: &Origin,
-    name: &str,
-    size: (u32, u32),
-    comps: usize,
-    declared_bytes: u64,
-    budget: &mut LoadBudget,
-) -> Result<TileImage> {
-    budget.take(BIN_HEADER_BYTES as u64).map_err(FormatError::TooLarge)?;
-    let (width, height, stored, count) = read_header(f, name)?;
-    if (width, height) != size || stored != comps {
-        return Err(malformed(KIND, format!("{name}: {width}×{height}×{stored} does not match the texture set ({}×{}×{comps})", size.0, size.1)));
-    }
-    check_tile_header(width, height, comps, count, declared_bytes, name)?;
-    let (origin, entry) = (origin.clone(), name.to_string());
-    Ok(TileImage::lazy(width, height, comps, count, Arc::new(move || lazy_tiles(&origin, &entry, size, comps))))
-}
-
-/// The baked map of entry `name`: its header read and checked now, its values from `origin` when needed.
-fn lazy_baked(f: &mut impl Read, origin: &Origin, name: &str, declared_bytes: u64, components: usize, budget: &mut LoadBudget) -> Result<(u32, u32, Texels)> {
-    budget.take(BIN_HEADER_BYTES as u64).map_err(FormatError::TooLarge)?;
-    let (width, height, stored, _) = read_header(f, name)?;
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_TEXELS || stored != components {
-        return Err(malformed(KIND, format!("{name}: bad size {width}×{height}×{stored}")));
-    }
-    let count = u64::from(width) * u64::from(height) * components as u64;
-    if declared_bytes != BIN_HEADER_BYTES as u64 + count * 4 {
-        return Err(malformed(KIND, format!("{name}: {declared_bytes} bytes for a {width}×{height}×{components} map")));
-    }
-    let (origin, entry) = (origin.clone(), name.to_string());
-    let source = Arc::new(move || {
-        let mut zip = origin.open().ok()?;
-        let mut f = zip.by_name(&entry).ok()?;
-        let limit_bytes = u64::from(project_open_limit_gib()) << 30;
-        read_baked(&mut f, declared_bytes, components, &mut LoadBudget::new(limit_bytes), &entry).ok().map(|(_, _, values)| values)
-    });
-    Ok((width, height, Texels::lazy(count as usize, source)))
+    project
 }
 
 /// Read a native smart material in place. MaterialCraft packages go to the bounded cook reader.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_smart_material_project(file: std::fs::File) -> Result<Option<ProjectFile>> {
+    let file = shared_file::SharedFile::new(file)?;
     crate::guard(KIND, || {
-        let archive = open_archive(std::io::BufReader::new(file), MAX_ZIP_METADATA_BYTES)?;
+        let archive = open_archive(std::io::BufReader::new(file.clone()), MAX_ZIP_METADATA_BYTES)?;
         if archive.index_for_name(craft_mcmat::MANIFEST_ENTRY).is_some()
             || archive.index_for_name("package.json").is_some()
             || archive.file_names().any(|name| name.is_ok_and(|name| crate::mcmat::is_root_sbs(&name)))
@@ -653,36 +573,52 @@ pub fn load_smart_material_project(file: std::fs::File) -> Result<Option<Project
         }
 
         let budget = LoadBudget::new(u64::from(project_open_limit_gib()) << 30);
-        load_archive(archive, budget, None).map(Some)
+        load_archive(archive, budget, &|| file.open_worker(), None).map(Some)
     })
 }
 
-fn read_all(reader: &mut impl Read, cap: u64, budget: &mut LoadBudget, what: &str) -> Result<Vec<u8>> {
+/// The number of bytes to charge before checking the decode result.
+type Charged<T> = (u64, Result<T>);
+
+fn charge<T>(budget: &mut LoadBudget, (bytes, result): Charged<T>) -> Result<T> {
+    budget.take(bytes).map_err(FormatError::TooLarge)?;
+    result
+}
+
+fn read_all(reader: &mut impl Read, cap: u64, budget: &LoadBudget, entry_name: &str) -> Charged<Vec<u8>> {
     let mut out = Vec::new();
 
     // Read at most one byte beyond either limit to detect overflow without a full entry allocation
     let read_limit = cap.min(budget.remaining()).saturating_add(1);
     let read_result = reader.take(read_limit).read_to_end(&mut out);
-    if out.len() as u64 > cap {
-        return Err(FormatError::TooLarge(format!("{what} is larger than {cap} bytes")));
+
+    let bytes = out.len() as u64;
+
+    // The ordered budget check can take precedence even when the entry cap is exceeded
+    if bytes > cap {
+        return (bytes, Err(FormatError::TooLarge(format!("{entry_name} is larger than {cap} bytes"))));
     }
 
     // Charge partial reads before a caller can recover from a damaged optional entry
-    budget.take(out.len() as u64).map_err(FormatError::TooLarge)?;
-    read_result.map_err(|e| malformed(KIND, format!("{what}: {e}")))?;
+    if let Err(error) = read_result {
+        return (bytes, Err(malformed(KIND, format!("{entry_name}: {error}"))));
+    }
 
-    Ok(out)
+    // Spare capacity otherwise accumulates across the entries kept in the project
+    out.shrink_to_fit();
+
+    (bytes, Ok(out))
 }
 
-/// Transfer the bytes charged by the shared codec to this project's one load budget.
-fn codec_result<T>(result: std::result::Result<T, craft_tcraft::Error>, shared: &craft_zip::Budget, budget: &mut LoadBudget, what: &str) -> Result<T> {
-    budget.take(shared.used()).map_err(FormatError::TooLarge)?;
-    result.map_err(|error| match error {
+/// The bytes charged by the shared codec, for this project's one load budget.
+fn codec_result<T>(result: std::result::Result<T, craft_tcraft::Error>, shared: &craft_zip::Budget, budget: &LoadBudget, entry_name: &str) -> Charged<T> {
+    let result = result.map_err(|error| match error {
         craft_tcraft::Error::Budget(_) => FormatError::TooLarge(budget.exceeded_message()),
-        craft_tcraft::Error::Limit(message) => FormatError::TooLarge(format!("{what}: {message}")),
+        craft_tcraft::Error::Limit(message) => FormatError::TooLarge(format!("{entry_name}: {message}")),
         craft_tcraft::Error::NewerVersion(found) => FormatError::NewerVersion { found, supported: craft_tcraft::VERSION },
-        other => malformed(KIND, format!("{what}: {other}")),
-    })
+        other => malformed(KIND, format!("{entry_name}: {other}")),
+    });
+    (shared.used(), result)
 }
 
 /// Read the layout without retaining the payload of a lazy entry.
@@ -715,23 +651,25 @@ fn check_tile_header(w: u32, h: u32, comps: usize, count: usize, declared_bytes:
     Ok(())
 }
 
-fn read_tiles(reader: &mut impl Read, size: (u32, u32), components: usize, budget: &mut LoadBudget, what: &str) -> Result<TileImage> {
-    let layout = craft_tcraft::Layout { width: size.0, height: size.1, components };
+fn read_tiles(reader: &mut impl Read, (width, height): (u32, u32), components: usize, budget: &LoadBudget, entry_name: &str) -> Charged<TileImage> {
+    let layout = craft_tcraft::Layout { width, height, components };
     let mut shared = craft_zip::Budget::new("project", budget.remaining());
     let mut image = None;
-    let result = craft_tcraft::read_tiles(reader, layout, MAX_TEXELS, &mut shared, |x, y, values| {
-        image.get_or_insert_with(|| TileImage::new(size.0, size.1, components)).set_tile(x, y, Some(Arc::new(values)));
+    let result = craft_tcraft::read_tiles(reader, layout, u64::MAX, &mut shared, |x, y, values| {
+        image.get_or_insert_with(|| TileImage::new(width, height, components)).set_tile(x, y, Some(Arc::new(values)));
         Ok(())
     });
-    codec_result(result, &shared, budget, what)?;
-    Ok(image.unwrap_or_else(|| TileImage::new(size.0, size.1, components)))
+    let (bytes, result) = codec_result(result, &shared, budget, entry_name);
+
+    (bytes, result.map(|()| image.unwrap_or_else(|| TileImage::new(width, height, components))))
 }
 
-fn read_baked(reader: &mut impl Read, declared_bytes: u64, components: usize, budget: &mut LoadBudget, what: &str) -> Result<(u32, u32, Vec<f32>)> {
+fn read_baked(reader: &mut impl Read, declared_bytes: u64, components: usize, budget: &LoadBudget, entry_name: &str) -> Charged<(u32, u32, Vec<f32>)> {
     let mut shared = craft_zip::Budget::new("project", budget.remaining());
-    let result = craft_tcraft::read_baked(reader, declared_bytes, components, MAX_TEXELS, &mut shared);
-    let (layout, values) = codec_result(result, &shared, budget, what)?;
-    Ok((layout.width, layout.height, values))
+    let result = craft_tcraft::read_baked(reader, declared_bytes, components, u64::MAX, &mut shared);
+    let (bytes, result) = codec_result(result, &shared, budget, entry_name);
+
+    (bytes, result.map(|(layout, values)| (layout.width, layout.height, values)))
 }
 
 /// One cook of the index read whole from the archive, or `None` when an output is missing or malformed.
@@ -740,7 +678,8 @@ fn read_cook<R: Read + Seek>(zip: &mut ZipArchive<R>, entry: &CookEntry, budget:
     for (output, file) in &entry.outputs {
         let (w, h, comps, _) = cook_output_head(zip, file).ok()?;
         let mut f = zip.by_name(file).ok()?;
-        outputs.insert(output.clone(), read_tiles(&mut f, (w, h), comps, budget, file).ok()?);
+        let tiles = read_tiles(&mut f, (w, h), comps, budget, file);
+        outputs.insert(output.clone(), charge(budget, tiles).ok()?);
     }
     let linear = entry.linear.iter().filter(|l| outputs.contains_key(*l)).cloned().collect();
     Some(Cooked::new(outputs, linear))
@@ -822,7 +761,7 @@ impl texturecraft_compose::graphs::spill::CookSource for FileCooks {
         let entry = self.cooks.get(key)?;
         let limit_bytes = u64::from(project_open_limit_gib()) << 30;
         crate::guard(KIND, || {
-            let mut zip = self.origin.open()?;
+            let mut zip = open_archive(self.origin.open_worker()?, MAX_ZIP_METADATA_BYTES)?;
             Ok(read_cook(&mut zip, entry, &mut LoadBudget::new(limit_bytes)))
         })
         .ok()
@@ -833,27 +772,25 @@ impl texturecraft_compose::graphs::spill::CookSource for FileCooks {
 /// Texture set holding a paint layer, a content effect or a mask effect id.
 fn texture_set_of(project: &Project, id: LayerId) -> Option<usize> {
     let owner = if project.layers.contains_key(&id) { id } else { project.effect(id)?.0 };
-    project.locate(owner).map(|(ts, _, _)| ts)
+    project.locate(owner).map(|(texture_set, _, _)| texture_set)
 }
 
-fn load<R: Read + Seek>(reader: R) -> Result<ProjectFile> {
+fn load<R: Read + Seek, O: Read + Seek>(reader: R, open: &load_threads::OpenWorker<'_, O>) -> Result<ProjectFile> {
     let limit_bytes = u64::from(project_open_limit_gib()) << 30;
-    load_with_budget(reader, LoadBudget::new(limit_bytes), None)
+    load_with_budget(reader, LoadBudget::new(limit_bytes), open, None)
 }
 
-/// Whether a lazy open reads only the header of entry `name` and the rest when a composite or a save needs it (layer
-/// and mask pixels, baked maps, cooked graph outputs). Each later read checks that entry on its own against the limit.
-fn read_lazily(name: &str) -> bool {
-    let bin = name.ends_with(".bin");
-    bin && (name.starts_with("pixels/layer_") || name.starts_with("pixels/mask_") || name.starts_with("baked/") || name.starts_with("cooked/"))
+/// Cooked graph outputs can be regenerated, so only their headers count in the initial open.
+fn is_cook_output(name: &str) -> bool {
+    name.starts_with("cooked/") && name.ends_with(".bin")
 }
 
 /// Checks the archive before any decompression. With `lazy` an entry read lazily is charged its header only: the open
 /// does not hold the rest, so the limit counts what the open actually holds.
 fn check_archive<R: Read + Seek>(zip: &mut ZipArchive<R>, limit_bytes: u64, lazy: bool) -> Result<()> {
     let declared_limit = if lazy { u64::MAX } else { limit_bytes };
-    craft_zip::inspect_seekable(zip, MAX_ENTRIES, declared_limit).map_err(|error| match error {
-        craft_zip::InspectError::TooManyEntries { .. } => FormatError::TooLarge(format!("project file has more than {MAX_ENTRIES} entries")),
+    craft_zip::inspect_seekable(zip, usize::MAX, declared_limit).map_err(|error| match error {
+        craft_zip::InspectError::TooManyEntries { actual, .. } => FormatError::TooLarge(format!("project file has {actual} entries")),
         craft_zip::InspectError::DeclaredBytesExceeded { .. } => FormatError::TooLarge(LoadBudget::new(limit_bytes).exceeded_message()),
         craft_zip::InspectError::OverlappingEntries => malformed(KIND, "overlapping ZIP entries are not supported"),
         craft_zip::InspectError::Zip(error) => zip_err(error),
@@ -864,7 +801,7 @@ fn check_archive<R: Read + Seek>(zip: &mut ZipArchive<R>, limit_bytes: u64, lazy
     let mut declared_budget = LoadBudget::new(limit_bytes);
     for index in 0..zip.len() {
         let entry = zip.by_index_raw(index).map_err(zip_err)?;
-        let held = if entry.name().is_ok_and(|name| read_lazily(&name)) { entry.size().min(BIN_HEADER_BYTES as u64) } else { entry.size() };
+        let held = if entry.name().is_ok_and(|name| is_cook_output(&name)) { entry.size().min(BIN_HEADER_BYTES as u64) } else { entry.size() };
         declared_budget.take(held).map_err(FormatError::TooLarge)?;
     }
     Ok(())
@@ -879,24 +816,49 @@ fn open_archive<R: Read + Seek>(reader: R, metadata_bytes: u64) -> Result<ZipArc
     Ok(archive)
 }
 
-fn load_with_budget<R: Read + Seek>(reader: R, budget: LoadBudget, lazy: Option<&Origin>) -> Result<ProjectFile> {
-    load_archive(open_archive(reader, MAX_ZIP_METADATA_BYTES)?, budget, lazy)
+fn load_with_budget<R: Read + Seek, O: Read + Seek>(
+    reader: R,
+    budget: LoadBudget,
+    open: &load_threads::OpenWorker<'_, O>,
+    origin: Option<&Origin>,
+) -> Result<ProjectFile> {
+    load_archive(open_archive(reader, MAX_ZIP_METADATA_BYTES)?, budget, open, origin)
 }
 
-fn load_archive<R: Read + Seek>(mut zip: ZipArchive<R>, mut budget: LoadBudget, lazy: Option<&Origin>) -> Result<ProjectFile> {
-    check_archive(&mut zip, budget.remaining(), lazy.is_some())?;
+fn load_archive<R: Read + Seek, O: Read + Seek>(
+    zip: ZipArchive<R>,
+    budget: LoadBudget,
+    open: &load_threads::OpenWorker<'_, O>,
+    origin: Option<&Origin>,
+) -> Result<ProjectFile> {
+    let workers = load_threads::workers(zip.len());
+    load_archive_on(zip, budget, open, workers, load_threads::MAX_PENDING_BYTES, origin)
+}
 
-    let json = read_all(&mut zip.by_name("project.json").map_err(zip_err)?, MAX_JSON, &mut budget, "project.json")?;
+/// Load on `workers` threads; `open` gives each worker its own view of the archive.
+fn load_archive_on<R: Read + Seek, O: Read + Seek>(
+    mut zip: ZipArchive<R>,
+    mut budget: LoadBudget,
+    open: &load_threads::OpenWorker<'_, O>,
+    workers: usize,
+    pending_bytes: u64,
+    origin: Option<&Origin>,
+) -> Result<ProjectFile> {
+    check_archive(&mut zip, budget.remaining(), origin.is_some())?;
+
+    let json = read_all(&mut zip.by_name("project.json").map_err(zip_err)?, u64::MAX, &budget, "project.json");
+    let json = charge(&mut budget, json)?;
     let version = craft_tcraft::project_version(&json).map_err(|e| malformed(KIND, format!("project.json: {e}")))?;
     if version > FORMAT_VERSION {
         return Err(FormatError::NewerVersion { found: version, supported: FORMAT_VERSION });
     }
 
     let (project, mut recovered) = recovery::read_project(&json).map_err(|e| malformed(KIND, format!("project.json: {e}")))?;
+    drop(json);
+
     project.validate()?;
-    let too_large = |t: &texturecraft_core::TextureSet| u64::from(t.size().0) * u64::from(t.size().1) > MAX_TEXELS;
-    if let Some(ts) = project.texture_sets.iter().find(|t| t.resolution == 0 || t.resolution > MAX_IMAGE_SIZE || too_large(t)) {
-        return Err(malformed(KIND, format!("texture set \"{}\" has resolution {} over {} UV tiles", ts.name, ts.resolution, ts.uv_tiles.len().max(1))));
+    if let Some(set) = project.texture_sets.iter().find(|set| set.resolution == 0 || set.resolution > MAX_IMAGE_SIZE) {
+        return Err(malformed(KIND, format!("texture set \"{}\" has resolution {} over {} UV tiles", set.name, set.resolution, set.uv_tiles.len().max(1))));
     }
 
     let mut project_file = ProjectFile {
@@ -915,175 +877,23 @@ fn load_archive<R: Read + Seek>(mut zip: ZipArchive<R>, mut budget: LoadBudget, 
         warnings: Vec::new(),
         project,
     };
-    let mut unreadable_strokes = 0usize;
-    let mut dropped_strokes = 0usize;
-    let mut stroke_entries = Vec::new();
-    let mut stroke_images = std::collections::HashMap::new();
-    let mut cook_index: Option<CookIndex> = None;
+    let mut imported = ImportEntries::default();
 
-    for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).map_err(zip_err)?;
-        let declared_bytes = entry.size();
-        let name = entry.name().map_err(zip_err)?.into_owned();
-        let size_of = |id: LayerId| texture_set_of(&project_file.project, id).and_then(|ts| project_file.project.texture_sets.get(ts)).map(|t| t.size());
+    let mut start = 0;
+    while start < zip.len() {
+        let end = load_threads::window_end(&zip, start, workers, pending_bytes);
+        let mut decoded =
+            load_threads::decode_window(&zip, start..end, open, workers, |entry| decode_entry(entry, &project_file.project, version, &budget)).into_iter();
 
-        // Unrecognized entries from newer minor revisions may be skipped
-        if name == "thumbnail.png" {
-            project_file.thumbnail = Some(read_all(&mut entry, MAX_THUMBNAIL, &mut budget, &name)?);
-        } else if name == STROKE_REPLAY_ENTRY {
-            if declared_bytes > MAX_STROKE_REPLAY {
-                project_file.warnings.push("Paint stroke data exceeds the supported size. The project's raster paint is available.".into());
-            } else {
-                match read_all(&mut entry, MAX_STROKE_REPLAY, &mut budget, &name) {
-                    Ok(bytes) => project_file.stroke_replay = Some(StrokeReplayData::loaded(bytes)),
-                    Err(FormatError::Malformed { .. }) => {
-                        project_file.warnings.push("Could not read recorded paint strokes. The project's raster paint is available.".into());
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        } else if let Some(key) = name.strip_prefix("graphs/").and_then(|n| n.strip_suffix(".txt")) {
-            if !texturecraft_core::is_key(key) {
-                return Err(malformed(KIND, format!("bad graph entry {name}")));
-            }
-            let bytes = read_all(&mut entry, MAX_GRAPH_TEXT, &mut budget, &name)?;
-            let text = String::from_utf8(bytes).map_err(|_| malformed(KIND, format!("{name} is not text")))?;
-            if texturecraft_core::text_key(&text) != key {
-                return Err(malformed(KIND, format!("{name} does not match its key")));
-            }
-            project_file.graphs.texts.insert(key.to_string(), Arc::from(text));
-        } else if name == "cooked/index.json" {
-            let json = read_all(&mut entry, MAX_COOK_INDEX, &mut budget, &name)?;
-            match serde_json::from_slice::<CookIndex>(&json) {
-                Ok(index) if index.version <= COOK_INDEX_VERSION => cook_index = Some(index),
-                _ => project_file.warnings.push("Note: the project's cooked graph results could not be read; graphs will be rendered again.".into()),
-            }
-        } else if let Some(res_name) = name.strip_prefix("resources/") {
-            if res_name.is_empty() || sanitize_resource_name(res_name) != res_name {
-                return Err(malformed(KIND, format!("bad resource name {name}")));
-            }
-
-            let bytes = read_all(&mut entry, MAX_RESOURCE, &mut budget, &name)?;
-            project_file.resources.insert(res_name.to_string(), bytes);
-        } else if let Some((dir, file)) = name.split_once('/').filter(|(d, _)| *d == "highpoly" || *d == "cage") {
-            if file.is_empty() || sanitize_resource_name(file) != file {
-                return Err(malformed(KIND, format!("bad mesh name {name}")));
-            }
-
-            let entry = (file.to_string(), read_all(&mut entry, crate::mesh_import::MAX_MESH_FILE_BYTES, &mut budget, &name)?);
-            match dir {
-                "cage" => project_file.cage = Some(entry),
-                _ => project_file.high_poly.push(entry),
-            }
-        } else if let Some(rest) = name.strip_prefix("bake_paint/").and_then(|name| name.strip_suffix(".bin")) {
-            let (texture_set, target) = rest.split_once('_').ok_or_else(|| malformed(KIND, format!("bad entry {name}")))?;
-            let texture_set: usize = texture_set.parse().map_err(|_| malformed(KIND, format!("bad entry {name}")))?;
-            if texture_set >= project_file.project.texture_sets.len() {
-                return Err(malformed(KIND, format!("unknown texture set in {name}")));
-            }
-
-            let target = match target {
-                "cage" => BakePaintTarget::Cage,
-                "skew" => BakePaintTarget::Skew,
-                _ => return Err(malformed(KIND, format!("unknown bake paint target in {name}"))),
-            };
-            let (width, height, values) = read_baked(&mut entry, declared_bytes, 1, &mut budget, &name)?;
-            project_file.bake_paint.insert((texture_set, target), BakePaintData { width, height, values });
-        } else if let Some(ext) = name.strip_prefix("mesh.").filter(|e| !e.contains('/')) {
-            let bytes = read_all(&mut entry, crate::mesh_import::MAX_MESH_FILE_BYTES, &mut budget, &name)?;
-            project_file.mesh = Some((ext.to_string(), bytes));
-        } else if name == UV_LAYOUT_ENTRY {
-            if version < REBUILT_MESH_UVS_VERSION || !project_file.project.mesh_rebuild_uvs {
-                return Err(malformed(KIND, format!("{UV_LAYOUT_ENTRY} requires format {REBUILT_MESH_UVS_VERSION} or later and rebuilt mesh UVs")));
-            }
-
-            if declared_bytes > MAX_UV_LAYOUT_BYTES {
-                return Err(FormatError::TooLarge(format!("{UV_LAYOUT_ENTRY} is larger than {MAX_UV_LAYOUT_BYTES} bytes")));
-            }
-
-            budget.take(declared_bytes).map_err(FormatError::TooLarge)?;
-            project_file.mesh_uvs = Some(read_uv_layout(&mut entry, declared_bytes)?);
-        } else if let Some(rest) = name.strip_prefix("pixels/layer_").and_then(|r| r.strip_suffix(".bin")) {
-            let (id, chan) = rest.split_once('_').ok_or_else(|| malformed(KIND, format!("bad entry name {name}")))?;
-            let id = LayerId(id.parse().map_err(|_| malformed(KIND, format!("bad entry name {name}")))?);
-            let c = Channel::ALL.into_iter().find(|c| c.id() == chan).ok_or_else(|| malformed(KIND, format!("unknown channel in {name}")))?;
-
-            // Drop pixels of layers that are no longer in any stack
-            let Some(size) = size_of(id) else { continue };
-
-            let img = match lazy {
-                Some(origin) => lazy_image(&mut entry, origin, &name, size, c.components() + 1, declared_bytes, &mut budget)?,
-                None => read_tiles(&mut entry, size, c.components() + 1, &mut budget, &name)?,
-            };
-            project_file.pixels.layers.insert((id, c), img);
-        } else if let Some(rest) = name.strip_prefix("pixels/mask_").and_then(|r| r.strip_suffix(".bin")) {
-            let id = LayerId(rest.parse().map_err(|_| malformed(KIND, format!("bad entry name {name}")))?);
-            let Some(size) = size_of(id) else { continue };
-
-            let img = match lazy {
-                Some(origin) => lazy_image(&mut entry, origin, &name, size, 2, declared_bytes, &mut budget)?,
-                None => read_tiles(&mut entry, size, 2, &mut budget, &name)?,
-            };
-            project_file.pixels.masks.insert(id, img);
-        } else if let Some(id) = strokes::entry_id(&name) {
-            let id = id.ok_or_else(|| malformed(KIND, format!("bad entry name {name}")))?;
-            // Drop records of pixels that are no longer in any stack
-            if size_of(id).is_none() {
-                continue;
-            }
-            // A record larger than any this build writes (older builds kept every stamp's tip inside it) is left
-            // out: the project still opens, its pixels unchanged
-            if declared_bytes > strokes::MAX_ENTRY {
-                dropped_strokes += 1;
-                continue;
-            }
-            // read once the images they name are known (entries come in any order)
-            stroke_entries.push((id, read_all(&mut entry, strokes::MAX_ENTRY, &mut budget, &name)?));
-        } else if let Some(key) = strokes::image_entry_key(&name) {
-            let key = key.ok_or_else(|| malformed(KIND, format!("bad entry name {name}")))?;
-            // an image that cannot be read leaves the records naming it unreadable (kept as they are)
-            if let Ok(values) = strokes::decode_image(key, &read_all(&mut entry, strokes::MAX_IMAGE_ENTRY, &mut budget, &name)?) {
-                stroke_images.insert(key.to_string(), values);
-            }
-        } else if let Some(rest) = name.strip_prefix("baked/").and_then(|r| r.strip_suffix(".bin")) {
-            let (ts, map) = rest.split_once('_').ok_or_else(|| malformed(KIND, format!("bad entry name {name}")))?;
-            let ts: usize = ts.parse().map_err(|_| malformed(KIND, format!("bad entry name {name}")))?;
-            let Some(m) = recovery::baked_map(map) else {
-                recovered = true;
-                continue;
-            };
-
-            if ts >= project_file.project.texture_sets.len() {
-                continue;
-            }
-
-            let (res, height, data) = match lazy {
-                Some(origin) => lazy_baked(&mut entry, origin, &name, declared_bytes, m.components(), &mut budget)?,
-                None => {
-                    let (res, height, values) = read_baked(&mut entry, declared_bytes, m.components(), &mut budget, &name)?;
-                    (res, height, Texels::new(values))
-                }
-            };
-            let maps = project_file.baked.entry(ts).or_default();
-            if maps.maps.is_empty() {
-                maps.resolution = res;
-            } else if maps.resolution != res || maps.maps.keys().next().is_some_and(|k| maps.height(*k) != height) {
-                return Err(malformed(KIND, format!("{name}: baked maps of one texture set differ in size")));
-            }
-
-            maps.maps.insert(m, Arc::new(data));
+        for index in start..end {
+            let entry = decoded.next().flatten().unwrap_or_else(|| decode_entry(zip.by_index(index), &project_file.project, version, &budget));
+            charge(&mut budget, entry)?.apply(&mut project_file, &mut recovered, &mut imported)?;
         }
-        // Ignore other entries from newer minor revisions (cooked outputs are read through their index below)
-    }
-    if let Some(index) = cook_index {
-        load_cooks(&mut zip, index, &mut project_file, &mut budget, lazy);
+
+        start = end;
     }
 
-    for (id, bytes) in stroke_entries {
-        let stored = strokes::read(bytes, &mut stroke_images);
-        unreadable_strokes += usize::from(matches!(stored, StoredStrokes::Unreadable(_)));
-        project_file.strokes.insert(id, stored);
-    }
+    imported.finish(&mut zip, &mut project_file, &mut budget, origin);
 
     // Rerunning the unwrapper could lay the saved paint over a different layout
     project_file.validate_mesh_uvs()?;
@@ -1093,16 +903,6 @@ fn load_archive<R: Read + Seek>(mut zip: ZipArchive<R>, mut budget: LoadBudget, 
     }
 
     project_file.project.format_version = version.max(TANGENT_BENT_NORMAL_VERSION);
-    if dropped_strokes > 0 {
-        let limit = strokes::MAX_ENTRY >> 20;
-        project_file.warnings.push(format!("Note: {dropped_strokes} stroke record(s) larger than {limit} MiB were left out; the pixels are unchanged."));
-    }
-    if unreadable_strokes > 0 {
-        project_file
-            .warnings
-            .push(format!("Note: {unreadable_strokes} stroke record(s) could not be read; the pixels are unchanged and the records are kept as they are."));
-    }
-
     if recovered {
         project_file.warnings.push(
             "Warning: Some project settings or mesh maps could not be imported. TextureCraft recovered what it could, using defaults where needed.".into(),

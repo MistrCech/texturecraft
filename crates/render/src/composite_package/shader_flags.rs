@@ -2,7 +2,7 @@ use super::{CompositeProgram, brush, fill_projection, lighting, point, stack, ud
 
 /// Which package WGSL files a program compiles in full; the others compile as stubs so that
 /// Mesa does not inline unused code (gpu_composite_pipelines.rs).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in super::super) struct ShaderFlags {
     pub(super) projection: bool,
     pub(super) projection_uv_images: bool,
@@ -26,9 +26,23 @@ impl ShaderFlags {
         }
     }
 
+    /// These flags with the full brush package (a live clone or smudge stroke's variant)
+    pub(in super::super) fn with_brush(self) -> Self {
+        Self { brush: true, ..self }
+    }
+
+    /// Whether the full projection package is compiled in with more than UV images, which keeps
+    /// a second pattern-library call for its symmetry copies.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in super::super) fn projects_beyond_uv_images(self) -> bool {
+        self.projection && !self.projection_uv_images
+    }
+
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in super::super) const ALL: Self =
         Self { projection: true, projection_uv_images: false, point: true, stack: true, lighting: true, brush: true, udim: true };
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in super::super) const UV_IMAGES_ONLY: Self = Self { projection: true, projection_uv_images: true, ..Self::NONE };
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) const NONE: Self =
         Self { projection: false, projection_uv_images: false, point: false, stack: false, lighting: false, brush: false, udim: false };

@@ -9,7 +9,7 @@ use texturecraft_geom::glam::{Vec2, Vec4};
 use texturecraft_geom::{BaseColor, Bvh, Mesh, Surface};
 use texturecraft_texel::{linear_to_srgb, srgb_to_linear};
 
-pub(super) struct Source<'a> {
+pub(crate) struct Source<'a> {
     pub(super) mesh: &'a Mesh,
     bvh: &'a Bvh,
     pub(super) part: Vec<u32>,
@@ -24,7 +24,7 @@ pub(super) struct Source<'a> {
 
 impl<'a> Source<'a> {
     /// `request`'s low and high poly, their mesh names keyed from one shared table so the bake can match a low-poly part to its high-poly part
-    pub(super) fn of_request(request: &BakeRequest<'a>) -> (Source<'a>, Option<Source<'a>>) {
+    pub(crate) fn of_request(request: &BakeRequest<'a>) -> (Source<'a>, Option<Source<'a>>) {
         let settings = &request.settings.high_poly;
         let mut name_keys = HashMap::new();
         let low = Source::new(request.mesh, request.bvh, request.low_base_color, &[], &settings.low_suffix, settings, &mut name_keys);
@@ -83,7 +83,7 @@ impl<'a> Source<'a> {
         }
     }
 
-    pub(super) fn trace(&self) -> TraceMesh<'_> {
+    pub(crate) fn trace(&self) -> TraceMesh<'_> {
         TraceMesh { mesh: self.mesh, bvh: self.bvh, keys: &self.key, backface_culling: &self.backface_culling }
     }
 

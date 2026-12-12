@@ -66,12 +66,35 @@ fn autosave(harness: &mut Harness<'_, TextureCraftApp>, folder: &Path, layer_cou
     }
 }
 
+fn check_recovery_alias(harness: &mut Harness<'_, TextureCraftApp>, canonical: &Path, alias: &Path) {
+    // A case-insensitive volume already resolves the alternate name to the archive
+    let case_sensitive = !alias.exists();
+    if case_sensitive {
+        std::fs::hard_link(canonical, alias).unwrap();
+    }
+
+    let opened = harness.state_mut().run("file.open", json!({ "path": alias })).unwrap();
+
+    assert_eq!(opened.get("path"), Some(&Value::Null));
+    assert_eq!(opened["modified"], true);
+
+    if case_sensitive {
+        std::fs::remove_file(alias).unwrap();
+        std::fs::copy(canonical, alias).unwrap();
+
+        let opened = harness.state_mut().run("file.open", json!({ "path": alias })).unwrap();
+
+        assert_eq!(opened["path"], alias.to_str().unwrap());
+        assert_eq!(opened["modified"], false);
+    }
+}
+
 #[test]
 fn recovered_work_survives_the_originals_next_autosave() {
     let data = tempfile::tempdir().unwrap();
     texturecraft_ui_egui::set_data_root(data.path().to_path_buf());
     let folder = data.path().join("autosave");
-    let original_path = data.path().join("hero.tcraft");
+    let original_path = data.path().join("héro.tcraft");
     let original_params = json!({ "path": original_path.to_str().unwrap() });
 
     let mut session = Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
@@ -83,7 +106,10 @@ fn recovered_work_survives_the_originals_next_autosave() {
     let original_copy = autosave(&mut harness, &folder, saved_layer_count + 1);
     let copy_params = json!({ "path": original_copy.to_str().unwrap() });
 
+    assert!(original_copy.file_name().unwrap().to_str().unwrap().starts_with("h_ro-copy-"), "the original keeps its existing copy name: {original_copy:?}");
+
     let opened = harness.state_mut().run("file.open", copy_params.clone()).unwrap();
+
     assert_eq!(harness.state().session.path, None);
     assert_eq!(opened.get("path"), Some(&Value::Null));
     assert_eq!(opened["modified"], true);
@@ -92,15 +118,19 @@ fn recovered_work_survives_the_originals_next_autosave() {
     add_layers(harness.state_mut(), 3);
     let recovered_layer_count = layers(&harness.state().session);
     let recovered_copy = autosave(&mut harness, &folder, recovered_layer_count);
+
     assert_ne!(recovered_copy, original_copy);
 
     let kept_path = data.path().join("kept.tcraft");
     harness.state_mut().run("file.saveAs", json!({ "path": kept_path })).unwrap();
+
     assert_eq!(harness.state().session.path.as_deref(), kept_path.to_str());
 
     let opened = harness.state_mut().run("file.open", original_params.clone()).unwrap();
+
     assert_eq!(opened["path"], original_params["path"]);
     assert_eq!(opened["modified"], false);
+
     add_layers(harness.state_mut(), 2);
     assert_eq!(autosave(&mut harness, &folder, saved_layer_count + 2), original_copy, "the original keeps its copy");
     assert_eq!(layers(&load_project(&recovered_copy).unwrap()), recovered_layer_count);
@@ -110,34 +140,25 @@ fn recovered_work_survives_the_originals_next_autosave() {
     let ctx = harness.ctx.clone();
     let reply = control::handle(harness.state_mut(), &ctx, "command.run", &json!({ "id": "file.open", "params": copy_params }));
     let inspected = control::handle(harness.state_mut(), &ctx, "session.inspect", &json!({}));
+
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(harness.state().session.path, None);
     assert_eq!(reply["result"]["path"], inspected["result"]["path"]);
     assert_eq!(reply["result"]["modified"], inspected["result"]["modified"]);
 
-    // A case-insensitive volume resolves this spelling to the same archive
     let alias = original_copy.with_file_name(original_copy.file_name().unwrap().to_str().unwrap().replace("-copy-", "-CoPy-")).with_extension("TCRAFT");
-    let case_sensitive = !alias.exists();
-    if case_sensitive {
-        // Exercise the same identity check with two names for one file
-        std::fs::hard_link(&original_copy, &alias).unwrap();
-    }
+    check_recovery_alias(&mut harness, &original_copy, &alias);
 
-    let opened = harness.state_mut().run("file.open", json!({ "path": alias })).unwrap();
-    assert_eq!(opened.get("path"), Some(&Value::Null));
-    assert_eq!(opened["modified"], true);
+    // A generated hash can contain only digits, so choose one with letters for the case check
+    let canonical = folder.join("example-copy-0123456789abcdef.tcraft");
+    let uppercase_suffix = folder.join("example-copy-0123456789ABCDEF.tcraft");
+    std::fs::copy(&original_copy, &canonical).unwrap();
 
-    if case_sensitive {
-        std::fs::remove_file(&alias).unwrap();
-        std::fs::copy(&original_copy, &alias).unwrap();
-
-        let opened = harness.state_mut().run("file.open", json!({ "path": alias })).unwrap();
-        assert_eq!(opened["path"], alias.to_str().unwrap());
-        assert_eq!(opened["modified"], false);
-    }
+    check_recovery_alias(&mut harness, &canonical, &uppercase_suffix);
 
     // The launcher gives the app a session that has already loaded the archive
     let startup = start(load_project(&original_copy).unwrap());
+
     assert_eq!(startup.state().session.path, None);
     assert!(startup.state().session.modified);
 }

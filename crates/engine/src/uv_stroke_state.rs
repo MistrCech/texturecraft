@@ -9,20 +9,8 @@ const MIN_UV_STAMP_STEP: f32 = 1e-5;
 /// Bound working memory during sampling, rasterization and GPU readback recovery.
 pub(crate) const UV_STAMP_BATCH: usize = 4096;
 
-/// Cover a UV diagonal at the minimum step without letting hostile coordinates stall painting.
-const MAX_UV_STAMPS_PER_SAMPLE: usize = 150_000;
-
 fn stamp_step(settings: &BrushSettings, radius: f32) -> f32 {
     (settings.spacing * 2.0 * radius).max(MIN_UV_STAMP_STEP)
-}
-
-/// An upper bound for this sample, allowing the first dab to start anywhere within one step.
-pub(crate) fn dab_upper_bound(settings: &BrushSettings, previous: Option<Vec2>, uv: Vec2, radius: f32) -> u64 {
-    previous.map_or(1, |previous| {
-        // Sampling adds up to 150,000 f32 steps. Allow for rounding during those additions
-        let steps = (((uv - previous).length() / stamp_step(settings, radius)) * 1.02).ceil() as u64;
-        steps.saturating_add(1).min(MAX_UV_STAMPS_PER_SAMPLE as u64)
-    })
 }
 
 /// A 2D view stroke's progress: its last point, the distance carried to the next stamp and the stamps so far.
@@ -39,7 +27,14 @@ pub(crate) struct UvStrokeState {
 impl UvStrokeState {
     /// Turn one pressure sample into resolution-independent dabs. The consumer may add mirrored
     /// copies to each batch. Those copies do not affect spacing or the seed of the next dab.
-    pub(crate) fn sample(&mut self, settings: &BrushSettings, uv: Vec2, pressure: f32, mut consume: impl FnMut(&mut Vec<UvStamp>)) {
+    /// A consumer error stops this segment. Discard the sampler when abandoning the stroke.
+    pub(crate) fn sample<E>(
+        &mut self,
+        settings: &BrushSettings,
+        uv: Vec2,
+        pressure: f32,
+        mut consume: impl FnMut(&mut Vec<UvStamp>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let radius = settings.uv_stamp_radius(pressure);
         let flow = settings.flow * texturecraft_paint::pressure_scale(settings.min_flow, pressure.clamp(0.0, 1.0));
         let step = stamp_step(settings, radius);
@@ -55,21 +50,77 @@ impl UvStrokeState {
         let length = segment.length();
         let mut batch = Vec::new();
         let mut stamped = 0;
-        while distance <= length && stamped < MAX_UV_STAMPS_PER_SAMPLE {
-            let batch_size = UV_STAMP_BATCH.min(MAX_UV_STAMPS_PER_SAMPLE - stamped);
+        let mut stalled = false;
+        while distance <= length && !stalled {
             batch.clear();
-            while distance <= length && batch.len() < batch_size {
+            while distance <= length && batch.len() < UV_STAMP_BATCH {
                 let center = start + segment * (distance / length.max(f32::MIN_POSITIVE));
                 let seed = self.stamps.wrapping_add((stamped + batch.len()) as u32);
                 batch.push(UvStamp { center, radius, angle, flow, hardness: settings.hardness, seed, source: None });
+
+                // Far from the origin a step no longer moves the distance, so the end is never reached
+                stalled = distance + step <= distance;
+                if stalled {
+                    break;
+                }
+
                 distance += step;
             }
             stamped += batch.len();
-            consume(&mut batch);
+            consume(&mut batch)?;
         }
 
-        // A segment cut off at the stamp limit cannot send later dabs behind the next sample
+        // The carry stays within one step even when the segment ended early
         self.carry = (length - (distance - step)).min(step);
         self.stamps = self.stamps.wrapping_add(stamped as u32);
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_segment_is_stamped_all_the_way_to_its_end() {
+        // A zero radius gives the shortest step, so a long segment needs the most stamps
+        let settings = BrushSettings { size: 0.0, ..BrushSettings::default() };
+        let end = Vec2::new(3.0, 0.0);
+        let mut state = UvStrokeState::default();
+        state
+            .sample(&settings, Vec2::ZERO, 1.0, |batch| {
+                batch.clear();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+
+        let (mut count, mut last_x) = (0usize, 0.0f32);
+        state
+            .sample(&settings, end, 1.0, |batch| {
+                count += batch.len();
+                last_x = batch.last().map_or(last_x, |stamp| stamp.center.x);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+
+        assert!(count > 2 * UV_STAMP_BATCH, "many batches");
+        assert!(end.x - last_x <= 2.0 * MIN_UV_STAMP_STEP, "the last stamp sits at the end of the segment, not part way");
+    }
+
+    #[test]
+    fn a_consumer_error_stops_sampling_the_rest_of_a_long_segment() {
+        let settings = BrushSettings { size: 0.0, ..BrushSettings::default() };
+        let mut stroke = UvStrokeState::default();
+        stroke.sample(&settings, Vec2::ZERO, 1.0, |_| Ok::<_, ()>(())).unwrap();
+        let mut batches = 0;
+
+        let result = stroke.sample(&settings, Vec2::new(3.0, 0.0), 1.0, |_| {
+            batches += 1;
+            Err("aborted")
+        });
+
+        assert_eq!(result, Err("aborted"));
+        assert_eq!(batches, 1, "the remaining batches must not be generated");
     }
 }

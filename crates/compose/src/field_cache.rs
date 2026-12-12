@@ -19,21 +19,22 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use texturecraft_core::rules::CompositeRules;
 use texturecraft_core::{BakedMap, Layer, LayerId};
 use texturecraft_geom::NO_TRI;
 
 use crate::below::{StackKey, effect_ids};
+use crate::cache_budget::{CacheLedger, Evict};
 use crate::eval::{Field, FieldKey, Inputs, PaintTarget};
 use crate::field_cache_key::FieldCacheKey;
 use crate::sampled_map::SampledMap;
 use crate::working_field::working_block;
 
-/// Most fields cached, and the bytes they may hold (the newest is kept whatever its size)
-pub(crate) const CACHE_ENTRIES: usize = 8;
-const CACHE_BYTES: usize = 256 << 20;
+mod field_entry;
+
+use field_entry::FieldEntry;
 
 /// FNV-1a prime for the dense texel scan
 const TEXEL_HASH_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -86,14 +87,22 @@ pub(crate) fn field_identity(inputs: &Inputs) -> u64 {
     hash.finish()
 }
 
-/// Built fields by what they were built from, most recently used last
+/// Built fields by what they were built from, most recently used last; the cache ledger evicts them
 pub(crate) struct FieldCache {
-    entries: Mutex<Vec<(FieldCacheKey, Arc<Vec<f32>>)>>,
+    entries: LazyLock<Arc<Mutex<Vec<FieldEntry>>>>,
+    /// The ledger the entries count in, or the app's when unset
+    ledger: Option<Arc<CacheLedger>>,
 }
 
 impl FieldCache {
     pub(crate) const fn new() -> FieldCache {
-        FieldCache { entries: Mutex::new(Vec::new()) }
+        FieldCache { entries: LazyLock::new(Arc::default), ledger: None }
+    }
+
+    /// A cache counting its entries in `ledger` instead of the app's
+    #[cfg(test)]
+    pub(crate) fn with_ledger(ledger: Arc<CacheLedger>) -> FieldCache {
+        FieldCache { entries: LazyLock::new(Arc::default), ledger: Some(ledger) }
     }
 
     /// Reuse a field keyed by [`field_identity`], the baked maps it reads and its settings.
@@ -112,36 +121,34 @@ impl FieldCache {
         });
         let key = FieldCacheKey { geometry, block, scales: inp.block_scales.clone(), maps: read.collect(), settings };
 
-        // A hit moves to the most recently used end
-        let cached = {
-            let mut entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            entries.retain(|(key, _)| key.maps.iter().all(|map| map.data.strong_count() > 0));
-            let hit = entries.iter().position(|(cached, _)| *cached == key).map(|index| entries.remove(index));
-            hit.map(|(cached, field)| {
-                entries.push((cached, field.clone()));
-                field
-            })
+        // A hit becomes the most recently used entry of all caches
+        let (cached, stale) = {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let stale: Vec<_> = entries.extract_if(.., |entry| entry.key.maps.iter().any(|map| map.data.strong_count() == 0)).collect();
+            let hit = entries.iter().find(|entry| entry.key == key).map(|entry| {
+                entry.ticket.touch();
+                entry.field.clone()
+            });
+            (hit, stale)
         };
+        drop(stale);
+
         if let Some(field) = cached {
             return field;
         }
 
         let field = Arc::new(build(block));
-        let mut entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.retain(|(cached, _)| *cached != key);
-        entries.push((key, field.clone()));
-        let mut bytes = 0usize;
-        let keep = entries
-            .iter()
-            .rev()
-            .take_while(|(_, built)| {
-                bytes = bytes.saturating_add(built.len().saturating_mul(size_of::<f32>()));
-                bytes <= CACHE_BYTES
-            })
-            .count()
-            .clamp(1, CACHE_ENTRIES);
-        let excess = entries.len().saturating_sub(keep);
-        entries.drain(..excess);
+        let bytes = field.len().saturating_mul(size_of::<f32>());
+        let owner: Weak<dyn Evict> = Arc::downgrade(&*self.entries) as Weak<dyn Evict>;
+        let ledger = self.ledger.as_ref().unwrap_or_else(|| crate::cache_budget::ledger());
+        let replaced = {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let replaced = entries.iter().position(|entry| entry.key == key).map(|index| entries.remove(index));
+            entries.push(FieldEntry { key, field: field.clone(), ticket: ledger.register(owner, bytes) });
+            replaced
+        };
+        drop(replaced);
+        ledger.trim();
         field
     }
 }

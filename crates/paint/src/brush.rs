@@ -142,6 +142,7 @@ pub fn image_alpha(img: &ImageRes, lx: f32, ly: f32) -> f32 {
     if !(x.abs() <= 1.0 && y.abs() <= 1.0) {
         return 0.0;
     }
+
     let [r, g, b, a] = img.sample(x * 0.5 + 0.5, 0.5 - y * 0.5);
     ((0.2126 * r + 0.7152 * g + 0.0722 * b) * a).clamp(0.0, 1.0)
 }

@@ -64,20 +64,13 @@ fn inflate(deflated: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Adds the Phosphor icon font to `fonts`: the font itself on desktop, the web build's deflated copy there (the icon
-/// font is half a megabyte of the download). Icons draw as missing-glyph boxes if the copy does not inflate.
+/// Adds the bundled Phosphor interface icons.
 pub(crate) fn add_icon_font(fonts: &mut egui::FontDefinitions) {
     #[cfg(not(target_arch = "wasm32"))]
     egui_phosphor::add_to_fonts(fonts, egui_phosphor::Variant::Regular);
     #[cfg(target_arch = "wasm32")]
-    {
-        static PHOSPHOR: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
-        let bytes = PHOSPHOR.get_or_init(|| Vec::leak(inflate(include_bytes!(concat!(env!("OUT_DIR"), "/Phosphor.ttf.deflate")))));
-        if bytes.is_empty() {
-            log::warn!("the icon font did not inflate; icons show as boxes");
-        } else {
-            egui_phosphor::add_font_bytes_to_fonts(fonts, "phosphor", bytes);
-        }
+    if let Some(bytes) = crate::web_assets::icon_font() {
+        egui_phosphor::add_font_bytes_to_fonts(fonts, "phosphor", bytes);
     }
 }
 
@@ -241,6 +234,7 @@ impl UiFonts {
         if first.is_none_or(|f| self.installed.first() == Some(&f)) && (!all || self.installed.len() == Script::ALL.len()) {
             return;
         }
+
         let mut want: Vec<Script> = first.into_iter().collect();
         for s in Script::ALL {
             if (all || self.installed.contains(&s)) && !want.contains(&s) {
@@ -250,6 +244,7 @@ impl UiFonts {
         if want == self.installed {
             return;
         }
+
         let mut defs = crate::theme::font_definitions();
         for s in &want {
             let Some(data) = self.data(*s) else { continue };
@@ -272,6 +267,7 @@ impl UiFonts {
         if let Some((_, d)) = self.loaded.iter().find(|(s, _)| *s == script) {
             return d.clone();
         }
+
         let d = load(script).map(Arc::new);
         match &d {
             Some(_) => log::info!("UI font fallback for {}", script.iso()),
@@ -287,12 +283,14 @@ fn load(script: Script) -> Option<FontData> {
     if let Some(f) = CRAFT_FONTS.iter().find(|f| f.scripts.contains(&script.iso()) && f.style == "Regular" && !f.is_empty()) {
         return Some(aligned(f.font_data()));
     }
+
     #[cfg(not(target_arch = "wasm32"))]
     for (path, index) in script.system_files() {
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FONT_BYTES {
             continue;
         }
+
         if let Ok(bytes) = std::fs::read(&path) {
             let mut data = FontData::from_owned(bytes);
             data.index = index;

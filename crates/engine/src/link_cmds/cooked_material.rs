@@ -17,8 +17,9 @@ impl CookedMaterial {
         Self { interface, maps, size, _reservation: None }
     }
 
+    /// Keep the RAM allowance reserved until this result is dropped
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn with_reservation(mut self, reservation: CookReservation) -> Self {
+    pub fn with_reservation(mut self, reservation: CookReservation) -> Self {
         self._reservation = Some(Arc::new(reservation));
         self
     }

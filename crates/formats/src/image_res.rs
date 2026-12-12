@@ -1,8 +1,11 @@
 //! Decoding imported image resources (fills, alphas, stencils).
 
-use craft_image_codecs::{ChannelLayout, CodecError, DecodeOptions, EncodeOptions, Format, Image, Limits, PngCompression, SampleType};
+use craft_image_codecs::{ChannelLayout, CodecError, DecodeOptions, EncodeOptions, Format, Image, Limits, PngCompression, PngDecodeRows, SampleType};
 
-use crate::{FormatError, MAX_IMAGE_SIZE, MAX_RESOURCE_TEXELS, Result};
+use crate::{FormatError, MAX_IMAGE_SIZE, Result};
+
+/// Bytes of one decoded texel: RGBA as 32-bit floats
+const RGBA_FLOAT_BYTES: u64 = std::mem::size_of::<[f32; 4]>() as u64;
 
 /// A decoded image: RGBA as 0..1 floats in the file's own encoding (8/16-bit files stay
 /// sRGB-encoded; `srgb` says so), row-major, top row first.
@@ -15,19 +18,75 @@ pub struct DecodedImage {
     pub srgb: bool,
 }
 
-/// Decode PNG, JPEG, TGA, TIFF, BMP, WEBP, EXR or HDR bytes.
+/// Decode PNG, JPEG, TGA, TIFF, BMP, WEBP, EXR or HDR bytes. Only [`MAX_IMAGE_SIZE`] per edge
+/// and the memory the decoded pixels need bound the image.
 pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage> {
-    decode_image_within(bytes, MAX_RESOURCE_TEXELS)
+    decode_image_within(bytes, u64::MAX)
 }
 
 /// [`decode_image`] for an image of at most `max_texels` (width × height), checked from the
 /// header, before any pixel is decoded or allocated.
 pub fn decode_image_within(bytes: &[u8], max_texels: u64) -> Result<DecodedImage> {
-    let limits = image::Limits::default();
     if craft_image_codecs::detect(bytes) == Some(Format::Png) {
-        return decode_png(bytes, Limits::new(MAX_IMAGE_SIZE, MAX_IMAGE_SIZE, max_texels, limits.max_alloc.unwrap_or(u64::MAX)));
+        return decode_png(bytes, Limits::new(MAX_IMAGE_SIZE, MAX_IMAGE_SIZE, max_texels, u64::MAX));
     }
-    decode_image_with_limits(bytes, max_texels, limits)
+
+    decode_image_with_limits(bytes, max_texels, image::Limits::no_limits())
+}
+
+/// The width and height an image file's header gives, read without decoding any pixel
+pub fn image_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    if craft_image_codecs::detect(bytes) == Some(Format::Png)
+        && let Ok((width, height, _)) = craft_image_codecs::png_probe::header(bytes)
+    {
+        return Ok((width, height));
+    }
+
+    // TGA has no magic signature; its decoder validates the header when no format was recognized
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| FormatError::Malformed { kind: "image", msg: error.to_string() })?;
+    let format = reader.format().unwrap_or(image::ImageFormat::Tga);
+    image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+        .into_dimensions()
+        .map_err(|error| FormatError::Malformed { kind: "image", msg: error.to_string() })
+}
+
+/// Retained RGBA float bytes and peak pixel-buffer bytes during decode and a subsequent
+/// conversion. These sizes exclude encoded bytes and codec-private scratch.
+pub fn image_pixel_bytes(bytes: &[u8], following_bytes_per_texel: u64) -> Result<(u64, u64)> {
+    use image::ImageDecoder as _;
+
+    let (width, height, native_bytes) = if craft_image_codecs::detect(bytes) == Some(Format::Png) {
+        let model = craft_image_codecs::png_probe::pixel_model(bytes).map_err(|error| crate::malformed("image", error))?;
+        (model.width, model.height, u64::from(model.bytes_per_pixel()))
+    } else {
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|error| crate::malformed("image", error))?;
+        reader.set_format(reader.format().unwrap_or(image::ImageFormat::Tga));
+        let decoder = reader.into_decoder().map_err(|error| crate::malformed("image", error))?;
+        let (width, height) = decoder.dimensions();
+
+        // An image already in float RGBA transfers its pixel buffer to the result
+        let color = decoder.color_type();
+        let native = if color == image::ColorType::Rgba32F { 0 } else { u64::from(color.bytes_per_pixel()) };
+        (width, height, native)
+    };
+
+    let texels = u64::from(width) * u64::from(height);
+    let retained = texels.saturating_mul(RGBA_FLOAT_BYTES);
+    let peak = retained.saturating_add(texels.saturating_mul(native_bytes.max(following_bytes_per_texel)));
+
+    Ok((retained, peak))
+}
+
+/// Error unless a `width` × `height` image of RGBA floats can be addressed in memory
+fn check_addressable(width: u32, height: u32) -> Result<usize> {
+    let texels = u64::from(width) * u64::from(height);
+    texels
+        .checked_mul(RGBA_FLOAT_BYTES)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .and_then(|_| usize::try_from(texels).ok())
+        .ok_or_else(|| FormatError::TooLarge(format!("Not enough memory for a {width} x {height} image")))
 }
 
 fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
@@ -35,55 +94,104 @@ fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
         if width == 0 || height == 0 || width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE {
             return Err(FormatError::TooLarge(format!("image is {width}x{height} (limit {MAX_IMAGE_SIZE})")));
         }
+
         if u64::from(width) * u64::from(height) > limits.max_pixels {
             return Err(FormatError::TooLarge(format!("image is {width}x{height}, more than {} texels", limits.max_pixels)));
         }
+
+        check_addressable(width, height)?;
     }
-    let options = DecodeOptions { limits, keep_orientation: true };
-    let png = crate::guard("image", || {
-        craft_image_codecs::decode_as_with(Format::Png, bytes, &options).map_err(|error| match error {
-            CodecError::LimitExceeded(message) => FormatError::TooLarge(message),
-            error => crate::malformed("image", error),
-        })
-    })?;
-    let layout = png.layout();
-    let (green, blue, alpha) = match layout {
-        ChannelLayout::Gray => (0, 0, None),
-        ChannelLayout::GrayA => (0, 0, Some(1)),
-        ChannelLayout::Rgb => (1, 2, None),
-        ChannelLayout::Rgba => (1, 2, Some(3)),
-        _ => return Err(crate::malformed("image", "unexpected PNG channel layout")),
-    };
-    let (read_sample, max): (fn(&[u8]) -> f32, f32) = match png.sample_type() {
-        SampleType::U8 => (|bytes| f32::from(bytes[0]), f32::from(u8::MAX)),
-        SampleType::U16 => (|bytes| f32::from(u16::from_ne_bytes([bytes[0], bytes[1]])), f32::from(u16::MAX)),
-        _ => return Err(crate::malformed("image", "unexpected PNG sample type")),
-    };
-    // Match the previous decoder's cast: gray expansion multiplies by the reciprocal,
-    // and direct RGB and RGBA casts divide. Gray16 cache/reload relies on the exact values.
+
+    crate::guard("image", || {
+        let mut decoder = PngDecodeRows::new_streaming(bytes, &limits).map_err(png_error)?;
+        let header = decoder.header();
+        let texels = check_addressable(header.width, header.height)?;
+        let pixel_bytes = header.layout.channels() * header.sample.bytes();
+        let mut rgba = Vec::new();
+
+        if decoder.streamable() {
+            // Back the first reservation with bytes already supplied, up to one packed image
+            // Further growth follows the decoded rows so a truncated input stays bounded
+            let staged_texels = texels * pixel_bytes / size_of::<[f32; 4]>();
+            let initial_texels = staged_texels.min(bytes.len() / size_of::<[f32; 4]>());
+            let mut row = |_: u32, data: &[u8]| {
+                let needed = rgba.len() + data.len() / pixel_bytes;
+                if needed > texels {
+                    return Err(CodecError::InvalidImage("PNG rows exceed the image dimensions".into()));
+                }
+
+                if needed > rgba.capacity() {
+                    let capacity =
+                        if needed >= staged_texels { texels } else { needed.max(initial_texels).max(rgba.capacity().saturating_mul(2)).min(staged_texels) };
+                    rgba.try_reserve_exact(capacity - rgba.len()).map_err(|error| CodecError::LimitExceeded(error.to_string()))?;
+                }
+
+                append_png_pixels(&mut rgba, data, header.layout, header.sample)
+            };
+            decoder.step_stream(1, &mut || true, &mut row).map_err(png_error)?.ok_or_else(|| crate::malformed("image", "unfinished PNG"))?;
+        } else {
+            // Adam7, animation and orientation metadata can require the complete frame
+            drop(decoder);
+            let options = DecodeOptions { limits, keep_orientation: true };
+            let image = craft_image_codecs::decode_as_with(Format::Png, bytes, &options).map_err(png_error)?;
+            rgba.try_reserve_exact(texels).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+            append_png_pixels(&mut rgba, image.data(), image.layout(), image.sample_type()).map_err(png_error)?;
+        }
+
+        Ok(DecodedImage { width: header.width, height: header.height, rgba, srgb: true })
+    })
+}
+
+fn png_error(error: CodecError) -> FormatError {
+    match error {
+        CodecError::LimitExceeded(message) => FormatError::TooLarge(message),
+        error => crate::malformed("image", error),
+    }
+}
+
+fn append_png_pixels(rgba: &mut Vec<[f32; 4]>, bytes: &[u8], layout: ChannelLayout, sample: SampleType) -> std::result::Result<(), CodecError> {
+    match sample {
+        SampleType::U8 => append_png_samples(rgba, bytes, layout, f32::from(u8::MAX), f32::from),
+        SampleType::U16 => append_png_samples(rgba, bytes.as_chunks::<2>().0, layout, f32::from(u16::MAX), |s| f32::from(u16::from_ne_bytes(s))),
+        _ => Err(CodecError::InvalidImage("unexpected PNG sample type".into())),
+    }
+}
+
+fn append_png_samples<T: Copy>(
+    rgba: &mut Vec<[f32; 4]>,
+    samples: &[T],
+    layout: ChannelLayout,
+    max: f32,
+    value: impl Fn(T) -> f32,
+) -> std::result::Result<(), CodecError> {
+    // Grayscale resources use reciprocal rounding to match the Gray16 cache
     let reciprocal = 1.0 / max;
-    let sample_bytes = png.sample_type().bytes();
-    let pixels = png.data().chunks_exact(layout.channels() * sample_bytes);
-    let mut rgba = Vec::new();
-    rgba.try_reserve_exact(pixels.len()).map_err(|error| FormatError::TooLarge(error.to_string()))?;
-    rgba.extend(pixels.map(|pixel| {
-        let at = |channel: usize| {
-            let sample = read_sample(&pixel[channel * sample_bytes..]);
-            if layout.is_gray() { sample * reciprocal } else { sample / max }
-        };
-        [at(0), at(green), at(blue), alpha.map_or(1.0, at)]
-    }));
-    Ok(DecodedImage { width: png.width(), height: png.height(), rgba, srgb: true })
+    match layout {
+        ChannelLayout::Gray => rgba.extend(samples.iter().map(|&g| {
+            let g = value(g) * reciprocal;
+            [g, g, g, 1.0]
+        })),
+        ChannelLayout::GrayA => rgba.extend(samples.as_chunks::<2>().0.iter().map(|&[g, a]| {
+            let g = value(g) * reciprocal;
+            [g, g, g, value(a) * reciprocal]
+        })),
+        ChannelLayout::Rgb => rgba.extend(samples.as_chunks::<3>().0.iter().map(|&[r, g, b]| [value(r) / max, value(g) / max, value(b) / max, 1.0])),
+        ChannelLayout::Rgba => rgba.extend(samples.as_chunks::<4>().0.iter().map(|pixel| pixel.map(|v| value(v) / max))),
+        _ => return Err(CodecError::InvalidImage("unexpected PNG channel layout".into())),
+    }
+
+    Ok(())
 }
 
 /// Decode a cook output under both its declared dimensions and decoder allocation budget.
 pub fn decode_cooked_image(bytes: &[u8], size: [u32; 2], max_decoder_bytes: u64) -> Result<DecodedImage> {
     let [width, height] = size;
-    let texels = (u64::from(width) * u64::from(height)).min(MAX_RESOURCE_TEXELS);
+    let texels = u64::from(width) * u64::from(height);
     if craft_image_codecs::detect(bytes) == Some(Format::Png) {
         let limits = Limits::new(width.min(MAX_IMAGE_SIZE), height.min(MAX_IMAGE_SIZE), texels, max_decoder_bytes);
         return decode_png(bytes, limits);
     }
+
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(max_decoder_bytes);
     limits.max_image_width = Some(width);
@@ -92,41 +200,14 @@ pub fn decode_cooked_image(bytes: &[u8], size: [u32; 2], max_decoder_bytes: u64)
 }
 
 fn decode_image_with_limits(bytes: &[u8], max_texels: u64, limits: image::Limits) -> Result<DecodedImage> {
-    let (format, _, _) = image_head(bytes, max_texels)?;
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-    reader.limits(limits);
-
-    let image = crate::guard("image", || reader.decode().map_err(|error| FormatError::Malformed { kind: "image", msg: error.to_string() }))?;
-    let srgb = !matches!(image, image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_));
-    let float_image = image.into_rgba32f();
-    let (width, height) = float_image.dimensions();
-
-    // Reuse the float buffer when its allocation can be represented as RGBA pixels
-    let rgba = match bytemuck::allocation::try_cast_vec(float_image.into_raw()) {
-        Ok(rgba) => rgba,
-        Err((_, samples)) => {
-            let mut rgba = Vec::new();
-            rgba.try_reserve_exact(samples.len() / 4).map_err(|error| FormatError::TooLarge(error.to_string()))?;
-            rgba.extend_from_slice(samples.as_chunks::<4>().0);
-            rgba
-        }
-    };
-
-    Ok(DecodedImage { width, height, rgba, srgb })
-}
-
-/// Read a resource's image dimensions without decoding its pixels.
-pub fn probe_image(bytes: &[u8]) -> Result<(u32, u32)> {
-    image_head(bytes, MAX_RESOURCE_TEXELS).map(|(_, width, height)| (width, height))
-}
-
-fn image_head(bytes: &[u8], max_texels: u64) -> Result<(image::ImageFormat, u32, u32)> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| FormatError::Malformed { kind: "image", msg: error.to_string() })?;
 
     // TGA has no magic signature; its decoder validates the header when no format was recognized
     let format = reader.format().unwrap_or(image::ImageFormat::Tga);
+    reader.set_format(format);
+    reader.limits(limits);
 
     let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
         .into_dimensions()
@@ -139,7 +220,54 @@ fn image_head(bytes: &[u8], max_texels: u64) -> Result<(image::ImageFormat, u32,
         return Err(FormatError::TooLarge(format!("image is {width}x{height}, more than {max_texels} texels")));
     }
 
-    Ok((format, width, height))
+    let texels = check_addressable(width, height)?;
+
+    let image = crate::guard("image", || reader.decode().map_err(|error| FormatError::Malformed { kind: "image", msg: error.to_string() }))?;
+
+    let srgb = !matches!(image, image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_));
+    let rgba = rgba_float_pixels(image, texels)?;
+
+    Ok(DecodedImage { width, height, rgba, srgb })
+}
+
+/// Convert into the reserved output, preserving the decoder's integer rounding and linear float values.
+fn rgba_float_pixels(image: image::DynamicImage, texels: usize) -> Result<Vec<[f32; 4]>> {
+    use image::{DynamicImage, Pixel as _};
+
+    if let DynamicImage::ImageRgba32F(pixels) = image {
+        return match bytemuck::allocation::try_cast_vec(pixels.into_raw()) {
+            Ok(rgba) => Ok(rgba),
+            Err((_, samples)) => {
+                let mut rgba = Vec::new();
+                rgba.try_reserve_exact(texels).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+                rgba.extend_from_slice(samples.as_chunks::<4>().0);
+                Ok(rgba)
+            }
+        };
+    }
+
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(texels).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+
+    // Grayscale expansion uses reciprocal multiplication in the image decoder
+    let gray8 = |value| f32::from(value) * (1.0 / f32::from(u8::MAX));
+    let gray16 = |value| f32::from(value) * (1.0 / f32::from(u16::MAX));
+    let rgb8 = |value| f32::from(value) / f32::from(u8::MAX);
+    let rgb16 = |value| f32::from(value) / f32::from(u16::MAX);
+    match image {
+        DynamicImage::ImageLuma8(pixels) => rgba.extend(pixels.pixels().map(|pixel| pixel.to_rgba().0.map(gray8))),
+        DynamicImage::ImageLumaA8(pixels) => rgba.extend(pixels.pixels().map(|pixel| pixel.to_rgba().0.map(gray8))),
+        DynamicImage::ImageLuma16(pixels) => rgba.extend(pixels.pixels().map(|pixel| pixel.to_rgba().0.map(gray16))),
+        DynamicImage::ImageLumaA16(pixels) => rgba.extend(pixels.pixels().map(|pixel| pixel.to_rgba().0.map(gray16))),
+        DynamicImage::ImageRgb8(pixels) => rgba.extend(pixels.pixels().map(|pixel| pixel.to_rgba().0.map(rgb8))),
+        DynamicImage::ImageRgba8(pixels) => rgba.extend(pixels.pixels().map(|pixel| pixel.0.map(rgb8))),
+        DynamicImage::ImageRgb16(pixels) => rgba.extend(pixels.pixels().map(|pixel| pixel.to_rgba().0.map(rgb16))),
+        DynamicImage::ImageRgba16(pixels) => rgba.extend(pixels.pixels().map(|pixel| pixel.0.map(rgb16))),
+        DynamicImage::ImageRgb32F(pixels) => rgba.extend(pixels.pixels().map(|pixel| pixel.to_rgba().0)),
+        _ => return Err(crate::malformed("image", "unsupported pixel layout")),
+    }
+
+    Ok(rgba)
 }
 
 /// PNG bytes of an `rgb` (sRGB) image whose alpha is `coverage` (`width × height`, top row first):
@@ -168,34 +296,32 @@ pub fn gray16_png(width: u32, height: u32, values: impl Iterator<Item = f32>) ->
 pub fn gray16_resource(width: u32, height: u32, values: impl Iterator<Item = f32>) -> Result<(Vec<u8>, DecodedImage)> {
     let image = gray16_image(width, height, values)?;
     let png = encode_resource_png(&image)?;
-    let rgba = image
-        .data()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|bytes| {
-            // Match image's integer-to-float expansion so reload is bit-identical
-            const GRAY16_TO_FLOAT: f32 = 1.0 / u16::MAX as f32;
-            let value = f32::from(u16::from_ne_bytes(*bytes)) * GRAY16_TO_FLOAT;
-            [value, value, value, 1.0]
-        })
-        .collect();
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(image.data().len() / 2).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+    rgba.extend(image.data().as_chunks::<2>().0.iter().map(|bytes| {
+        // Match image's integer-to-float expansion so reload is bit-identical
+        const GRAY16_TO_FLOAT: f32 = 1.0 / u16::MAX as f32;
+        let value = f32::from(u16::from_ne_bytes(*bytes)) * GRAY16_TO_FLOAT;
+        [value, value, value, 1.0]
+    }));
 
     Ok((png, DecodedImage { width, height, rgba, srgb: true }))
 }
 
 /// A 16-bit RGBA PNG of `samples` (red, green, blue and alpha per pixel, `width × height`, top row first) and its decoded pixels, as reloading it gives them: one channel of a flattened folder
 pub fn rgba16_resource(width: u32, height: u32, samples: &[u16]) -> Result<(Vec<u8>, DecodedImage)> {
-    let texels = u64::from(width) * u64::from(height);
-    if width == 0 || height == 0 || width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE || texels > MAX_RESOURCE_TEXELS {
-        return Err(FormatError::TooLarge(format!("image is {width}x{height} (limit {MAX_RESOURCE_TEXELS} texels)")));
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE {
+        return Err(FormatError::TooLarge(format!("image is {width}x{height} (limit {MAX_IMAGE_SIZE})")));
     }
 
     let image = Image::from_u16(width, height, ChannelLayout::Rgba, samples).map_err(|error| FormatError::Invalid(error.to_string()))?;
     let png = encode_resource_png(&image)?;
 
     // Divide as the PNG decoder does for RGBA, so reload is bit-identical
-    let rgba = samples.as_chunks::<4>().0.iter().map(|pixel| pixel.map(|sample| f32::from(sample) / f32::from(u16::MAX))).collect();
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(samples.len() / 4).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+    rgba.extend(samples.as_chunks::<4>().0.iter().map(|pixel| pixel.map(|sample| f32::from(sample) / f32::from(u16::MAX))));
+
     Ok((png, DecodedImage { width, height, rgba, srgb: true }))
 }
 
@@ -206,21 +332,28 @@ fn encode_resource_png(image: &Image) -> Result<Vec<u8>> {
 
 fn gray16_image(width: u32, height: u32, values: impl Iterator<Item = f32>) -> Result<Image> {
     let texels = u64::from(width) * u64::from(height);
-    if width == 0 || height == 0 || width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE || texels > MAX_RESOURCE_TEXELS {
-        return Err(FormatError::TooLarge(format!("image is {width}x{height} (limit {MAX_RESOURCE_TEXELS} texels)")));
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE {
+        return Err(FormatError::TooLarge(format!("image is {width}x{height} (limit {MAX_IMAGE_SIZE})")));
     }
 
     let expected = usize::try_from(texels).map_err(|_| FormatError::TooLarge(format!("image is {width}x{height}")))?;
-    // Build the shared image's native-endian buffer directly to avoid a second copy of the samples.
-    let data = values
-        .take(expected + 1)
-        .flat_map(|value| {
-            let sample = if value.is_finite() { (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16 } else { 0 };
-            sample.to_ne_bytes()
-        })
-        .collect();
-    Image::from_raw(width, height, ChannelLayout::Gray, SampleType::U16, data)
-        .map_err(|_| FormatError::Invalid(format!("pixel count does not match {width}x{height}")))
+
+    // Build the shared image's native-endian buffer directly to avoid a second copy of the samples
+    let mut data = Vec::new();
+    data.try_reserve_exact(expected.saturating_mul(2)).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+    let mut values = values;
+    data.extend(values.by_ref().take(expected).flat_map(|value| {
+        let sample = if value.is_finite() { (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16 } else { 0 };
+        sample.to_ne_bytes()
+    }));
+
+    // One more pixel is a count mismatch; it is detected without appending it to the buffer
+    let count_mismatch = || FormatError::Invalid(format!("pixel count does not match {width}x{height}"));
+    if data.len() == expected.saturating_mul(2) && values.next().is_some() {
+        return Err(count_mismatch());
+    }
+
+    Image::from_raw(width, height, ChannelLayout::Gray, SampleType::U16, data).map_err(|_| count_mismatch())
 }
 
 #[cfg(test)]
@@ -355,6 +488,32 @@ mod tests {
     }
 
     #[test]
+    fn imported_float_pixels_match_the_decoder_for_each_native_layout() {
+        use image::{DynamicImage, GrayAlphaImage, GrayImage, ImageBuffer, RgbImage, RgbaImage};
+
+        let samples = DynamicImage::ImageRgba16(ImageBuffer::from_raw(2, 1, vec![103, 65521, 3107, 0, 1025, 32769, 42317, 17]).unwrap());
+        let layouts = [
+            DynamicImage::ImageLuma8(GrayImage::from_raw(2, 1, vec![37, 211]).unwrap()),
+            DynamicImage::ImageLumaA8(GrayAlphaImage::from_raw(2, 1, vec![37, 0, 211, 103]).unwrap()),
+            DynamicImage::ImageRgb8(RgbImage::from_raw(2, 1, vec![37, 211, 103, 1, 143, 255]).unwrap()),
+            DynamicImage::ImageRgba8(RgbaImage::from_raw(2, 1, vec![37, 211, 103, 0, 1, 143, 255, 17]).unwrap()),
+            DynamicImage::ImageLuma16(samples.to_luma16()),
+            DynamicImage::ImageLumaA16(samples.to_luma_alpha16()),
+            DynamicImage::ImageRgb16(samples.to_rgb16()),
+            samples,
+            DynamicImage::ImageRgb32F(ImageBuffer::from_raw(2, 1, vec![1.75, 1.5, 0.25, 0.0, 5.0, 2.5]).unwrap()),
+            DynamicImage::ImageRgba32F(ImageBuffer::from_raw(2, 1, vec![1.75, 1.5, 0.25, 0.0, 5.0, 2.5, 1.0, 0.5]).unwrap()),
+        ];
+
+        for layout in layouts {
+            let expected = layout.to_rgba32f();
+            let actual = rgba_float_pixels(layout, 2).unwrap();
+
+            assert_eq!(actual.as_slice(), expected.as_raw().as_chunks::<4>().0);
+        }
+    }
+
+    #[test]
     fn tga_without_a_magic_signature_decodes_within_the_texel_budget() {
         let mut bytes = Vec::new();
         image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 51, 255, 255])).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Tga).unwrap();
@@ -411,6 +570,22 @@ mod tests {
     }
 
     #[test]
+    fn animated_png_imports_the_first_frame_with_its_transparent_colour() {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_animated(2, 0).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255, 0, 0, 0, 0, 255, 0, 255]).unwrap();
+        writer.write_image_data(&[0, 0, 255, 255, 0, 0, 255, 255]).unwrap();
+        writer.finish().unwrap();
+
+        let decoded = decode_image(&bytes).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgba, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 1.0]]);
+    }
+
+    #[test]
     fn cooked_png_checks_reported_sides_and_decoder_allowance() {
         let mut png = Vec::new();
         image::RgbaImage::from_pixel(8, 2, image::Rgba([3, 47, 187, 0])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
@@ -438,16 +613,15 @@ mod tests {
     }
 
     #[test]
-    fn the_default_decoder_refuses_more_than_the_resource_texel_budget_from_the_header() {
-        // The edge limit permits 16384² but the default resource budget does not
+    fn the_default_decoder_takes_images_beyond_the_old_resource_texel_budget() {
+        // 16384 × 4097 is above the 8192² texels an image resource once allowed
         let mut header = [0u8; 18];
         header[2] = 2;
         header[12..14].copy_from_slice(&16_384u16.to_le_bytes());
-        header[14..16].copy_from_slice(&16_384u16.to_le_bytes());
+        header[14..16].copy_from_slice(&4_097u16.to_le_bytes());
         header[16] = 24;
 
-        assert!(matches!(decode_image(&header), Err(FormatError::TooLarge(_))));
-        // The lazy path probes the header before it keeps an image to decode later: the same budget.
-        assert!(matches!(probe_image(&header), Err(FormatError::TooLarge(_))));
+        // The size is accepted, so only the missing pixels fail
+        assert!(matches!(decode_image(&header), Err(FormatError::Malformed { .. })));
     }
 }

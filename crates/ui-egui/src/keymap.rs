@@ -436,6 +436,12 @@ pub fn capturing(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<usize>(Id::unique(CAPTURE)).is_some() || d.get_temp::<usize>(Id::unique(SETTINGS_CAPTURE)).is_some())
 }
 
+/// Tests: the Shortcuts editor waits for a key combination.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn start_capture(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique(CAPTURE), 0usize));
+}
+
 /// Settings > Shortcuts stops waiting for a key combination (another page, OK or Cancel).
 pub(crate) fn stop_settings_capture(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<usize>(Id::unique(SETTINGS_CAPTURE)));

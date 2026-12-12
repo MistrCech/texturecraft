@@ -660,7 +660,6 @@ fn painting_skew_widens_a_map_and_bad_strokes_change_nothing() {
         json!({ "points": [[0.5, 0.5]], "radius": -1.0 }),
         json!({ "points": [[0.5, 0.5]], "size": 2 }),
         json!({ "points": [[0.5, 0.5]], "size": 100000 }),
-        json!({ "points": [[0.0, 0.0], [1e9, 1e9]], "radius": 1e-4 }),
     ] {
         assert!(execute(&mut s, "bake.skew.paint", &bad).is_err(), "{bad}");
     }

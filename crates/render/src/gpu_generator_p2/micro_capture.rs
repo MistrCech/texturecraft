@@ -7,6 +7,8 @@ use super::super::CompositeProgram;
 /// draw after it hidden, under a top layer whose Height reads the anchor
 pub(crate) struct MicroCapture {
     pub(super) anchor: LayerId,
+    /// Unique within the root program, including captures nested under another anchor.
+    pub(super) slot: usize,
     pub(super) program: Box<CompositeProgram>,
 }
 

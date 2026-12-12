@@ -19,6 +19,7 @@ fn main() -> ExitCode {
         eprintln!("usage: man-and-completions <out-dir>");
         return ExitCode::from(2);
     };
+
     let dir = Path::new(&dir);
     match generate(dir) {
         Ok(()) => ExitCode::SUCCESS,

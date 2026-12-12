@@ -5,7 +5,5 @@ use texturecraft_compose::PaintTarget;
 #[derive(Clone, Debug, Default)]
 pub(super) struct Journal {
     pub(super) targets: BTreeMap<PaintTarget, RecordedTarget>,
-    pub(super) strokes: usize,
-    pub(super) samples: usize,
     pub(super) world_mesh: Option<RecordedMesh>,
 }

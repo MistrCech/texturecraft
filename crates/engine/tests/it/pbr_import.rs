@@ -323,7 +323,7 @@ fn hostile_images_are_skipped_without_a_panic() {
     std::fs::write(directory.join("w_metallic.png"), &good[..good.len() / 2]).unwrap();
     image::GrayImage::new(20_000, 1).save(directory.join("w_height.png")).unwrap();
 
-    // A header alone must reject a source beyond the per-image budget
+    // A large image is not refused for its size; this header's missing pixels skip it as malformed
     let mut header = [0u8; 18];
     header[2] = 2;
     header[12..14].copy_from_slice(&16_384u16.to_le_bytes());
@@ -346,7 +346,6 @@ fn hostile_images_are_skipped_without_a_panic() {
     let reply = import(&mut session, &directory, json!({})).unwrap();
     assert_eq!(reply["channels"], json!(["baseColor"]), "{reply}");
     let warnings = reply["warnings"].to_string();
-    assert!(warnings.contains("more than") && warnings.contains("texels"), "header limit must run: {warnings}");
     for needle in ["roughness", "metallic", "height", "emissive"] {
         assert!(warnings.contains(needle), "{needle}: {warnings}");
     }
@@ -433,29 +432,32 @@ fn repeated_import_reports_the_created_layer_name() {
     assert_eq!(reply["name"], layer.name);
 }
 
+/// More entries than the 4096 a scan once admitted
+const ENTRIES_BEYOND_THE_OLD_SCAN_LIMIT: usize = 4097;
+
 #[test]
-fn scans_reject_excessive_entries_instead_of_silently_truncating() {
+fn scans_take_any_number_of_selected_files() {
     let directory = folder("scan_limit");
     let path = directory.join("moss_albedo.png");
     png(&path, [1, 90, 1]);
     let mut session = new_session();
-    let files = vec![path; texturecraft_engine::pbr_cmds::MAX_FILES + 1];
+    let files = vec![path; ENTRIES_BEYOND_THE_OLD_SCAN_LIMIT];
 
     let selected = execute(&mut session, "file.scanPbrFolder", &json!({"files": files}));
 
-    assert!(selected.unwrap_err().to_string().contains("limit"));
+    assert!(selected.is_ok(), "{selected:?}");
 }
 
 #[test]
-fn scans_count_empty_directories_toward_the_limit() {
+fn scans_take_folders_with_any_number_of_entries() {
     let directory = folder("directory_limit");
     png(&directory.join("moss_albedo.png"), [1, 90, 1]);
     let mut session = new_session();
-    for index in 0..texturecraft_engine::pbr_cmds::MAX_FILES {
+    for index in 0..ENTRIES_BEYOND_THE_OLD_SCAN_LIMIT {
         std::fs::create_dir(directory.join(index.to_string())).unwrap();
     }
 
     let scanned = execute(&mut session, "file.scanPbrFolder", &json!({"path": directory.display().to_string()}));
 
-    assert!(scanned.unwrap_err().to_string().contains("limit"));
+    assert!(scanned.is_ok(), "{scanned:?}");
 }

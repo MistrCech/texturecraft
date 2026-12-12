@@ -42,14 +42,14 @@ fn a_segment_longer_than_one_stamp_batch_paints_to_its_end() {
 }
 
 #[test]
-fn a_segment_cut_at_the_stamp_limit_does_not_stamp_the_next_one_backwards() {
-    // 1e-4 UV between stamps: the 20.5 UV first segment needs 205k stamps and is cut off before reaching the texture
+fn a_segment_from_far_off_the_texture_paints_its_part_on_it() {
+    // 1e-4 UV between stamps: the 20.5 UV first segment needs 205k stamps, past the 150k a sample once stopped at
     let mut session = red_brush_session(json!({"size": 1.0, "spacing": 1.0, "hardness": 90}));
 
     execute(&mut session, "tool.strokeUv", &json!({"points": [[-20.0, 0.5], [0.5, 0.5], [0.6, 0.5]]})).unwrap();
 
+    assert!(red_at(&session, 0.3, 0.5), "the first segment reaches the texture");
     assert!(red_at(&session, 0.55, 0.5), "the last segment is painted");
-    assert!(!red_at(&session, 0.3, 0.5), "nothing is stamped behind the last segment's start");
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn filtered_stroke_refreshes_the_neighbour_on_preview_cancel_commit_and_history(
         let incremental = s.caches[0].composite.clone();
         let cache = &mut s.caches[0];
         let warm = std::mem::take(&mut cache.below);
-        cache.below.budget = 0;
+        cache.below.budget = Some(0);
         cache.invalidate_all();
         s.update();
         s.caches[0].below = warm;

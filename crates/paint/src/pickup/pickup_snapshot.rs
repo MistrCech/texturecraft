@@ -4,12 +4,13 @@ use texturecraft_compose::{BakedMaps, GraphStore, ImageStore, Inputs, PaintTarge
 use texturecraft_core::Project;
 use texturecraft_geom::{Mesh, UvGBuffer};
 
-/// Compositor inputs frozen at stroke start. A mask target identifies the layer that owns it.
+/// Compositor inputs frozen at stroke start. A mask target identifies the layer that owns it;
+/// no target reads the document's composite.
 #[derive(Clone, Debug)]
 pub struct PickupSnapshot {
     pub project: Project,
     pub ts: usize,
-    pub target: PaintTarget,
+    pub target: Option<PaintTarget>,
     pub mesh: Arc<Mesh>,
     pub bounds: (texturecraft_geom::glam::Vec3, texturecraft_geom::glam::Vec3),
     pub pixels: PixelStore,

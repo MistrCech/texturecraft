@@ -27,6 +27,14 @@ pub(crate) fn thumbnail(app: &mut TextureCraftApp, ctx: &egui::Context, source: 
             Some(image) => SlotThumbnail::Texture(app.thumbs.image(ctx, name, &image)),
             None => SlotThumbnail::Glyph(ic::IMAGE),
         },
+        Source::ImageTiles { tiles, .. } => {
+            let first = tiles.values().next().and_then(|name| app.session.images.get(name).cloned().map(|image| (name, image)));
+            match first {
+                Some((name, image)) => SlotThumbnail::Texture(app.thumbs.image(ctx, name, &image)),
+                None => SlotThumbnail::Glyph(ic::IMAGE),
+            }
+        }
+
         // The stack the anchor point keeps, as the Layers panel shows that point (the glyph while it renders)
         Source::Anchor { anchor, channel, .. } => app
             .layer_panel

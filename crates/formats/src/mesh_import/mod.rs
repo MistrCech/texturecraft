@@ -26,19 +26,17 @@ use std::collections::{HashMap, HashSet};
 
 use texturecraft_geom::glam::{Mat4, Vec2, Vec3, Vec4};
 use texturecraft_geom::unwrap::{all_triangles_degenerate, auto_unwrap};
-use texturecraft_geom::{BaseColor, MAX_TRIANGLES, Mesh, SubMesh, UvGBuffer};
+use texturecraft_geom::{BaseColor, Mesh, SubMesh, UvGBuffer};
 
 use crate::{FormatError, Result};
 
+pub use external::{MeshFile, MeshReference, self_contained_mesh, self_contained_mesh_bounded, self_contained_mesh_confined};
 #[cfg(not(target_arch = "wasm32"))]
-pub use external::read_mesh_file;
-pub use external::{MeshFile, self_contained_mesh};
+pub use external::{read_mesh_file, read_mesh_reference, read_mesh_reference_within};
 pub use mesh_uv_source::MeshUvSource;
 
-/// Mesh files larger than this are refused before reading.
-pub const MAX_MESH_FILE_BYTES: u64 = 2 << 30;
-/// Vertices accepted from a file.
-pub const MAX_VERTICES: usize = 3 * MAX_TRIANGLES;
+/// Vertices one mesh can number: its indices are u32
+pub const MAX_VERTICES: usize = u32::MAX as usize;
 /// Layout parameters of the automatic unwrap (padding in texels at this resolution).
 const UNWRAP_RESOLUTION: u32 = 1024;
 const UNWRAP_PADDING: f32 = 4.0;
@@ -58,20 +56,32 @@ pub struct ImportedMesh {
 
 /// Most entries of a zip package (usdz, an FBX with its textures).
 pub(crate) const MAX_ZIP_ENTRIES: usize = 100_000;
-/// Largest texture file read from a package or beside a mesh.
-pub(crate) const MAX_TEXTURE_BYTES: u64 = 1 << 28;
 
-/// Entry `name` of a zip package, at most `cap` bytes (None when missing, larger or unreadable).
-pub(crate) fn zip_entry(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str, cap: u64) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    let f = zip.by_name(name).ok()?;
-    let mut data = Vec::new();
-    f.take(cap + 1).read_to_end(&mut data).ok()?;
-    (data.len() as u64 <= cap).then_some(data)
+/// Reader limits that leave a mesh's size to memory: only the u32 vertex numbering bounds it.
+/// Each format keeps its own hierarchy depth and visit limits, which stop cyclic node graphs.
+pub(crate) fn mesh_reader_limits() -> craft_mesh::Limits {
+    craft_mesh::Limits {
+        max_vertices: MAX_VERTICES,
+        max_triangles: usize::MAX,
+        max_face_corners: MAX_VERTICES,
+        max_meshes: usize::MAX,
+        max_parts: usize::MAX,
+        max_materials: usize::MAX,
+        max_data_bytes: usize::MAX,
+        max_extras: usize::MAX,
+        ..craft_mesh::Limits::default()
+    }
 }
 
-/// Cameras read from a file (at most [`MAX_CAMERAS`]).
-pub(crate) const MAX_CAMERAS: usize = 64;
+/// Entry `name` of a zip package (None when missing or unreadable).
+pub(crate) fn zip_entry(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut f = zip.by_name(name).ok()?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data).ok()?;
+
+    Some(data)
+}
 
 /// A camera as a file places it: world position, view direction, vertical field of view
 /// (degrees, perspective) or half view height (orthographic).
@@ -165,6 +175,7 @@ impl RawMesh {
         &mut self.groups[i].2
     }
 
+    #[cfg(test)]
     pub fn triangle_count(&self) -> usize {
         self.groups.iter().map(|(_, _, g)| g.len() / 3).sum()
     }
@@ -209,7 +220,6 @@ pub(crate) struct PolygonSink {
     missing_colors: bool,
     ids: HashMap<[u32; 12], u32>,
     polygon: Vec<u32>,
-    triangles: usize,
 }
 
 impl PolygonSink {
@@ -217,8 +227,7 @@ impl PolygonSink {
         if corners.len() < 3 {
             return Ok(());
         }
-        check_triangles(self.triangles, corners.len() - 2)?;
-        self.triangles += corners.len() - 2;
+
         self.polygon.clear();
         for c in corners {
             self.missing_normals |= c.n.is_none();
@@ -226,7 +235,8 @@ impl PolygonSink {
             self.some_uvs |= c.uv.is_some();
             self.missing_colors |= c.color.is_none();
             let (n, uv) = (c.n.unwrap_or_default(), c.uv.unwrap_or_default());
-            // A corner without a color must not merge with one that has it.
+
+            // A corner without a color must not merge with one that has it
             let color_key = c.color.map_or([u32::MAX; 4], |v| v.to_array().map(f32::to_bits));
             let key = [c.p.x, c.p.y, c.p.z, n.x, n.y, n.z, uv.x, uv.y].map(f32::to_bits);
             let key = [key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], color_key[0], color_key[1], color_key[2], color_key[3]];
@@ -235,7 +245,8 @@ impl PolygonSink {
                 Entry::Vacant(e) => {
                     let id = self.raw.positions.len();
                     check_vertices(id + 1)?;
-                    // White stands in for the corners before the first coloured one.
+
+                    // White stands in for the corners before the first coloured one
                     if c.color.is_some() && self.colors.is_none() {
                         self.colors = Some(vec![Vec4::ONE; id]);
                     }
@@ -251,6 +262,7 @@ impl PolygonSink {
             self.polygon.push(id);
         }
         self.raw.polygon(material, &self.part, &self.polygon);
+
         Ok(())
     }
 
@@ -274,19 +286,8 @@ impl PolygonSink {
     }
 }
 
-/// Error unless `n` more triangles keep the total within [`MAX_TRIANGLES`].
-pub(crate) fn check_triangles(have: usize, more: usize) -> Result<()> {
-    if have.saturating_add(more) > MAX_TRIANGLES {
-        return Err(FormatError::TooLarge(format!("mesh has more than {MAX_TRIANGLES} triangles")));
-    }
-    Ok(())
-}
-
-pub(crate) fn check_vertices(n: usize) -> Result<()> {
-    if n > MAX_VERTICES {
-        return Err(FormatError::TooLarge(format!("mesh has more than {MAX_VERTICES} vertices")));
-    }
-    Ok(())
+pub(crate) fn check_vertices(count: usize) -> Result<()> {
+    u32::try_from(count).map(|_| ()).map_err(|_| FormatError::TooLarge(format!("mesh has more than {MAX_VERTICES} vertices")))
 }
 
 fn extension(file_name: &str) -> String {
@@ -429,6 +430,7 @@ fn decode_base_color(bytes: &[u8], budget: &mut u64) -> Result<(u32, u32, Vec<[u
     if texels > *budget {
         return Err(FormatError::TooLarge(format!("the base color textures exceed {} megatexels", BASE_COLOR_TEXELS >> 20)));
     }
+
     *budget -= texels;
     Ok((w, h, rgba))
 }
@@ -459,7 +461,6 @@ fn read(file_name: &str, bytes: &[u8]) -> Result<RawMesh> {
 fn geometry(raw: RawMesh) -> Result<(Mesh, Vec<String>, Option<Vec<Vec2>>)> {
     let RawMesh { positions, normals, uvs, colors, groups, warnings, diagonals, .. } = raw;
     check_vertices(positions.len())?;
-    check_triangles(0, groups.iter().map(|(_, _, g)| g.len() / 3).sum())?;
 
     let mut mesh = Mesh { positions, ..Mesh::default() };
     let mut material_ids: HashMap<String, usize> = HashMap::new();
@@ -481,7 +482,10 @@ fn geometry(raw: RawMesh) -> Result<(Mesh, Vec<String>, Option<Vec<Vec2>>)> {
     groups.sort_by_key(|g| g.0);
     for (material, name, tris) in groups {
         let start = u32::try_from(mesh.indices.len()).map_err(|_| FormatError::TooLarge("index count".into()))?;
-        let count = (tris.len() / 3 * 3) as u32;
+        let count = u32::try_from(tris.len() / 3 * 3).map_err(|_| FormatError::TooLarge("index count".into()))?;
+
+        // The renderer adds the two as u32, so the end of the range has to fit as well
+        start.checked_add(count).ok_or_else(|| FormatError::TooLarge("index count".into()))?;
         mesh.indices.extend_from_slice(tris.get(..count as usize).unwrap_or_default());
         mesh.submeshes.push(SubMesh { name, material, start, count });
     }
@@ -523,12 +527,12 @@ pub(crate) fn finish(raw: RawMesh, rebuild_uvs: bool) -> Result<ImportedMesh> {
 }
 
 fn finish_with_layout(mut raw: RawMesh, uv_source: MeshUvSource<'_>) -> Result<ImportedMesh> {
-    let mut raw_cameras = std::mem::take(&mut raw.cameras);
-    raw_cameras.truncate(MAX_CAMERAS);
+    let raw_cameras = std::mem::take(&mut raw.cameras);
     let (mesh, warnings, uvs_generated) = complete_mesh(raw, uv_source)?;
 
     let report = report(&mesh, uvs_generated, warnings);
     let cameras = orbit_cameras(&raw_cameras, &mesh);
+
     Ok(ImportedMesh { mesh, report, cameras })
 }
 
@@ -582,17 +586,22 @@ fn apply_corner_uvs(mesh: &mut Mesh, layout: &[Vec2]) -> Result<()> {
         let end = start + submesh.count as usize;
         let material = submesh.material as u32;
         for (&vertex, &uv) in mesh.indices[start..end].iter().zip(&layout[start..end]) {
-            let index = *remapped_vertices.entry((vertex, material, uv.to_array().map(f32::to_bits))).or_insert_with(|| {
-                let source = vertex as usize;
-                positions.push(mesh.positions[source]);
-                normals.push(mesh.normals[source]);
-                if let Some(color) = mesh.colors.get(source) {
-                    colors.push(*color);
-                }
+            let index = match remapped_vertices.entry((vertex, material, uv.to_array().map(f32::to_bits))) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    // Splitting vertices by UV can take the count past what a u32 index addresses
+                    let index = u32::try_from(positions.len()).map_err(|_| FormatError::TooLarge("vertex count".into()))?;
+                    let source = vertex as usize;
+                    positions.push(mesh.positions[source]);
+                    normals.push(mesh.normals[source]);
+                    if let Some(color) = mesh.colors.get(source) {
+                        colors.push(*color);
+                    }
 
-                uvs.push(uv);
-                (positions.len() - 1) as u32
-            });
+                    uvs.push(uv);
+                    *entry.insert(index)
+                }
+            };
             indices.push(index);
         }
     }

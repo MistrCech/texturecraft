@@ -32,6 +32,8 @@ clap = { workspace = true }
 image = { workspace = true }
 clap_complete = { workspace = true }
 clap_mangen = { workspace = true }
+# The in-process tests never open the user's GPU pipeline cache
+texturecraft-render = { workspace = true, features = ["test-support"] }
 
 [build-dependencies]
 winresource = "0.1"

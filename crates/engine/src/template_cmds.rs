@@ -14,13 +14,8 @@ use crate::commands::{CommandSpec, always, bad, strp};
 use crate::session::check_resolution;
 use crate::{Result, Session, cmd};
 
-/// Most user templates kept (and read from the library folder).
-const MAX_USER_TEMPLATES: usize = 256;
 /// Longest template name.
 const MAX_NAME: usize = 128;
-/// Largest template file read.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 /// What a new project takes from a template.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -156,6 +151,16 @@ fn template_keys_overlap(name: &str, label: &str, other: &ProjectTemplate, built
         || matches_template_label(label, &other.name, builtin)
 }
 
+/// The keys a template named `name` reserves, trimmed and lowercase: a key equal to one of them
+/// overlaps it as [`template_keys_overlap`] tells (its name, or its display label)
+#[cfg(not(target_arch = "wasm32"))]
+fn reserved_template_keys(name: &str, builtin: bool) -> [String; 2] {
+    let (label_name, suffix) = template_label_parts(name, builtin);
+    let label_name = label_name.trim_start();
+    let suffix = if label_name.is_empty() { suffix.trim_start() } else { suffix };
+    [name.trim().to_ascii_lowercase(), format!("{label_name}{suffix}").to_ascii_lowercase()]
+}
+
 /// Checks a template from untrusted input: name, resolution, channels (base color first in
 /// the list order of the channel enum, no duplicates).
 fn validated(mut t: ProjectTemplate) -> std::result::Result<ProjectTemplate, String> {
@@ -239,17 +244,16 @@ impl Session {
             .unwrap_or_default();
         files.sort();
 
-        let builtins = builtin_templates();
+        // Index built-in and accepted template names and labels once per load
+        let mut reserved: std::collections::HashSet<String> =
+            builtin_templates().iter().flat_map(|builtin| reserved_template_keys(&builtin.name, true)).collect();
         let mut library = UserTemplates { list: Vec::new(), dir: Some(dir) };
         let mut template_files = std::collections::BTreeMap::new();
-        for path in files.into_iter().take(MAX_USER_TEMPLATES) {
+        for path in files {
             let read = || -> std::result::Result<ProjectTemplate, String> {
-                let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
-                if len > MAX_FILE_BYTES {
-                    return Err(format!("larger than {MAX_FILE_BYTES} bytes"));
-                }
-
-                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                // Read within Max RAM for file work, like the other files a session opens
+                let budget = texturecraft_formats::configured_ram_budget();
+                let bytes = crate::resource_cmds::read_resource_file("project.templates", &path, budget).map_err(|e| e.to_string())?;
                 validated(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?)
             };
 
@@ -263,13 +267,12 @@ impl Session {
 
             // Reserve both keys so a later file cannot shadow an accepted template
             let label = template_label(&template.name, false);
-            if builtins.iter().any(|other| template_keys_overlap(&template.name, &label, other, true))
-                || library.list.iter().any(|other| template_keys_overlap(&template.name, &label, other, false))
-            {
+            if [&template.name, &label].iter().any(|key| reserved.contains(&key.trim().to_ascii_lowercase())) {
                 warnings.push(format!("{}: template \"{}\" conflicts with an existing name or display label", path.display(), template.name));
                 continue;
             }
 
+            reserved.extend(reserved_template_keys(&template.name, false));
             template_files.insert(template.name.to_ascii_lowercase(), path);
             library.list.push(template);
         }
@@ -331,10 +334,6 @@ fn save(session: &mut Session, params: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("template \"{}\" conflicts with the name or display label of \"{}\"", template.name, other.name)));
     }
 
-    if existing.is_none() && session.templates.list.len() >= MAX_USER_TEMPLATES {
-        return Err(bad(CMD, format!("at most {MAX_USER_TEMPLATES} user templates")));
-    }
-
     let path = write(session, &template, strp(params, "path")).map_err(|error| bad(CMD, error))?;
     let reply = json!({ "name": template.name, "path": path });
     if let Some(index) = existing {
@@ -371,7 +370,7 @@ fn write(session: &mut Session, template: &ProjectTemplate, chosen_path: Option<
             .get(&template_key)
             .filter(|file| file.parent() == Some(directory))
             .cloned()
-            .unwrap_or_else(|| directory.join(format!("{}.json", texturecraft_formats::export::sanitize_file_stem(&template.name))))
+            .unwrap_or_else(|| directory.join(format!("{}.json", texturecraft_formats::export::sanitize_library_stem(&template.name))))
     } else {
         return Ok(None);
     };
@@ -465,6 +464,28 @@ mod tests {
         assert_eq!(held(&fresh, Channel::Roughness), held(&s, Channel::Roughness));
         assert_eq!(held(&fresh, Channel::Metallic), held(&s, Channel::Metallic), "the other channels keep 16 bits");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_template_file_larger_than_64_kib_loads() {
+        const LARGE_TEMPLATE_BYTES: usize = 70 * 1024;
+        let dir = std::env::temp_dir().join(format!("tc_templates_large_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        s.load_templates(dir.clone());
+        let out = execute(&mut s, "project.template.save", &json!({"name": "Large"})).unwrap();
+        let path = std::path::PathBuf::from(out["path"].as_str().unwrap());
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&" ".repeat(LARGE_TEMPLATE_BYTES));
+        std::fs::write(&path, text).unwrap();
+
+        let mut fresh = Session::new_project("f", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let warnings = fresh.load_templates(dir.clone());
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(fresh.template("Large").is_some());
     }
 
     #[test]

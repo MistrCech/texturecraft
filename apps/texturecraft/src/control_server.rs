@@ -20,8 +20,9 @@ use texturecraft_ui_egui::ControlRequest;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Listen on `127.0.0.1:port` and return the requests for the UI thread to answer
-/// ([`ControlRequest::reply`]). Bind or token failures are printed and leave the channel empty.
-pub fn start(port: u16, ctx: egui::Context) -> Receiver<ControlRequest> {
+/// ([`ControlRequest::reply`]). With `confined` (`--read-root`/`--write-root` given) `command.run` refuses
+/// host paths, as `texturecraft-cli serve` does. Bind or token failures are printed and leave the channel empty.
+pub fn start(port: u16, ctx: egui::Context, confined: bool) -> Receiver<ControlRequest> {
     let (tx, rx) = channel::<ControlRequest>();
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
@@ -30,7 +31,8 @@ pub fn start(port: u16, ctx: egui::Context) -> Receiver<ControlRequest> {
             return rx;
         }
     };
-    // After binding, so an app that cannot listen never replaces another server's token.
+
+    // After binding, so an app that cannot listen never replaces another server's token
     let token = match server_token(port) {
         Ok((token, Some(path))) => {
             eprintln!("texturecraft: control token written to {}", path.display());
@@ -43,12 +45,12 @@ pub fn start(port: u16, ctx: egui::Context) -> Receiver<ControlRequest> {
         }
     };
     eprintln!("texturecraft: control server listening on 127.0.0.1:{port}");
-    std::thread::spawn(move || accept(listener, &token, &tx, &ctx));
+    std::thread::spawn(move || accept(listener, &token, &tx, &ctx, confined));
     rx
 }
 
 /// Serve connections from `listener` (at most [`MAX_CONNECTIONS`] at once).
-fn accept(listener: TcpListener, token: &str, tx: &Sender<ControlRequest>, ctx: &egui::Context) {
+fn accept(listener: TcpListener, token: &str, tx: &Sender<ControlRequest>, ctx: &egui::Context, confined: bool) {
     let limiter = ConnectionLimiter::default();
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
@@ -56,10 +58,11 @@ fn accept(listener: TcpListener, token: &str, tx: &Sender<ControlRequest>, ctx: 
             let _ = writeln!(stream, "{}", json!({"id": null, "ok": false, "error": "too many connections"}));
             continue;
         };
+
         let (tx, ctx, token) = (tx.clone(), ctx.clone(), token.to_string());
         std::thread::spawn(move || {
             let _permit = permit;
-            serve(stream, &token, &tx, &ctx);
+            serve(stream, &token, &tx, &ctx, confined);
         });
     }
 }
@@ -74,7 +77,9 @@ fn reply(out: &mut TcpStream, id: Value, mut reply: Value) -> bool {
 
 /// One connection: `auth` first (within [`AUTH_TIMEOUT`], one attempt), then requests
 /// forwarded to the UI thread one at a time until the client disconnects or idles out.
-fn serve(stream: TcpStream, token: &str, tx: &Sender<ControlRequest>, ctx: &egui::Context) {
+fn serve(stream: TcpStream, token: &str, tx: &Sender<ControlRequest>, ctx: &egui::Context, confined: bool) {
+    const UI_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+
     let Ok(mut deadline) = AuthDeadline::start(&stream, AUTH_TIMEOUT).map(Some) else { return };
     let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
     let Ok(read) = stream.try_clone() else { return };
@@ -88,19 +93,23 @@ fn serve(stream: TcpStream, token: &str, tx: &Sender<ControlRequest>, ctx: &egui
                 reply(&mut out, Value::Null, json!({"ok": false, "error": "request too large"}));
                 return;
             }
+
             Ok(LineRead::Eof) | Err(_) => return,
         }
         if line.trim().is_empty() {
             continue;
         }
+
         let msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
                 let sent = reply(&mut out, Value::Null, json!({"ok": false, "error": format!("bad JSON: {e}")}));
-                // Before `auth` a malformed line is the one refused attempt, as on `serve --port`.
+
+                // Before `auth` a malformed line is the one refused attempt, as on `serve --port`
                 if !sent || deadline.is_some() {
                     return;
                 }
+
                 continue;
             }
         };
@@ -110,22 +119,42 @@ fn serve(stream: TcpStream, token: &str, tx: &Sender<ControlRequest>, ctx: &egui
         if deadline.is_some() {
             let supplied = params.get("token").and_then(Value::as_str).unwrap_or_default();
             if method != "auth" || !token_matches(token, supplied) {
-                // One attempt per connection, as on `texturecraft-cli serve`.
+                // One attempt per connection, as on `texturecraft-cli serve`
                 reply(&mut out, id, json!({"ok": false, "error": "authenticate first: {\"method\":\"auth\",\"params\":{\"token\":…}}"}));
                 return;
             }
+
             drop(deadline.take());
             if !reply(&mut out, id, json!({"ok": true})) {
                 return;
             }
+
             continue;
         }
-        let (req, rrx) = ControlRequest::new(method, params);
-        if tx.send(req).is_err() {
+
+        let command = params.get("id").and_then(Value::as_str).unwrap_or_default();
+        if confined
+            && method == "command.run"
+            && texturecraft_automation::workspace::authorize_command(command, params.get("params").unwrap_or(&Value::Null)).is_err()
+        {
+            // Confined desktop file actions belong to the window
+            let error = format!(
+                "`{command}` with host paths is disabled on this control channel while --read-root/--write-root is set; use the file actions in the application window"
+            );
+            if !reply(&mut out, id, json!({"ok": false, "error": error})) {
+                return;
+            }
+
+            continue;
+        }
+
+        let (request, reply_receiver) = ControlRequest::new(method, params);
+        if tx.send(request).is_err() {
             return;
         }
+
         ctx.request_repaint();
-        let answer = rrx.recv_timeout(Duration::from_secs(120)).unwrap_or_else(|_| json!({"ok": false, "error": "timeout"}));
+        let answer = reply_receiver.recv_timeout(UI_REPLY_TIMEOUT).unwrap_or_else(|_| json!({"ok": false, "error": "timeout"}));
         if !reply(&mut out, id, answer) {
             return;
         }
@@ -142,10 +171,14 @@ mod tests {
 
     /// A server on a free port whose app side answers every request with its method name.
     fn server() -> std::net::SocketAddr {
+        server_with(false)
+    }
+
+    fn server_with(confined: bool) -> std::net::SocketAddr {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = channel::<ControlRequest>();
-        std::thread::spawn(move || accept(listener, TOKEN, &tx, &egui::Context::default()));
+        std::thread::spawn(move || accept(listener, TOKEN, &tx, &egui::Context::default(), confined));
         std::thread::spawn(move || {
             for r in rx {
                 let _ = r.reply.send(json!({"ok": true, "result": r.method}));
@@ -202,6 +235,27 @@ mod tests {
         reader.read_exact(&mut received)?;
         assert_eq!(received, expected.as_bytes(), "unexpected control server reply");
         Ok(())
+    }
+
+    #[test]
+    fn roots_refuse_host_paths_over_the_control_channel() {
+        let right = format!(r#"{{"id":1,"method":"auth","params":{{"token":"{TOKEN}"}}}}"#);
+        let run = r#"{"id":5,"method":"command.run","params":{"id":"file.open","params":{"path":"fixture.tcraft"}}}"#;
+        let (mut w, mut r) = connect(server_with(true));
+        call(&mut w, &mut r, &right).unwrap();
+        let denied = call(&mut w, &mut r, run).unwrap();
+
+        assert_eq!((denied["ok"].clone(), denied["id"].clone()), (json!(false), json!(5)));
+        let why = denied["error"].as_str().unwrap_or_default();
+
+        assert!(why.contains("application window") && !why.contains("project_open"), "{why}");
+        assert_eq!(call(&mut w, &mut r, r#"{"id":6,"method":"command.run","params":{"id":"layer.add.fill","params":{}}}"#).unwrap()["ok"], true);
+
+        // Without roots the command is forwarded unchanged
+        let (mut w, mut r) = connect(server());
+        call(&mut w, &mut r, &right).unwrap();
+
+        assert_eq!(call(&mut w, &mut r, run).unwrap()["ok"], true);
     }
 
     #[test]

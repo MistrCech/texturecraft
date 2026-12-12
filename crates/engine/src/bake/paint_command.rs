@@ -49,6 +49,7 @@ fn number(parameters: &Value, name: &str, default: f32, minimum: f32, maximum: f
     if parameters.get(name).is_none() {
         return Ok(default);
     }
+
     f32p(parameters, name)
         .filter(|value| (minimum..=maximum).contains(value))
         .ok_or_else(|| bad("bake.paint", format!("{name} must be in {minimum}..={maximum}")))
@@ -84,8 +85,6 @@ fn clear(session: &mut Session, parameters: &Value, target: BakePaintTarget) -> 
     Ok(super::meshes_json(session))
 }
 
-/// Most UV points one `bake.paint` call takes
-const MAX_STROKE_POINTS: usize = 100_000;
 /// Brush radius in UV units: the default, and the smallest that still paints
 const DEFAULT_RADIUS: f32 = 0.03;
 const MIN_RADIUS: f32 = 0.00001;
@@ -100,8 +99,8 @@ fn paint(session: &mut Session, parameters: &Value, target: BakePaintTarget) -> 
     let points = parameters
         .get("points")
         .and_then(Value::as_array)
-        .filter(|points| !points.is_empty() && points.len() <= MAX_STROKE_POINTS)
-        .ok_or_else(|| bad("bake.paint", format!("points must contain 1 to {MAX_STROKE_POINTS} UV coordinates")))?;
+        .filter(|points| !points.is_empty())
+        .ok_or_else(|| bad("bake.paint", "points must contain at least one UV coordinate"))?;
 
     let points = points
         .iter()
@@ -136,7 +135,7 @@ fn paint(session: &mut Session, parameters: &Value, target: BakePaintTarget) -> 
     };
 
     session.edit_merging(label, boolp(parameters, "continue") == Some(true), |session| {
-        // Skew painting starts with Auto-rebake on for the Normal map, which shows the skew best, unless the set picked one
+        // Default to the Normal map so skew edits show in the rebake
         let first_skew = target == BakePaintTarget::Skew && !session.doc.bake_paint.contains_key(&(texture_set, target));
         let set = session.doc.project.texture_set_mut(texture_set)?;
         if first_skew && set.auto_rebake.is_none() {
@@ -163,20 +162,49 @@ fn paint(session: &mut Session, parameters: &Value, target: BakePaintTarget) -> 
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_image(path: &str) -> Result<BakePaintMap> {
-    let length = std::fs::metadata(path).map_err(|error| bad("bake.paint", error.to_string()))?.len();
-    if length > 256 << 20 {
-        return Err(bad("bake.paint", "image exceeds 256 MiB"));
-    }
-    let bytes = std::fs::read(path).map_err(|error| bad("bake.paint", error.to_string()))?;
-    let image = texturecraft_formats::decode_image_within(&bytes, texturecraft_bake::MAX_TEXELS).map_err(|error| bad("bake.paint", error.to_string()))?;
-    Ok(BakePaintMap {
-        width: image.width,
-        height: image.height,
-        values: image.rgba.iter().map(|pixel| ((pixel[0] + pixel[1] + pixel[2]) / 3.0).clamp(0.0, 1.0)).collect(),
-    })
+    load_image_within(path, texturecraft_formats::configured_ram_budget())
+}
+
+/// The image at `path` as a paint map while the file and its decoded pixels fit in `budget` bytes
+/// (Max RAM for file work), checked from the image header before any pixel is decoded
+#[cfg(not(target_arch = "wasm32"))]
+fn load_image_within(path: &str, budget: u64) -> Result<BakePaintMap> {
+    let bytes = crate::resource_cmds::read_resource_file("bake.paint", std::path::Path::new(path), budget)?;
+    crate::resource_cmds::check_decode_budget(path, &bytes, budget, size_of::<f32>() as u64)?;
+    let image = texturecraft_formats::decode_image(&bytes).map_err(|error| bad("bake.paint", error.to_string()))?;
+    drop(bytes);
+
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(image.rgba.len())
+        .map_err(|_| bad("bake.paint", format!("not enough memory for a {} x {} paint map", image.width, image.height)))?;
+    values.extend(image.rgba.iter().map(|pixel| ((pixel[0] + pixel[1] + pixel[2]) / 3.0).clamp(0.0, 1.0)));
+
+    Ok(BakePaintMap { width: image.width, height: image.height, values })
 }
 
 #[cfg(target_arch = "wasm32")]
 fn load_image(_: &str) -> Result<BakePaintMap> {
     Err(bad("bake.paint", "file paths are unavailable in the browser"))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    #[test]
+    fn a_paint_map_image_decodes_within_max_ram_for_file_work() {
+        let png = texturecraft_formats::rgba16_resource(4, 4, &[u16::MAX; 16 * 4]).unwrap().0;
+        let path = std::env::temp_dir().join(format!("texturecraft-paint-map-within-{}.png", std::process::id()));
+        std::fs::write(&path, &png).unwrap();
+
+        // RGBA16 samples coexist with float RGBA before the smaller gray map exists
+        let fits = png.len() as u64 + 16 * (size_of::<[u16; 4]>() + size_of::<[f32; 4]>()) as u64;
+
+        let refused = super::load_image_within(path.to_str().unwrap(), fits - 1);
+        let loaded = super::load_image_within(path.to_str().unwrap(), fits);
+
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(refused.is_err(), "16 texels do not fit in one byte less");
+        assert_eq!(loaded.unwrap().values.len(), 16);
+    }
 }

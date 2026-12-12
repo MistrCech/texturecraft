@@ -11,7 +11,7 @@ use craft_image_codecs::{DecodeOptions, Format, Limits, SampleType, decode_as_wi
 use texturecraft_core::{Channel, NormalFormat};
 use texturecraft_geom::{Mesh, SubMesh};
 
-use crate::export::sanitize_file_stem;
+use crate::export::{cut_to, file_name_key, sanitize_file_stem};
 use crate::presets::{GLTF_BASE_COLOR, GLTF_CLEARCOAT, GLTF_EMISSIVE, GLTF_NORMAL, GLTF_ORM, GLTF_SHEEN, gltf_pbr_maps};
 use crate::{ExportOptions, ExportPreset, ExportedFile, FileFormat, FormatError, Result};
 
@@ -31,14 +31,9 @@ pub fn obj_bytes(mesh: &Mesh, name: &str) -> Result<Vec<u8>> {
 /// MTL PBR extension's keys. Writer failures return an error without companion files.
 pub fn obj_with_mtl(mesh: &Mesh, name: &str, stem: &str, textures: &[Vec<ExportedFile>]) -> Result<(Vec<u8>, NamedFiles)> {
     let clean = sanitize_file_stem(stem);
-    // OBJ names that sanitize alike (`ball 1`, `ball_1`) must not overwrite each other's files:
-    // a changed name gets a hash of the original (FNV-1a).
-    let stem = if clean == stem {
-        clean
-    } else {
-        let hash = stem.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
-        format!("{clean}_{hash:08x}")
-    };
+
+    // Hash changed stems so names that sanitize alike keep separate companions
+    let stem = if clean == stem { clean } else { format!("{clean}_{:08x}", name_hash(stem)) };
     let scene = to_craft_scene(mesh, &token(name), mesh.materials.iter().map(|m| craft_mesh::Material::plain(token(m), [1.0; 4])).collect(), Vec::new());
     let (maps, mut files) = usd::material_maps(mesh, &stem, textures);
     let mut mtl = format!("# {}, exported by TextureCraft\n", token(name));
@@ -49,9 +44,9 @@ pub fn obj_with_mtl(mesh: &Mesh, name: &str, stem: &str, textures: &[Vec<Exporte
                 "BaseColor" => &["map_Kd"],
                 "Roughness" => &["map_Pr"],
                 "Metallic" => &["map_Pm"],
-                // `norm` is the PBR extension's key; many tools read a normal map from `map_Bump`.
+                // Emit both keys for readers that use the older bump-map spelling
                 "Normal" => &["norm", "map_Bump"],
-                // The emissive map scales `Ke`.
+                // The emissive map scales `Ke`
                 "Emissive" => &["Ke 1 1 1\nmap_Ke"],
                 "Opacity" => &["map_d"],
                 "Clearcoat" => &["map_Pc"],
@@ -79,6 +74,7 @@ fn to_craft_scene(mesh: &Mesh, name: &str, materials: Vec<craft_mesh::Material>,
         if tris.is_empty() {
             continue;
         }
+
         let corners = tris
             .iter()
             .copied()
@@ -104,20 +100,33 @@ fn to_craft_scene(mesh: &Mesh, name: &str, materials: Vec<craft_mesh::Material>,
     scene
 }
 
-/// `id` of each material name, made unique with `_2`, `_3`… where two would be the same, also
-/// ignoring case (the ids name files, and file systems may ignore case).
-pub(crate) fn unique_ids(materials: &[String], id: impl Fn(&str) -> String) -> Vec<String> {
+/// FNV-1a of `name`, to keep apart the files of names that are changed to the same one
+fn name_hash(name: &str) -> u32 {
+    const FNV_OFFSET_BASIS: u32 = 0x811c_9dc5;
+    const FNV_PRIME: u32 = 0x0100_0193;
+    name.bytes().fold(FNV_OFFSET_BASIS, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(FNV_PRIME))
+}
+
+/// `id` of each material name, at most `max_bytes` long and made unique with `_2`, `_3`… where two would name one file
+/// (see [`file_name_key`]).
+pub(crate) fn unique_ids(materials: &[String], max_bytes: usize, id: impl Fn(&str) -> String) -> Vec<String> {
     let mut seen = BTreeSet::new();
     materials
         .iter()
-        .map(|m| {
-            let base = id(m);
+        .map(|material| {
+            let base = id(material);
             let mut unique = base.clone();
-            for n in 2.. {
-                if seen.insert(unique.to_lowercase()) {
+            cut_to(&mut unique, max_bytes);
+
+            for number in 2.. {
+                if seen.insert(file_name_key(&unique)) {
                     break;
                 }
-                unique = format!("{base}_{n}");
+
+                let suffix = format!("_{number}");
+                unique.clone_from(&base);
+                cut_to(&mut unique, max_bytes.saturating_sub(suffix.len()));
+                unique.push_str(&suffix);
             }
             unique
         })
@@ -211,6 +220,7 @@ pub fn glb_bytes(mesh: &Mesh, name: &str, textures: &[GlbTextures]) -> Result<Ve
     if mesh.positions.is_empty() || mesh.indices.len() < 3 {
         return Err(FormatError::Invalid("the mesh is empty".into()));
     }
+
     let none = GlbTextures::default();
     let mut images = Vec::new();
     let mut push_img = |png: &[u8]| {
@@ -428,6 +438,73 @@ mod tests {
             mtl.contains("newmtl Mat_A\nKd 1 1 1\nmap_Kd m_Mat_A_BaseColor.png") && mtl.contains("newmtl mat_a_2\nKd 1 1 1\nmap_Kd m_mat_a_2_BaseColor.png"),
             "{mtl}"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn long_map_names_fit_a_file_name_and_stay_apart() {
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        image::write_buffer_with_format(&mut png_bytes, &[200u8; 3], 1, 1, image::ColorType::Rgb8, image::ImageFormat::Png).unwrap();
+        let png = |name: &str| ExportedFile { name: name.into(), bytes: png_bytes.get_ref().clone(), width: 1, height: 1, warnings: Vec::new() };
+
+        // CJK names reach the byte limit with fewer characters than ASCII names
+        for letter in ["a", "\u{8eab}"] {
+            let dir = tempfile::tempdir().unwrap();
+            let long = letter.repeat(300);
+            let mut mesh = texturecraft_geom::primitives::cube(1.0);
+            mesh.materials = vec![format!("{long}1"), format!("{long}2")];
+            let textures = [vec![png("Clearcoat.png"), png("ClearcoatRoughness.png")], vec![png("BaseColor.png")]];
+            let names = |stem: &str| obj_with_mtl(&mesh, "project", stem, &textures).unwrap().1;
+
+            let (first, second) = (names(&format!("{long}x")), names(&format!("{long}y")));
+            let paths: Vec<_> = first.iter().map(|(name, _)| dir.path().join(name)).collect();
+            let entries = || paths.iter().zip(&first).map(|(path, (_, bytes))| (path.as_path(), bytes.as_slice()));
+
+            crate::write_batch_atomic(entries()).unwrap();
+            crate::write_batch_atomic(entries()).unwrap();
+
+            let mtl = std::str::from_utf8(&first[0].1).unwrap();
+            assert!(mtl.contains("map_Pcr"));
+            for (path, (name, bytes)) in paths[1..].iter().zip(&first[1..]) {
+                assert!(name.len() <= 255, "{} bytes: {name}", name.len());
+                assert!(mtl.contains(name.as_str()), "the library names the file written");
+                assert_eq!(&std::fs::read(path).unwrap(), bytes);
+            }
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), paths.len());
+
+            // Two materials and two exports that differ only past the cut keep their own files
+            let every: std::collections::BTreeSet<_> = first[1..].iter().chain(&second[1..]).map(|(name, _)| file_name_key(name)).collect();
+            assert_eq!(every.len(), first.len() + second.len() - 2);
+        }
+    }
+
+    #[test]
+    fn long_usd_project_names_keep_their_own_texture_files() {
+        let mesh = texturecraft_geom::primitives::cube(1.0);
+        let prefix = "身".repeat(67);
+        let textures = [vec![ExportedFile { name: "BaseColor.png".into(), bytes: vec![1], width: 1, height: 1, warnings: Vec::new() }]];
+        let export = |suffix| usd_bytes(&mesh, &format!("{prefix}{suffix}"), &textures, UsdFormat::Usda).unwrap();
+
+        let first = export('A');
+        let second = export('B');
+
+        let first_name = &first.textures[0].0;
+        let second_name = &second.textures[0].0;
+        assert_ne!(file_name_key(first_name), file_name_key(second_name));
+        assert!(std::str::from_utf8(&first.bytes).unwrap().contains(first_name));
+        assert!(std::str::from_utf8(&second.bytes).unwrap().contains(second_name));
+    }
+
+    #[test]
+    fn materials_whose_ids_a_file_system_may_merge_stay_apart() {
+        // A final capital sigma, and an accented letter in its two Unicode forms
+        for (first, second) in [("\u{39f}\u{3a3}", "\u{3bf}\u{3c3}"), ("\u{e9}", "e\u{301}")] {
+            let materials = [first.to_string(), second.to_string()];
+
+            let ids = unique_ids(&materials, usize::MAX, sanitize_file_stem);
+
+            assert_eq!(ids, [first.to_string(), format!("{second}_2")]);
+        }
     }
 
     #[test]

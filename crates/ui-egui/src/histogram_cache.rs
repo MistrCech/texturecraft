@@ -1,28 +1,125 @@
-//! The histograms the levels and compare mask screens show, cached by document revision
+//! One sampled properties histogram in flight. Obsolete results never reach the panel.
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use texturecraft_engine::{HistogramInput, HistogramRequest, OverviewSnapshot, PanelHistogram, Session};
 
-use std::sync::Arc;
-
-use egui::{Id, Ui};
-
-/// Buckets of a properties screen's histogram, over 0..1
+#[cfg(test)]
 pub(crate) const HISTOGRAM_BUCKETS: usize = 64;
 
-/// The histogram cached under `key` for `revision`, recomputed by `count` once no button is held; one entry per `owner`, so a hidden effect's is dropped
-pub(crate) fn cached_histogram<T: Send + Sync + 'static>(ui: &Ui, owner: &str, key: Id, revision: u64, count: impl FnOnce() -> Option<T>) -> Option<Arc<T>> {
-    let owner = ui.make_persistent_id(owner);
-    ui.data_mut(|data| {
-        let previous = std::mem::replace(data.get_temp_mut_or(owner, key), key);
-        if previous != key {
-            data.remove::<(u64, Arc<T>)>(previous);
-        }
-    });
+use crate::levels_display::LevelsDisplay;
 
-    match ui.data(|data| data.get_temp::<(u64, Arc<T>)>(key)) {
-        Some((cached, histogram)) if cached == revision || ui.input(|input| input.pointer.any_down()) => Some(histogram),
-        _ => count().map(|histogram| {
-            let histogram = Arc::new(histogram);
-            ui.data_mut(|data| data.insert_temp(key, (revision, histogram.clone())));
-            histogram
-        }),
+mod histogram_job;
+use histogram_job::HistogramJob;
+
+mod histogram_stamp;
+use histogram_stamp::HistogramStamp;
+
+mod histograms;
+pub(crate) use histograms::Histograms;
+
+#[cfg(target_arch = "wasm32")]
+mod histogram_schedule;
+#[cfg(target_arch = "wasm32")]
+use histogram_schedule::HistogramSchedule;
+
+#[cfg(not(target_arch = "wasm32"))]
+type HistogramSchedule = ();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn schedule_count(count: impl FnOnce() + Send + 'static) -> Result<HistogramSchedule, String> {
+    std::thread::Builder::new().name("texturecraft-histogram".into()).spawn(count).map(|_| ()).map_err(|error| error.to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn schedule_count(count: impl FnOnce() + 'static) -> Result<HistogramSchedule, String> {
+    HistogramSchedule::start(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use texturecraft_engine::{
+        core::{Channel, LayerId},
+        execute,
+        geom::primitives,
+    };
+
+    #[test]
+    fn auto_levels_can_request_and_reuse_counts_while_the_chart_is_scrolled_away() {
+        let mut session = Session::new_project("Levels", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({})).unwrap();
+        execute(&mut session, "mask.add.black", &json!({})).unwrap();
+        let levels = execute(&mut session, "effect.add.levels", &json!({"target":"mask"})).unwrap()["effect"].as_u64().unwrap();
+        let request = HistogramRequest::Levels(LayerId(levels), Channel::BaseColor);
+        let mut histograms = Histograms::default();
+        let context = egui::Context::default();
+        let clipped_frame = |histograms: &mut Histograms, session: &Session| {
+            let mut ready = false;
+            let mut output = context.run_ui(Default::default(), |ui| {
+                ui.set_clip_rect(egui::Rect::NOTHING);
+                ready = matches!(histograms.show(session, ui, request), Some(PanelHistogram::Levels(_)));
+            });
+            output.textures_delta.clear();
+            ready
+        };
+
+        assert!(!clipped_frame(&mut histograms, &session));
+        assert!(histograms.job.is_none());
+
+        // A previous attempt reached the worker, which then reported a device error
+        histograms.checked = Some(HistogramStamp::new(&session, request));
+        histograms.input = request.snapshot(&session).map(|(input, _)| input);
+        let (send, result) = mpsc::channel();
+        #[cfg(not(target_arch = "wasm32"))]
+        let schedule = ();
+        #[cfg(target_arch = "wasm32")]
+        let schedule = schedule_count(|| {}).unwrap();
+        histograms.job = Some(HistogramJob::new(Arc::new(AtomicBool::new(false)), result, schedule));
+        send.send(Err("transient histogram error".into())).unwrap();
+        histograms.collect();
+        histograms.request_auto(&session, request, LevelsDisplay::Luminance);
+        let previous_revision = session.revision;
+        execute(&mut session, "layer.add.fill", &json!({})).unwrap();
+        assert_ne!(session.revision, previous_revision);
+        assert!(request.snapshot(&session).is_some_and(|(input, _)| Some(&input) == histograms.input.as_ref()));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !clipped_frame(&mut histograms, &session) {
+            assert!(std::time::Instant::now() < deadline, "a clipped chart never supplied the requested Auto counts");
+            std::thread::yield_now();
+        }
+
+        assert!(histograms.take_auto(LevelsDisplay::Luminance));
+        assert!(clipped_frame(&mut histograms, &session));
+        assert!(!histograms.take_auto(LevelsDisplay::Luminance));
+        execute(&mut session, "effect.set", &json!({"effect":levels,"visible":false})).unwrap();
+
+        assert!(!clipped_frame(&mut histograms, &session));
+    }
+
+    #[test]
+    fn changing_a_clipped_levels_input_invalidates_the_pending_auto_request() {
+        let mut session = Session::new_project("Levels", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({})).unwrap();
+        execute(&mut session, "mask.add.black", &json!({})).unwrap();
+        let levels = execute(&mut session, "effect.add.levels", &json!({"target":"mask"})).unwrap()["effect"].as_u64().unwrap();
+        let request = HistogramRequest::Levels(LayerId(levels), Channel::BaseColor);
+        let mut histograms = Histograms::default();
+        histograms.request_auto(&session, request, LevelsDisplay::Luminance);
+        execute(&mut session, "mask.invertBackground", &json!({})).unwrap();
+
+        let context = egui::Context::default();
+        let mut output = context.run_ui(Default::default(), |ui| {
+            ui.set_clip_rect(egui::Rect::NOTHING);
+            assert!(histograms.show(&session, ui, request).is_none());
+        });
+        output.textures_delta.clear();
+
+        assert!(histograms.job.is_none(), "the changed input needs a fresh Auto request");
+        assert!(!histograms.take_auto(LevelsDisplay::Luminance));
     }
 }

@@ -215,9 +215,11 @@ pub fn validate(workspace: &Workspace) -> Result<(), String> {
     if layout.floating.iter().any(|window| window.contains(&Panel::Viewport)) {
         return Err("The viewport cannot float".into());
     }
+
     if workspace.hidden().iter().any(|(panel, _)| *panel == Panel::Viewport) {
         return Err("The viewport cannot be hidden".into());
     }
+
     let mut found = false;
     let mut nodes: Vec<&Node<Panel>> = layout.root.iter().collect();
     while let Some(node) = nodes.pop() {
@@ -230,6 +232,7 @@ pub fn validate(workspace: &Workspace) -> Result<(), String> {
                 if panels.len() != 1 {
                     return Err("The viewport cannot share a tab group".into());
                 }
+
                 found = true;
             }
             Node::Stack { entries, .. } if entries.iter().any(|entry| entry.panel == Panel::Viewport) => {
@@ -664,6 +667,7 @@ impl DockPanels<Panel> for Panels<'_> {
         if !panels.contains(&Panel::Viewport) {
             return None;
         }
+
         crate::rail_popup::remember_viewport(ui.ctx(), ui.max_rect());
         ui.painter().rect_filled(ui.max_rect(), 0.0, self.tokens.viewport);
         crate::viewport::central(self.app, ui);

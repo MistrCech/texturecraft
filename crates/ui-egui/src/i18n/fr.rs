@@ -626,7 +626,7 @@ pub const TABLE: &[(&str, &str)] = &[
         "Les valeurs de masque partielles suivent la hauteur du calque : les parties hautes apparaissent en premier",
     ),
     ("Passthrough", "Transfert"),
-    ("Paste as instance", "Coller comme instance"),
+    ("Paste layer as instance", "Coller comme instance"),
     ("Paste effect", "Coller l'effet"),
     ("Paste layer(s)", "Coller le(s) calque(s)"),
     ("Path", "Tracé"),

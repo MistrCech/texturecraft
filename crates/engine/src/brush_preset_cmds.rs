@@ -19,8 +19,6 @@ pub const BRUSH_EXT: &str = "tcbrush";
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BYTES: u64 = 1 << 20;
 
-/// Most user presets kept (and read from the folder).
-const MAX_USER: usize = 512;
 /// Longest preset name.
 const MAX_NAME: usize = 60;
 /// Category the user's presets are listed under.
@@ -40,7 +38,7 @@ impl Session {
         use std::io::Read as _;
 
         let mut warnings = Vec::new();
-        let mut files = std::collections::BinaryHeap::new();
+        let mut files = Vec::new();
         match std::fs::read_dir(&dir) {
             // No folder yet: no presets
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -54,12 +52,7 @@ impl Session {
                                 continue;
                             }
 
-                            if files.len() < MAX_USER {
-                                files.push(path);
-                            } else if files.peek().is_some_and(|last| path < *last) {
-                                files.pop();
-                                files.push(path);
-                            }
+                            files.push(path);
                         }
                         Err(error) => warnings.push(format!("{}: a file could not be read: {error}", dir.display())),
                     }
@@ -68,7 +61,8 @@ impl Session {
         }
 
         let mut library = UserBrushes { list: Vec::new(), dir: Some(dir) };
-        for path in files.into_sorted_vec() {
+        files.sort();
+        for path in files {
             let mut bytes = Vec::new();
             let read = std::fs::File::open(&path).and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes));
             if let Err(error) = read {
@@ -212,10 +206,6 @@ fn store(session: &mut Session, params: &Value) -> Result<Value> {
 
     if library.taken(&name, existing_index) {
         return Err(bad(CMD, format!("\"{name}\" is too close to another preset's name")));
-    }
-
-    if existing_index.is_none() && library.list.len() >= MAX_USER {
-        return Err(bad(CMD, format!("at most {MAX_USER} user brush presets")));
     }
 
     // Keep the stored spelling when replacing a preset

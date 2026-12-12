@@ -805,6 +805,30 @@ fn the_udim_name_is_the_file_name_with_its_tile_number_as_placeholder() {
 }
 
 #[test]
+fn numbering_a_full_length_udim_stem_drops_its_pattern() {
+    let mut fx = Fx::new(&default_channels());
+    let set = &mut fx.project.texture_sets[0];
+    set.uv_tiles = vec![1001, 1002];
+    set.name = format!("{}é", "身".repeat(MAX_STEM / '身'.len_utf8()));
+    let map = gray_map("$udim/$textureSet", SourceRef::Channel { channel: Channel::Roughness, component: 0 });
+    let options = ExportOptions::new(ExportPreset { name: "numbered tiles".into(), maps: vec![map.clone(), map] });
+
+    let planned = list_outputs(&fx.project, 0, "mesh", &options).unwrap();
+
+    assert_eq!(planned.len(), 4);
+    for file in planned {
+        let stem = file.name.strip_suffix(".png").unwrap();
+        assert_eq!(sanitize_file_path(stem), stem);
+        if file.map == 0 {
+            let tile = file.tile.unwrap().to_string();
+            assert_eq!(file.udim_name.unwrap().replace("<UDIM>", &tile), file.name);
+        } else {
+            assert!(file.udim_name.is_none(), "{} cannot use the original pattern", file.name);
+        }
+    }
+}
+
+#[test]
 fn lobe_channels_export_as_document_maps_and_gltf_extension_maps() {
     let mut channels = default_channels();
     channels.extend(Channel::LOBES);
@@ -1396,6 +1420,34 @@ fn feedback_psd_long_mesh_names_keep_distinct_texture_sets_and_tiles() {
 }
 
 #[test]
+fn long_psd_names_in_other_alphabets_are_cut_between_characters() {
+    let mut fx = Fx::new(&default_channels());
+    let mut other = fx.project.texture_sets[0].clone();
+    // Disambiguating suffixes meet the multibyte character at the stem boundary
+    (fx.project.texture_sets[0].name, other.name) = ("x\u{e9}".into(), "X\u{c9}".into());
+    fx.project.texture_sets.push(other);
+    let options = one_map(FileFormat::Psd, 8, roughness());
+    let near_the_limit = "\u{8eab}".repeat(65);
+    let past_the_limit = "\u{1f600}".repeat(60);
+
+    for mesh in [near_the_limit, past_the_limit] {
+        let plan = list_set_outputs(&fx.project, &[0, 1], &mesh, &options).unwrap();
+
+        assert_eq!(plan.len(), 2, "both sets keep a file");
+        assert!(!same_file_name(&plan[0].1.name, &plan[1].1.name));
+        for (_, file) in plan {
+            let stem = file.name.strip_suffix(".psd").unwrap();
+            assert_eq!(sanitize_file_path(stem), stem, "writing the file accepts the name: {} bytes", stem.len());
+        }
+    }
+
+    // A name cut to fit still says which texture set it holds
+    fx.project.texture_sets.truncate(1);
+    let plan = list_outputs(&fx.project, 0, &"\u{1f600}".repeat(60), &options).unwrap();
+    assert!(plan[0].name.contains("x\u{e9}"), "{}", plan[0].name);
+}
+
+#[test]
 fn feedback_reserved_export_stem_remains_bounded_and_idempotent() {
     let raw = format!("CON.{}", "x".repeat(MAX_STEM));
 
@@ -1637,6 +1689,7 @@ fn dithering_is_ordered_and_keeps_the_average() {
 fn padding_past_a_seam_takes_the_far_island_except_for_normals() {
     // Two islands of one 3D edge: the left one's right side (x = 12) is the right one's left side (x = 20)
     let mut fx = Fx::new(&default_channels());
+    fx.project.texture_sets[0].uv_padding = UvPaddingMode::Space3d;
     fx.coverage = (0..RES * RES).map(|i| matches!(i % RES, 4..=11 | 20..=27)).collect();
     fx.set_all(Channel::Roughness, |x, _| [if x < 16 { 0.2 } else { 0.8 }; 3]);
     fx.set_all(Channel::Normal, |x, _| if x < 16 { [0.3, 0.5, 0.9] } else { [0.7, 0.5, 0.9] });
@@ -1941,6 +1994,41 @@ fn write_files_accepts_a_long_nested_folder_and_stem() {
     assert_eq!(paths, [dir.join(&folder).join(format!("{stem}.png"))]);
     assert!(paths[0].is_file());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_small_memory_budget_encodes_one_file_at_a_time_and_a_big_one_all_at_once() {
+    // The plan covers every file in order; a batch of several files fits the budget, a file over it still gets a batch
+    let file_bytes = [40, 30, 20, 500, 10];
+    for budget in [0, 60, 100, u64::MAX] {
+        let batches = plan_encode_batches(&file_bytes, budget);
+
+        assert_eq!(batches.iter().flat_map(|batch| batch.clone()).collect::<Vec<_>>(), (0..file_bytes.len()).collect::<Vec<_>>());
+        assert!(batches.iter().filter(|batch| batch.len() > 1).all(|batch| file_bytes[batch.clone()].iter().sum::<u64>() <= budget));
+    }
+    assert!(plan_encode_batches(&file_bytes, 0).iter().all(|batch| batch.len() == 1));
+    assert_eq!(plan_encode_batches(&file_bytes, u64::MAX).len(), 1);
+
+    // The files reach the sink in those batches and are the same files either way
+    let fx = Fx::new(&default_channels());
+    let options = ExportOptions::new(builtin_preset("Unreal Engine (Packed)").unwrap());
+    let stream = |budget_bytes: u64| {
+        let planned = list_outputs(&fx.project, 0, "sphere", &options).unwrap();
+        let mut batches = Vec::new();
+        render_planned_maps_streaming(&fx.input(), &options, planned, budget_bytes, &mut |files| {
+            batches.push(files);
+            Ok(())
+        })
+        .unwrap();
+        batches
+    };
+    let one_at_a_time = stream(0);
+    let all_at_once = stream(u64::MAX);
+
+    assert!(one_at_a_time.len() > 1 && one_at_a_time.iter().all(|batch| batch.len() == 1), "each file is handed over before the next renders");
+    assert_eq!(all_at_once.len(), 1);
+    assert_eq!(one_at_a_time.concat(), all_at_once.concat());
+    assert_eq!(one_at_a_time.concat(), fx.render(&options));
 }
 
 #[test]
@@ -2515,4 +2603,158 @@ fn specular_glossiness_exports_ignore_the_ior_specular_setting() {
 
     assert!(off.iter().any(|file| file.name.starts_with("f0")), "the F0 map is part of the comparison");
     assert_eq!(on, off, "Specular/Glossiness takes reflectance from the Specular color, not the IOR");
+}
+
+#[test]
+fn names_keep_other_alphabets_and_replace_what_disguises_or_breaks_a_file() {
+    for kept in ["身体", "Óxido", "O\u{301}xido", "ผิว", "голова"] {
+        assert_eq!(sanitize_file_stem(kept), kept);
+    }
+
+    // ASCII follows the rule it always had
+    assert_eq!(sanitize_file_stem("Body Mat/a:b"), "Body_Mat_a_b");
+
+    // A control, an ideographic space and a mark that reverses the text after it
+    assert_eq!(sanitize_file_stem("a\u{85}b\u{3000}c\u{202e}d"), "a_b_c_d");
+    assert!(sanitize_file_stem("com².png").starts_with('_'), "a reserved port");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_long_name_in_another_alphabet_still_fits_a_file_name() {
+    let fx = Fx::new(&default_channels());
+    let files = fx.render_preset("Unreal Engine (Packed)");
+    for long in ["身".repeat(300), format!("a{}", "😀".repeat(300))] {
+        let dir = tempfile::tempdir().unwrap();
+        let stem = sanitize_file_stem(&long);
+        assert!(stem.len() <= MAX_STEM && long.starts_with(&stem), "cut between characters: {} bytes", stem.len());
+        assert_eq!(sanitize_file_stem(&stem), stem);
+
+        let paths = write_files(&[ExportedFile { name: format!("{stem}.png"), ..files[0].clone() }], dir.path()).unwrap();
+
+        assert!(paths[0].is_file());
+    }
+}
+
+#[test]
+fn names_that_differ_only_in_the_case_of_an_accented_letter_are_one_file() {
+    let fx = Fx::new(&default_channels());
+    let rendered = fx.render_preset("Unreal Engine (Packed)");
+    let named = |name: &str| ExportedFile { name: name.into(), ..rendered[0].clone() };
+    let mut files = vec![named("Óxido.png"), named("óxido.png")];
+
+    skip_repeated_names(&mut files);
+
+    assert_eq!(files.len(), 1, "the second would replace the first on Windows and macOS");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn writing_rejects_equivalent_names_before_publishing_either_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, sample| ExportedFile { name: name.into(), bytes: vec![sample], width: 1, height: 1, warnings: Vec::new() };
+
+    for (first, second) in [("same.png", "same.png"), ("σ.png", "ς.png"), ("é.png", "e\u{301}.png")] {
+        let result = write_files(&[file(first, 1), file(second, 2)], dir.path());
+
+        assert!(result.is_err(), "published both {first:?} and {second:?}");
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+
+    let written = write_files(&[file("ß.png", 1), file("ss.png", 2)], dir.path()).unwrap();
+
+    assert_ne!(std::fs::read(&written[0]).unwrap(), std::fs::read(&written[1]).unwrap());
+}
+
+#[test]
+fn a_reserved_name_that_fills_the_limit_stays_within_it() {
+    for reserved in ["COM².", "con.", "LPT9."] {
+        let stem = sanitize_file_stem(&format!("{reserved}{}", "a".repeat(300)));
+        assert!(stem.starts_with('_') && stem.len() <= MAX_STEM, "{} bytes: {stem}", stem.len());
+        assert_eq!(sanitize_file_stem(&stem), stem, "writing the file accepts the name");
+    }
+}
+
+#[test]
+fn numbering_names_cut_to_the_same_stem_keeps_them_within_the_limit() {
+    // Numbering can use every available byte for ASCII but must preserve UTF-8 boundaries
+    for long in ["a".repeat(300), "😀".repeat(60)] {
+        let mut fx = Fx::new(&default_channels());
+        fx.project.texture_sets[0].name = long;
+        let preset = builtin_preset("Unreal Engine (Packed)").unwrap();
+
+        let planned = list_outputs(&fx.project, 0, "mesh", &ExportOptions::new(preset)).unwrap();
+
+        assert!(planned.len() > 1);
+        let mut names = std::collections::BTreeSet::new();
+        for file in &planned {
+            let stem = file.name.rsplit_once('.').unwrap().0;
+            assert_eq!(sanitize_file_path(stem), stem, "writing the file accepts the name: {} bytes", stem.len());
+            assert!(names.insert(file_name_key(&file.name)), "two files of one name: {}", file.name);
+        }
+    }
+}
+
+#[test]
+fn composed_and_decomposed_letters_are_one_file() {
+    // One accented letter written as one character, and as a letter with a combining accent
+    let (composed, decomposed) = ("\u{e9}", "e\u{301}");
+    let fx = Fx::new(&default_channels());
+    let rendered = fx.render_preset("Unreal Engine (Packed)");
+    let named = |stem: &str| ExportedFile { name: format!("{stem}.png"), ..rendered[0].clone() };
+    let mut files = vec![named(composed), named(decomposed)];
+
+    skip_repeated_names(&mut files);
+
+    assert_eq!(files.len(), 1);
+
+    let color = SourceRef::Channel { channel: Channel::BaseColor, component: 0 };
+    let maps = [composed, decomposed].map(|file| gray_map(file, color.clone())).to_vec();
+    let planned = list_outputs(&fx.project, 0, "mesh", &ExportOptions::new(ExportPreset { name: "forms".into(), maps })).unwrap();
+
+    assert_eq!(planned[0].name, format!("{composed}.png"), "the spelling is kept");
+    assert_eq!(planned[1].name, format!("{decomposed}_2.png"), "the second is numbered");
+}
+
+#[test]
+fn greek_sigmas_that_a_file_system_may_merge_are_one_file() {
+    let fx = Fx::new(&default_channels());
+    let rendered = fx.render_preset("Unreal Engine (Packed)");
+    let named = |name: &str| ExportedFile { name: name.into(), ..rendered[0].clone() };
+
+    // The capital at the end of a word, and the final form of the small letter
+    for (first, second) in [("ΟΔΟΣ_a.png", "οδοσ_a.png"), ("σ.png", "ς.png")] {
+        let mut files = vec![named(first), named(second)];
+
+        skip_repeated_names(&mut files);
+
+        assert_eq!(files.len(), 1, "{first} and {second}");
+    }
+}
+
+#[test]
+fn the_working_memory_estimate_counts_diffusion_scratch_and_widened_float_gray() {
+    let fx = Fx::new(&default_channels());
+    let texels = u64::from(RES) * u64::from(RES);
+    let estimate = |options: &ExportOptions, format| {
+        let planned = list_outputs(&fx.project, 0, "sphere", options).unwrap();
+        MapRenderer::new(&fx.input(), options, &planned).unwrap().working_bytes(0, None, format, 32).unwrap()
+    };
+
+    // The uncompressed TIFF writer reserves directory space alongside its three sample buffers
+    let directory_reserve = 1 << 20;
+    let mut tiff = one_map(FileFormat::Tiff, 32, roughness());
+    tiff.padding = Padding::Dilation(4);
+    assert!(estimate(&tiff, FileFormat::Tiff) >= directory_reserve + 3 * size_of::<[f32; 3]>() as u64 * texels, "gray widens to RGB");
+
+    tiff.preset.maps[0].channels.push((Dest::A, SourceRef::Constant(1.0)));
+    assert!(estimate(&tiff, FileFormat::Tiff) >= directory_reserve + 3 * size_of::<[f32; 4]>() as u64 * texels, "gray with alpha widens to RGBA");
+
+    // Diffusion holds the full-size render, its weights and the coarser levels at once, however small the file
+    let mut diffused = one_map(FileFormat::Exr, 32, roughness());
+    diffused.padding = Padding::DilationDiffusion(4);
+    diffused.maps.insert(0, MapOverride { size: Some(RES / 8), ..MapOverride::default() });
+    let rendered = 4 * texels;
+    let weights = 4 * texels;
+    assert!(estimate(&diffused, FileFormat::Exr) >= rendered + weights + (rendered + weights) / 3);
 }

@@ -76,6 +76,7 @@ pub(super) fn band_uniform(program: &CompositeProgram) -> [u32; 4] {
 pub(super) fn prepare(layout: Option<&UdimLayout>, inputs: &mut ProceduralInputs) {
     let Some(layout) = layout else { return };
 
+    inputs.tile_grid = Some(layout.grid);
     let resolutions = layout.level_resolutions();
     inputs.resolution = resolutions.first().copied().unwrap_or(layout.block);
     inputs.texture_set = layout.texture_set;
@@ -405,6 +406,67 @@ mod tests {
     fn image_fills_follow_each_uv_tile() {
         let Some(mut gpu) = headless() else { return };
         uv_tile_fills(&mut gpu, Some((Channel::Height, Source::image("stripes"))), false);
+    }
+
+    /// One image per UV tile (a MaterialX import's tiles) composites on the GPU: each block reads
+    /// its own tile's image and the tile without one (1012) covers nothing, in the fill layer,
+    /// a content material and a mask fill, through the UV projection and through a placed frame
+    /// cropped to the alpha of each tile's image.
+    #[test]
+    fn image_tile_fills_read_each_tiles_image() {
+        let Some(mut gpu) = headless() else { return };
+        let channels = [Channel::BaseColor, Channel::Roughness];
+        let image = |seed: u32| {
+            let texels = (0..16 * 16)
+                .map(|texel: u32| {
+                    let (x, y) = (texel % 16, texel / 16);
+                    let tone = |k: u32| 0.1 + 0.8 * (((x * (seed + k) + y * (seed + 2)) % 7) as f32 / 6.0);
+                    [tone(0), tone(1), tone(3), if (x + y + seed) % 5 < 2 { 0.3 } else { 1.0 }]
+                })
+                .collect();
+            Arc::new(ImageRes::new(16, 16, texels, false))
+        };
+        let images = ImageStore::from([("1001.png".to_owned(), image(1)), ("1002.png".to_owned(), image(2)), ("1011.png".to_owned(), image(3))]);
+        let tiles = BTreeMap::from([(1001, "1001.png".to_owned()), (1002, "1002.png".to_owned()), (1011, "1011.png".to_owned())]);
+        let tiled = Source::ImageTiles { tiles, normal_format: Default::default() };
+        let frame = texturecraft_core::Decal {
+            center: [2.25, 0.0, 0.05],
+            normal: [0.0, 1.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            size: [5.4, 0.8],
+            rotation: 7.0,
+            offset: [0.0; 2],
+            depth: 0.1,
+            symmetry: None,
+            flip: [false; 2],
+        };
+        let (baked, pixels) = (BakedMaps::default(), PixelStore::default());
+
+        for (label, projection) in [("the UV projection", Projection::default()), ("a placed frame", Projection::decal(frame))] {
+            let (mut project, mesh) = atlas(false, &channels);
+            let under = BTreeMap::from([(Channel::BaseColor, Source::Uniform([0.3, 0.5, 0.7])), (Channel::Roughness, Source::Uniform([0.4; 3]))]);
+            let under = Layer::new(project.alloc_id(), "Under", LayerKind::Fill(Fill { sources: under, ..Fill::default() }), &channels);
+            assert!(project.insert_layer(0, under, None, false).is_ok());
+
+            let owner = project.alloc_id();
+            let sources = BTreeMap::from([(Channel::BaseColor, tiled.clone()), (Channel::Roughness, tiled.clone())]);
+            let fill = Fill { sources: sources.clone(), projection: projection.clone(), ..Fill::default() };
+            let mut layer = Layer::new(owner, "Tiles", LayerKind::Fill(fill), &channels);
+            let mut material = Effect::new(project.alloc_id(), EffectKind::Material(Fill { sources, projection: projection.clone(), ..Fill::default() }));
+            material.opacity = 0.6;
+            material.blend = BlendMode::Multiply;
+            layer.content_effects.push(material);
+
+            // A white mask, so the tile without an image shows the layer's own fill there
+            let mut mask = Mask::new(MaskBackground::White);
+            mask.effects.push(Effect::new(project.alloc_id(), EffectKind::Fill { source: tiled.clone(), projection, sampling: Sampling::default() }));
+            layer.mask = Some(mask);
+            assert!(project.insert_layer(0, layer, None, false).is_ok());
+            let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
+            case.mask_owner = Some(owner);
+
+            assert_matches_cpu(&mut gpu, &case, Tolerance::BILINEAR, &format!("image tiles through {label}"));
+        }
     }
 
     /// The mask view of tile grids that are not 2 × 2 (2 × 1, 3 × 1, 3 × 2 with tiles at their own
@@ -958,6 +1020,7 @@ mod tests {
             mask_gray: MaskGray::Value(0.8),
             stencil: None,
             carried: BTreeMap::new(),
+            carried_alpha: BTreeMap::new(),
             carried_mask: None,
         };
         let set = &project.texture_sets[0];
@@ -978,7 +1041,14 @@ mod tests {
         let tiles: Vec<(u32, u32)> = (0..SIDE / TILE).flat_map(|ty| (0..SIDE / TILE).map(move |tx| (tx, ty))).collect();
         let mut cpu = Composite { block_scales: set.block_scales(), ..Composite::new(&channels, SIDE) };
         composite_tiles(&inputs, &mut cpu, &tiles);
-        let live = LiveBrush { target: live_target, opacity: 0.85, erase: false, alpha: alpha.create_view(&Default::default()), stencil: None };
+        let live = LiveBrush {
+            target: live_target,
+            opacity: 0.85,
+            erase: false,
+            alpha: alpha.create_view(&Default::default()),
+            stencil: None,
+            carried: Default::default(),
+        };
 
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[(size, 0)], 1);
         let mut program = CompositeProgram::try_compile_with_brush(project, pixels, 0, None, Some(live)).unwrap();
@@ -1042,6 +1112,247 @@ mod tests {
         }
     }
 
+    fn uv_frame() -> crate::Frame {
+        crate::Frame {
+            view_id: 1,
+            size: [512; 2],
+            kind: crate::ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0; 2], rotation: 0.0 },
+            camera: Default::default(),
+            shade: Default::default(),
+            visible: vec![true],
+            overlay: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn distant_filtered_paint_tiles_match_a_full_recomposite() {
+        let Some(mut gpu) = headless() else { return };
+        let side = 512;
+        let channels = [Channel::BaseColor, Channel::Roughness];
+        let blur = [(Filter::Blur { radius: 8.0, wrap: false }, 1.0, BlendMode::Normal)];
+        let (project, mesh, original, owner, _) = painted_of((side / 2, [256, 128, 256, 64]), &channels, &blur);
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, side, side));
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((side, side), 0)], 1);
+
+        let draw = |gpu: &mut Headless, pixels: &PixelStore, tiles: &[(u32, u32)]| {
+            let region = CompositeRegion::from_tiles(tiles.iter().copied());
+            let mut program = CompositeProgram::try_compile_region(&project, pixels, 0, region).unwrap();
+            program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
+            if tiles.len() == 2 {
+                program.separate_dirty_tiles(&tiles.iter().copied().collect(), (side, side), 0, 0);
+            }
+            gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+            program.separate_regions
+        };
+        let read = |gpu: &Headless| {
+            gpu.renderer.display_textures()[0].iter().map(|tex| Readback::blocking_level(&gpu.device, &gpu.queue, tex, 0).unwrap().2).collect::<Vec<_>>()
+        };
+
+        let frame = uv_frame();
+        let mips = |gpu: &mut Headless| {
+            gpu.renderer.submit_view(&gpu.device, &gpu.queue, &frame);
+            let tex = gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
+            (1..tex.mip_level_count()).map(|level| Readback::blocking_level(&gpu.device, &gpu.queue, tex, level).unwrap().2).collect::<Vec<_>>()
+        };
+
+        let tiles_per_block = side / 2 / TILE;
+        let last_tile = side / TILE - 1;
+        for (second, second_covered) in [((last_tile, last_tile), false), ((tiles_per_block, tiles_per_block), true)] {
+            let edits = [(0, 0), second];
+            let mut painted = original.clone();
+            for (tx, ty) in edits {
+                for y in ty * TILE..(ty + 1) * TILE {
+                    for x in tx * TILE..(tx + 1) * TILE {
+                        painted.layer_mut(owner, Channel::BaseColor, (side, side)).set(x, y, &[u16::MAX, 0, 0, u16::MAX]);
+                    }
+                }
+            }
+
+            draw(&mut gpu, &original, &[]);
+            gpu.renderer.submit_view(&gpu.device, &gpu.queue, &frame);
+            let before = read(&gpu);
+            let regions = draw(&mut gpu, &painted, &edits).expect("distant tiles must split");
+            let split = read(&gpu);
+            let split_mips = mips(&mut gpu);
+            draw(&mut gpu, &painted, &[]);
+            let full = read(&gpu);
+            for (regional, full) in split_mips.iter().zip(mips(&mut gpu)) {
+                assert!(regional.iter().zip(full).all(|(&a, b)| a.abs_diff(b) <= 1), "regional and full base-color mips differ");
+            }
+            for (tx, ty) in edits {
+                let center = (ty * TILE + TILE / 2) * side + tx * TILE + TILE / 2;
+                let color = |display: &[Vec<u8>]| display[DisplayKind::BaseColor as usize].as_chunks::<4>().0[center as usize];
+                let covered = (tx, ty) != second || second_covered;
+                assert_eq!(color(&before) != color(&full), covered, "full update in tile {tx},{ty}");
+                assert_eq!(color(&before) != color(&split), covered, "split update in tile {tx},{ty}");
+            }
+
+            // At the second covered block, regional and full blur prefix sums can round differently
+            let independent = second_covered.then(|| {
+                draw(&mut gpu, &original, &[]);
+                for tile in edits {
+                    draw(&mut gpu, &painted, &[tile]);
+                }
+                read(&gpu)
+            });
+            let expected_writes = independent.as_ref().unwrap_or(&full);
+            for (map, ((prior, partial), all)) in before.iter().zip(&split).zip(&full).enumerate() {
+                if prior.len() < (side * side) as usize {
+                    assert_eq!(partial, all);
+                    continue;
+                }
+
+                let stride = prior.len() / (side * side) as usize;
+                for (index, ((&old, &new), &reference)) in prior.iter().zip(partial).zip(all).enumerate() {
+                    let texel = (index / stride) as u32;
+                    let (x, y) = (texel % side, texel / side);
+                    let changed = regions.iter().any(|r| x >= r.min[0] && x < r.max[0] && y >= r.min[1] && y < r.max[1]);
+                    assert_eq!(new, if changed { expected_writes[map][index] } else { old }, "texel {x},{y}");
+                    assert!(new.abs_diff(reference) <= 1, "full composite at {x},{y}");
+                }
+            }
+        }
+    }
+
+    /// Compare repaints that finish in resident display textures, including CPU conversion, upload and both device fences.
+    #[test]
+    #[ignore = "matched CPU and GPU filter-region benchmark"]
+    fn bench_filter_region_routes() {
+        use std::collections::BTreeSet;
+        use std::time::Instant;
+        use texturecraft_core::AoMixing;
+
+        let Some(mut gpu) = headless() else { return };
+        const SIDE: u32 = 1024;
+        let channels = [Channel::BaseColor, Channel::Roughness, Channel::Height];
+        let stack = [
+            (Filter::Blur { radius: 24.0, wrap: false }, 1.0, BlendMode::Normal),
+            (Filter::Invert, 1.0, BlendMode::Normal),
+            (Filter::Blur { radius: 8.0, wrap: false }, 0.8, BlendMode::Normal),
+        ];
+        let (mut project, mesh, pixels, owner, _) = painted_of((SIDE / 2, [SIDE / 2; 4]), &channels, &stack);
+        let set = &mut project.texture_sets[0];
+        set.uv_tiles.clear();
+        set.tile_resolutions.clear();
+        set.resolution = SIDE;
+
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, SIDE, SIDE));
+        let (baked, images) = (BakedMaps::default(), ImageStore::default());
+        let compile = |pixels: &PixelStore| {
+            let mut program = CompositeProgram::try_compile_region(&project, pixels, 0, None).unwrap();
+            program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+            program.set_tile_images(&images);
+            program
+        };
+        let frame = uv_frame();
+        gpu.renderer.set_mesh(&gpu.device, &gpu.queue, &mesh, 1);
+        let mut original = compile(&pixels);
+        let mut composite = Composite::new(&channels, SIDE);
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SIDE, SIDE), 0)], 1);
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &original).unwrap();
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let kinds: Vec<_> = DisplayKind::ALL.into_iter().filter(|&kind| original.writes_display(kind)).collect();
+
+        // Vary both overlap and saved area without changing the stack, brush size or GPU residency
+        for gap in [1, 2, 3, 4, 6, 9, 12] {
+            let edits = [(1, 1), (1 + gap, 1 + gap)];
+            let size = (SIDE, SIDE);
+            let mut edited = pixels.clone();
+            let paint = edited.layer_mut(owner, Channel::BaseColor, size);
+            for &(x, y) in &edits {
+                let tile = paint.tile_mut(x, y, &[0; 4]).unwrap();
+                for pixel in tile.as_chunks_mut::<4>().0 {
+                    *pixel = [u16::MAX, 0, 0, u16::MAX];
+                }
+            }
+
+            let inputs = Inputs {
+                project: &project,
+                ts: 0,
+                mesh: &mesh,
+                gbuf: &gbuf,
+                pixels: &edited,
+                baked: &baked,
+                block_scales: project.texture_sets[0].block_scales(),
+                preview: None,
+                images: &images,
+                bounds: mesh.bounds(),
+                graphs: texturecraft_compose::GraphStore::empty(),
+            };
+            let mut program = compile(&edited);
+            let expanded = |tiles: &[(u32, u32)]| program.filters.expand(CompositeRegion::from_tiles(tiles.iter().copied()), size).unwrap().viewport(0, size);
+            let separate = edits.map(|tile| expanded(&[tile]));
+            let joined = expanded(&edits);
+            program.region = Some(joined);
+            program.separate_dirty_tiles(&BTreeSet::from(edits), size, 0, 0);
+            let auto_split = u8::from(program.separate_regions.is_some());
+            let area = |r: CompositeRegion| (r.max[0] - r.min[0]) * (r.max[1] - r.min[1]);
+            let changed: BTreeSet<_> = separate
+                .into_iter()
+                .flat_map(|r| (r.min[1] / TILE..r.max[1].div_ceil(TILE)).flat_map(move |y| (r.min[0] / TILE..r.max[0].div_ceil(TILE)).map(move |x| (x, y))))
+                .collect();
+            let changed: Vec<_> = changed.into_iter().collect();
+
+            // Poison the edited output before each route so a stale display cannot satisfy the comparison
+            let orders = [
+                ["cpu", "joined", "split"],
+                ["split", "joined", "cpu"],
+                ["joined", "cpu", "split"],
+                ["split", "cpu", "joined"],
+                ["joined", "split", "cpu"],
+                ["cpu", "split", "joined"],
+            ];
+            for (trial, routes) in orders.into_iter().enumerate() {
+                for route in routes {
+                    original.region = Some(joined);
+                    original.separate_regions = Some(separate);
+                    gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &original).unwrap();
+                    for &(x, y) in &edits {
+                        gpu.renderer.upload_tile(&gpu.device, &gpu.queue, 0, DisplayKind::BaseColor, x, y, &vec![0; (TILE * TILE * 4) as usize]);
+                    }
+                    gpu.renderer.submit_view(&gpu.device, &gpu.queue, &frame);
+                    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    let start = Instant::now();
+                    if route == "cpu" {
+                        composite_tiles(&inputs, &mut composite, &changed);
+                        for &kind in &kinds {
+                            for &(x, y) in &changed {
+                                let bytes = tile_bytes(&composite, &baked, AoMixing::Multiply, kind, x, y);
+                                gpu.renderer.upload_tile(&gpu.device, &gpu.queue, 0, kind, x, y, &bytes);
+                            }
+                        }
+                    } else {
+                        program.region = Some(joined);
+                        program.separate_regions = (route == "split").then_some(separate);
+                        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+                    }
+                    gpu.renderer.submit_view(&gpu.device, &gpu.queue, &frame);
+                    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    let tex = gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
+                    let mut max_error = 0;
+                    for &(x, y) in &edits {
+                        let reference = tile_bytes(&composite, &baked, AoMixing::Multiply, DisplayKind::BaseColor, x, y);
+                        let (_, _, rows) = Readback::blocking_rows(&gpu.device, &gpu.queue, tex, y * TILE..(y + 1) * TILE).unwrap();
+                        for (row, expected) in rows.as_chunks::<{ (SIDE * 4) as usize }>().0.iter().zip(reference.as_chunks::<{ (TILE * 4) as usize }>().0) {
+                            let begin = (x * TILE * 4) as usize;
+                            for (a, b) in row[begin..begin + expected.len()].iter().zip(expected) {
+                                max_error = max_error.max(a.abs_diff(*b));
+                            }
+                        }
+                    }
+                    assert!(max_error <= Tolerance::NEIGHBOURHOOD.lsb, "{route} at gap {gap}: {max_error}");
+                    println!(
+                        "filter_region gap={gap} trial={trial} route={route} joined={} separate={} cpu_tiles={} auto_split={auto_split} max_u8={max_error} ms={ms:.4}",
+                        area(joined),
+                        separate.map(area).iter().sum::<u32>(),
+                        changed.len()
+                    );
+                }
+            }
+        }
+    }
+
     /// A Blur stack on a live paint region and in full, on a 2K three-scale atlas and on a classic
     /// 2K set. Run with `--ignored --nocapture`.
     #[test]
@@ -1086,6 +1397,20 @@ mod tests {
                     gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
                 }
                 println!("{label}, {part}: {:.1} ms", start.elapsed().as_secs_f64() * 1000.0 / f64::from(RUNS));
+            }
+            let edits = [(0, 0), (side / TILE - 1, side / TILE - 1)].into_iter().collect::<std::collections::BTreeSet<_>>();
+            program.region = program.filters.expand(CompositeRegion::from_tiles(edits.iter().copied()), (side, side));
+            for label_part in ["joined corners", "separate corners"] {
+                if label_part == "separate corners" {
+                    program.separate_dirty_tiles(&edits, (side, side), 0, 0);
+                    assert!(program.separate_regions.is_some());
+                }
+                let start = std::time::Instant::now();
+                for _ in 0..RUNS {
+                    gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+                    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                }
+                println!("{label}, {label_part}: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0 / f64::from(RUNS));
             }
         }
     }

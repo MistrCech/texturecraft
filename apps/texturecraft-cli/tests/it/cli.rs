@@ -29,6 +29,23 @@ fn usage_error(args: &[&str]) -> String {
     got.err
 }
 
+#[cfg(unix)]
+#[test]
+fn relative_data_folder_in_a_non_unicode_working_directory_reports_a_usage_error() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = workdir("relative-data-folder");
+    let cwd = root.join(std::ffi::OsStr::from_bytes(b"cwd-\xff"));
+    std::fs::create_dir(&cwd).unwrap();
+
+    let output = super::cli_command().current_dir(cwd).args(["--no-prefs", "--data-folder", "studio", "info", "builtin:cube"]).output().unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--data-folder"));
+    assert!(output.stdout.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn help_and_the_version_go_to_stdout_with_exit_0() {
     for args in [&["--help"][..], &["-h"], &["help"], &["--version"], &["-V"]] {
@@ -66,7 +83,7 @@ fn every_subcommand_takes_the_version_and_there_is_no_version_subcommand() {
 fn no_arguments_is_a_usage_error_that_prints_the_help_on_stderr() {
     let got = invoke(Vec::<OsString>::new());
     assert_eq!((got.code, got.out.as_str()), (2, ""));
-    assert!(got.err.contains("Usage: texturecraft-cli <COMMAND>"), "{}", got.err);
+    assert!(got.err.contains("Usage: texturecraft-cli [OPTIONS] <COMMAND>"), "{}", got.err);
 }
 
 #[test]
@@ -306,6 +323,7 @@ fn a_closed_stdout_is_not_an_error() {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
             Err(std::io::ErrorKind::BrokenPipe.into())
         }
+
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
@@ -314,6 +332,29 @@ fn a_closed_stdout_is_not_an_error() {
     assert_eq!(texturecraft_cli::run(["commands"], &mut Closed, &mut err), 0);
     assert_eq!(texturecraft_cli::run(["--help"], &mut Closed, &mut err), 0);
     assert!(err.is_empty());
+}
+
+/// `mcp`'s window options: `--when-closed` takes one of the three choices and only means something
+/// for a session that may use the open window; `--bridge` takes neither, and still works for one
+/// release while it says it is going away.
+#[test]
+fn mcp_window_options() {
+    let dir = workdir("mcp-window");
+    let d = dir.to_str().unwrap();
+    assert!(usage_error(&["mcp", "--when-closed", "later"]).contains("launch, headless or error"));
+    // These in-process runs never find a window (no AI-MCP flag), and neither does --headless.
+    for args in [
+        vec!["mcp", "--when-closed", "launch", "--read-root", d, "--write-root", d],
+        vec!["mcp", "--headless", "--when-closed", "error", "--read-root", d, "--write-root", d],
+    ] {
+        assert!(usage_error(&args).contains("--when-closed"), "{args:?}");
+    }
+    for args in [vec!["mcp", "--bridge", "9878", "--headless"], vec!["mcp", "--bridge", "9878", "--when-closed", "headless"]] {
+        assert!(usage_error(&args).contains("--bridge"), "{args:?}");
+    }
+    let got = invoke(["mcp", "--bridge", "127.0.0.1:9", "--token", "short"]);
+    assert!(got.err.contains("deprecated") && got.err.contains("AI agents"), "{}", got.err);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

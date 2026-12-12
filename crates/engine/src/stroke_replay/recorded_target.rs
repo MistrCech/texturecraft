@@ -7,7 +7,6 @@ use texturecraft_texel::TileIdentity;
 #[derive(Clone, Debug)]
 pub(super) struct RecordedTarget {
     pub(super) operations: Arc<Vec<Arc<RecordedPaint>>>,
-    pub(super) samples: usize,
     pub(super) world_material: Option<usize>,
     /// The complete raster result. A write by another tool breaks this identity even if that
     /// tool doesn't know about the journal.

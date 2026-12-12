@@ -13,7 +13,8 @@ use texturecraft_texel::ColorSpace;
 
 use super::{is_black, parts};
 use crate::export::{
-    Dest, ExportOptions, ExportPreset, ExportedFile, FileFormat, MapSpec, PlannedFile, SourceRef, VirtualMap, sanitize_file_stem, source_present,
+    Dest, ExportOptions, ExportPreset, ExportedFile, FileFormat, MAX_STEM, MapSpec, PlannedFile, SourceRef, VirtualMap, sanitize_file_stem,
+    sanitized_stem_with_lookahead, source_present,
 };
 use crate::presets::{ch, gray, rgb, virt};
 use crate::{FormatError, Result};
@@ -241,9 +242,12 @@ fn material(path: &str, id: &str, files: &[(usize, String)]) -> UsdPrim {
 /// material `m`. usda / usdc reference their textures as `<name>_<material>_<slot>.png` next
 /// to the layer; usdz embeds them.
 pub fn usd_bytes(mesh: &Mesh, name: &str, textures: &[Vec<ExportedFile>], format: UsdFormat) -> Result<UsdExport> {
-    let stem = sanitize_file_stem(name);
+    let mut stem = sanitized_stem_with_lookahead(name, MAX_STEM);
+    fit_hashed_stem(&mut stem, MAX_STEM, name);
+
     let (names, files) = material_maps(mesh, &stem, textures);
     let layer = scene(mesh, name, |m, path, id| material(path, id, names.get(m).map_or(&[][..], Vec::as_slice)))?;
+
     Ok(match format {
         UsdFormat::Usda => UsdExport { bytes: write_usda(&layer).into_bytes(), textures: files },
         UsdFormat::Usdc => UsdExport { bytes: write_usdc(&layer).map_err(map_scene_err)?, textures: files },
@@ -254,16 +258,44 @@ pub fn usd_bytes(mesh: &Mesh, name: &str, textures: &[Vec<ExportedFile>], format
 /// Files by name, with their bytes.
 pub type NamedFiles = Vec<(String, Vec<u8>)>;
 
+/// Keep a hash of the original name when shortening a mesh stem.
+fn fit_hashed_stem(stem: &mut String, max_bytes: usize, original: &str) {
+    if stem.len() > max_bytes {
+        let hash = format!("_{:08x}", super::name_hash(original));
+        super::cut_to(stem, max_bytes - hash.len());
+        stem.push_str(&hash);
+    }
+}
+
+/// The stem and the longest material id that `<stem>_<material>_<slot>.png` holds within a file name. A stem that has to
+/// be cut ends in a hash of the whole of it, so two exports keep their files apart
+fn map_name_parts(stem: &str, materials: &[String]) -> (String, usize) {
+    let max_slot_bytes = SLOTS.iter().map(|slot| slot.0.len()).max().unwrap_or_default();
+    let stem_and_material_bytes = crate::MAX_FILE_NAME_BYTES - max_slot_bytes - "__.png".len();
+    let max_material_bytes = materials.iter().map(|material| sanitize_file_stem(material).len()).max().unwrap_or_default();
+
+    // Give each part half the budget plus spare bytes from the other part
+    let stem_budget = stem_and_material_bytes.saturating_sub(max_material_bytes).max(stem_and_material_bytes / 2);
+    let mut fitted = stem.to_string();
+    fit_hashed_stem(&mut fitted, stem_budget, stem);
+
+    let material_budget = stem_and_material_bytes - fitted.len();
+    (fitted, material_budget)
+}
+
 /// The maps of each material worth writing (`textures[m]`, rendered with
 /// [`usd_export_options`]): per material its [`SLOTS`] indices and file names
 /// (`<stem>_<material>_<slot>.png`), and the files with their bytes.
 pub(crate) fn material_maps(mesh: &Mesh, stem: &str, textures: &[Vec<ExportedFile>]) -> (Vec<Vec<(usize, String)>>, NamedFiles) {
     let mut files = Vec::new();
     let mut names = Vec::with_capacity(mesh.materials.len());
-    for (m, material) in super::unique_ids(&mesh.materials, sanitize_file_stem).iter().enumerate() {
+    let (stem, material_budget) = map_name_parts(stem, &mesh.materials);
+
+    for (m, material) in super::unique_ids(&mesh.materials, material_budget, sanitize_file_stem).iter().enumerate() {
         let mut slots = Vec::new();
         let maps = textures.get(m).map_or(&[][..], Vec::as_slice);
-        // Without a coat its roughness means nothing.
+
+        // Coat roughness only affects materials with a coat
         let no_coat = maps.iter().find(|f| f.name == "Clearcoat.png").is_none_or(|f| is_black(&f.bytes));
         for f in maps {
             let slot_stem = f.name.strip_suffix(".png").unwrap_or_default();
@@ -276,6 +308,7 @@ pub(crate) fn material_maps(mesh: &Mesh, stem: &str, textures: &[Vec<ExportedFil
             if skip {
                 continue;
             }
+
             let file = format!("{stem}_{material}_{slot_stem}.png");
             slots.push((slot, file.clone()));
             files.push((file, f.bytes.clone()));

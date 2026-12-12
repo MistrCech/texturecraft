@@ -2,14 +2,15 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use texturecraft_core::{BakedMap, LayerId};
 
-use super::{AnchorHeights, CACHE_BYTES, anchor_entry::AnchorEntry};
+use super::{AnchorHeights, anchor_entry::AnchorEntry};
 use crate::below::StackKey;
+use crate::cache_budget::Evict;
 use crate::eval::Inputs;
 
-/// Committed anchor heights reused by a session between composites
+/// Committed anchor heights reused by a session between composites; the cache ledger evicts them
 #[derive(Default)]
 pub(crate) struct AnchorHeightCache {
-    entries: Mutex<Vec<AnchorEntry>>,
+    entries: Arc<Mutex<Vec<AnchorEntry>>>,
 }
 
 impl AnchorHeightCache {
@@ -33,34 +34,33 @@ impl AnchorHeightCache {
         let layout = (inputs.gbuf.width, inputs.gbuf.height);
 
         {
-            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(index) = entries.iter().position(|entry| {
+            let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = entries.iter().find(|entry| {
                 same_anchor(entry) && Weak::ptr_eq(&entry.baked, &baked) && &entry.stack == stack && entry.heights.matches_layout(layout, &inputs.block_scales)
             }) {
-                let entry = entries.remove(index);
-                let heights = entry.heights.clone();
-                entries.push(entry);
-                return heights;
+                entry.ticket.touch();
+                return entry.heights.clone();
             }
         }
 
         // Height construction plans and evaluates the stack in parallel
         let heights = Arc::new(build());
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        entries.retain(|entry| !same_anchor(entry));
-        entries.push(AnchorEntry { baked, texture_set: inputs.ts, anchor, stack: stack.clone(), heights: heights.clone() });
-
-        let mut bytes = 0usize;
-        let kept = entries
-            .iter()
-            .rev()
-            .take_while(|entry| {
-                bytes = bytes.saturating_add(entry.heights.bytes());
-                bytes <= CACHE_BYTES
-            })
-            .count();
-        let excess = entries.len() - kept;
-        entries.drain(..excess);
+        let owner: Weak<dyn Evict> = Arc::downgrade(&self.entries) as Weak<dyn Evict>;
+        let replaced = {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let replaced = entries.iter().position(same_anchor).map(|index| entries.remove(index));
+            entries.push(AnchorEntry {
+                baked,
+                texture_set: inputs.ts,
+                anchor,
+                stack: stack.clone(),
+                heights: heights.clone(),
+                ticket: crate::cache_budget::register(owner, heights.bytes()),
+            });
+            replaced
+        };
+        drop(replaced);
+        crate::cache_budget::trim();
         heights
     }
 }

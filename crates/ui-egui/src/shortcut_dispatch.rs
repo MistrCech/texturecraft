@@ -103,6 +103,7 @@ impl Dispatcher {
             if self.right_alt {
                 continue;
             }
+
             let Some(Event::Text(text)) = text.and_then(|j| events.get(j)) else { continue };
             if let Some(KeyInput { mods, physical: Some(physical), .. }) = KeyInput::from_egui(event, platform) {
                 self.layout.observe(physical, mods, text);
@@ -189,6 +190,7 @@ fn text_of_press(events: &[Event], text_first: bool) -> Vec<Option<usize>> {
         }
         return out;
     }
+
     let mut text_ahead = None;
     for (i, event) in events.iter().enumerate().rev() {
         match event {

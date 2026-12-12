@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use glam::{Vec2, Vec3, Vec4};
-use texturecraft_geom::{MAX_TRIANGLES, Mesh, SubMesh};
+use texturecraft_geom::{Mesh, NO_TRI, SubMesh};
 use texturecraft_import_reader::decode::assbin::SceneMesh;
 
 /// `scene` as TextureCraft's mesh; an error when it holds no triangles or too many.
@@ -15,8 +15,8 @@ pub fn mesh_of(scene: &SceneMesh) -> Result<Mesh, String> {
     if triangles == 0 {
         return Err("the mesh has no triangles".into());
     }
-    if triangles > MAX_TRIANGLES {
-        return Err(format!("the mesh has {triangles} triangles (limit {MAX_TRIANGLES})"));
+    if triangles >= NO_TRI as usize {
+        return Err(format!("the mesh has {triangles} triangles, more than a triangle number can hold"));
     }
     let mut mesh = Mesh { materials: scene.materials.clone(), ..Mesh::default() };
     let (mut need_normals, mut need_tangents) = (false, false);

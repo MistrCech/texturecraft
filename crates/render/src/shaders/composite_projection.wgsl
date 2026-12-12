@@ -817,9 +817,9 @@ fn p1_projector_cover(op: Operation, coords: P1Coords) -> f32 {
 
 // The surfaces of the texels across and down from `uv`, for the footprints (invalid without Bilinear HQ)
 fn p1_neighbours(op: Operation, uv: vec2<f32>) -> P1Neighbours {
-    let invalid = NO_SURFACE;
     let kind = param_word(op, P1_KIND);
     if (op.ext.y & P1_HQ) == 0u || kind == P1_KIND_UV || kind == P1_KIND_UV_TILE {
+        let invalid = no_surface();
         return P1Neighbours(invalid, invalid);
     }
 
@@ -900,7 +900,7 @@ fn p1_tile_cover(op: Operation, uv: vec2<f32>) -> f32 {
 
 // The alpha of a cropped frame's image (its frame record) at the first image point, with the fill's sampling (compose Texel::shape_cover)
 fn p1_frame_alpha(op: Operation, samples: P1Samples, uv: vec2<f32>, neighbours: P1Neighbours, copy: P1Copy) -> f32 {
-    let alpha_image = srgb[u32(op.uv.x) + P1_DECAL_ALPHA_WORD];
+    let alpha_image = decal_alpha_image(srgb[u32(op.uv.x) + P1_DECAL_ALPHA_WORD], uv);
     if alpha_image == P1_MISSING {
         return 1.0;
     }
@@ -1044,7 +1044,7 @@ fn p1_fill_once(op: Operation, uv: vec2<f32>, surface: Surface, neighbours: P1Ne
         if kind != 0u && kind != P1_ANCHOR_SOURCE {
             source = p1_procedural_planes(op, p1_pattern_points(op, projected.coords));
         }
-        rgb = value(source, uv, surface);
+        rgb = value(source, uv, surface, false).rgb;
     }
     return vec4(rgb, p1_cover(op, coords, projected, uv, copied, neighbours, copy));
 }

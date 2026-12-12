@@ -78,7 +78,7 @@ impl FilterPlan {
                 }
             }
 
-            // The mask stack's first slot plus one (0: no fields), read by `layer_mask`
+            // The mask stack's first slot plus one (0: no fields), read by `mask_begin`
             let mask_base = if mask_count == 0 {
                 0
             } else {

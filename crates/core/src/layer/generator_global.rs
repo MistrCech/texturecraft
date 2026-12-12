@@ -38,6 +38,7 @@ impl GeneratorGlobal {
         if self.balance == 0.5 && self.contrast == 0.0 {
             return value;
         }
+
         let balance = self.balance.clamp(0.0, 1.0);
         let (low, high) = ((1.0 - 2.0 * balance).max(0.0), (2.0 - 2.0 * balance).min(1.0));
         let middle = (low + high) * 0.5;
@@ -46,6 +47,7 @@ impl GeneratorGlobal {
         if high - low < GeneratorGlobal::MIN_RANGE {
             return if value >= middle { 1.0 } else { 0.0 };
         }
+
         ((value - low) / (high - low)).clamp(0.0, 1.0)
     }
 }

@@ -15,7 +15,7 @@ use crate::{FormatError, Result};
 /// Where alpha sits in an RGBA texel
 const ALPHA_INDEX: usize = 3;
 
-/// Check the file limits and the working memory against `working_limit` (None: unlimited), returning the canvas size and estimated encoded bytes
+/// Check the file limits and the working memory against `working_limit` (None: unlimited), returning the canvas size, estimated encoded bytes and estimated peak working bytes
 pub(super) fn preflight<'a>(
     set: &TextureSet,
     options: &ExportOptions,
@@ -23,7 +23,7 @@ pub(super) fn preflight<'a>(
     depth: u8,
     layers: impl Iterator<Item = &'a PlannedLayer> + Clone,
     working_limit: Option<u64>,
-) -> Result<((u32, u32), u64)> {
+) -> Result<((u32, u32), u64, u64)> {
     let (canvas, file_bytes, working_bytes) = working_set(set, options, tile, depth, layers)?;
     if working_limit.is_some_and(|limit| working_bytes >= limit) {
         let (width, height) = canvas;
@@ -32,7 +32,7 @@ pub(super) fn preflight<'a>(
         )));
     }
 
-    Ok((canvas, file_bytes))
+    Ok((canvas, file_bytes, working_bytes))
 }
 
 /// The canvas size, estimated encoded bytes and peak working bytes of one PSD, after checking the file limits

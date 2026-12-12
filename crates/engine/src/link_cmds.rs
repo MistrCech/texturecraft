@@ -31,6 +31,8 @@ pub use cooked_map::CookedMap;
 pub use cooked_material::CookedMaterial;
 pub use image_input::ImageInput;
 pub use link_job::LinkJob;
+#[cfg(not(target_arch = "wasm32"))]
+pub use link_job::{COOK_DEADLINE, stop_running_cooks};
 pub use link_memory_budget::LinkMemoryBudget;
 pub use material_interface::MaterialInterface;
 
@@ -359,7 +361,7 @@ pub fn open_in_materialcraft(package: &std::path::Path) -> Result<()> {
     })
 }
 
-/// Prefix of the folders [`stage_handoff_package`] makes in the temp folder.
+/// Prefix of the folders [`stage_handoff_package`] makes in the work folder.
 #[cfg(not(target_arch = "wasm32"))]
 const HANDOFF_PREFIX: &str = "texturecraft-open-";
 
@@ -367,14 +369,15 @@ const HANDOFF_PREFIX: &str = "texturecraft-open-";
 #[cfg(not(target_arch = "wasm32"))]
 const HANDOFF_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
-/// Write `package` as `file_name` inside a new folder only this call can have made under the temp folder, and return the
+/// Write `package` as `file_name` inside a new folder only this call can have made under the work folder (the app's cache
+/// folder, else the temp folder), and return the
 /// file's path (for [`open_in_materialcraft`]). A fixed `<temp>/<name>` is guessable: on a shared `/tmp` another user
 /// could plant a file or link there first and the write would go through it. The folder name is random, is created
 /// exclusively (mode `0700` on Unix) and the file is created with `create_new` (mode `0600`), so nothing planted is ever written through.
 /// The folder stays after the call because MaterialCraft needs the file while it is open; folders over a week old go.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn stage_handoff_package(file_name: &str, package: &[u8]) -> Result<std::path::PathBuf> {
-    stage_handoff_package_in(&std::env::temp_dir(), file_name, package)
+    stage_handoff_package_in(&crate::work_folder::work_folder(), file_name, package)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -384,6 +387,7 @@ fn stage_handoff_package_in(base: &std::path::Path, file_name: &str, package: &[
     if file_name.is_empty() || std::path::Path::new(file_name).file_name() != Some(std::ffi::OsStr::new(file_name)) {
         return Err(EngineError::Other(format!("`{file_name}` is not a plain file name")));
     }
+
     sweep_old_handoffs(base, HANDOFF_MAX_AGE);
     // Dropped (and removed) on any early return, so a failed write leaves no empty folder behind.
     let mut builder = tempfile::Builder::new();
@@ -413,6 +417,7 @@ fn sweep_old_handoffs(base: &std::path::Path, max_age: std::time::Duration) {
         if !entry.file_name().to_string_lossy().starts_with(HANDOFF_PREFIX) {
             continue;
         }
+
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
         let old = meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > max_age);
         if meta.is_dir() && old {
@@ -441,7 +446,6 @@ fn cook_source(
     canceled: Arc<std::sync::atomic::AtomicBool>,
     reservation: CookReservation,
 ) -> Result<(LinkJob, CookedMaterial)> {
-    check_source_size(bytes.len())?;
     budget.reserve(bytes.capacity() as u64)?;
 
     let source_ext = if is_mcmat(&bytes) {
@@ -468,16 +472,8 @@ fn cook_source(
         canceled,
     };
     let material = job.run_reserved(reservation)?;
+
     Ok((job, material))
-}
-
-fn check_source_size(bytes: usize) -> Result<()> {
-    let limit = crate::resource_cmds::MAX_BYTES;
-    if bytes > limit {
-        return Err(EngineError::Other(format!("linked source exceeds the project resource limit of {} MiB", limit >> 20)));
-    }
-
-    Ok(())
 }
 
 /// File extensions for initial linked-material imports.
@@ -500,7 +496,7 @@ pub fn cook_link_file(
     let metadata = std::fs::metadata(path).map_err(|error| bad("material.load", format!("cannot read {}: {error}", path.display())))?;
     budget.check(metadata.len())?;
 
-    let bytes = crate::resource_cmds::read_resource_file("material.load", path, budget.remaining().min(crate::resource_cmds::MAX_BYTES as u64))?;
+    let bytes = crate::resource_cmds::read_resource_file("material.load", path, budget.remaining())?;
     cook_source(bytes, size, baked, budget, canceled, reservation)
 }
 
@@ -508,7 +504,6 @@ impl Session {
     /// Add a MaterialCraft material (`.mcmat` bytes, or a `.mcraft` package cooked first) as a
     /// fill layer at `place` (one undo step). Returns the new layer.
     pub fn add_linked_material_bytes_at(&mut self, bytes: &[u8], place: Place) -> Result<LayerId> {
-        check_source_size(bytes.len())?;
         let ts = self.ts();
         let size = self.doc.project.texture_set(ts)?.resolution;
         let reservation = CookReservation::for_cook().map_err(|error| EngineError::Other(error.to_string()))?;
@@ -537,7 +532,6 @@ impl Session {
 
     /// Install a background import in the texture set selected when it started.
     pub fn add_cooked_material_to_set(&mut self, m: &CookedMaterial, source: Arc<Vec<u8>>, source_ext: &str, ts: usize, place: Place) -> Result<LayerId> {
-        check_source_size(source.len())?;
         self.link_memory_budget().check(material_bytes(m).saturating_add(source.capacity() as u64))?;
         if m.maps.is_empty() {
             return Err(EngineError::Other(format!("{} has no maps TextureCraft can paint with", m.interface.name)));
@@ -582,6 +576,7 @@ impl Session {
             Ok((lid, names))
         })?;
         self.cache_decoded(names, &m.maps);
+
         Ok(id)
     }
 

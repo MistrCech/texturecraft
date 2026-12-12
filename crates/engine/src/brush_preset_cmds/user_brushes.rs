@@ -1,4 +1,4 @@
-use texturecraft_formats::export::sanitize_file_stem;
+use texturecraft_formats::export::sanitize_library_stem;
 use texturecraft_paint::presets::find_preset;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,7 +19,7 @@ fn same_name(first_name: &str, second_name: &str) -> bool {
 
 /// Two names with the same file stem would share a file.
 fn file_key(name: &str) -> String {
-    sanitize_file_stem(name.trim()).to_ascii_lowercase()
+    sanitize_library_stem(name.trim()).to_ascii_lowercase()
 }
 
 impl UserBrushes {
@@ -42,7 +42,7 @@ impl UserBrushes {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn file(&self, name: &str) -> Option<std::path::PathBuf> {
-        self.dir.as_ref().map(|directory| directory.join(format!("{}.{BRUSH_EXT}", sanitize_file_stem(name.trim()))))
+        self.dir.as_ref().map(|directory| directory.join(format!("{}.{BRUSH_EXT}", sanitize_library_stem(name.trim()))))
     }
 
     /// The file user preset `name` is mirrored to (None: no such preset, or the presets live in memory only)
@@ -103,8 +103,10 @@ impl UserBrushes {
         }
 
         if let Err(error) = texturecraft_formats::write_atomic(&path, &bytes) {
-            if let Some(old_path) = old_file.filter(|_| case_only) {
-                let _ = std::fs::rename(&path, old_path);
+            if let Some(old_path) = old_file.filter(|_| case_only)
+                && let Err(restore) = std::fs::rename(&path, old_path)
+            {
+                return Err(format!("cannot write {}: {error}; restoring {} failed: {restore}", path.display(), old_path.display()));
             }
 
             return Err(format!("cannot write {}: {error}", path.display()));
@@ -113,8 +115,10 @@ impl UserBrushes {
         if let Some(old_path) = old_file.filter(|_| !case_only)
             && let Err(error) = remove_file(old_path)
         {
-            let _ = remove_file(&path);
-            return Err(error);
+            return Err(match remove_file(&path) {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}; {cleanup}"),
+            });
         }
 
         Ok(Some(path))

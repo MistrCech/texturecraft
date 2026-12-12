@@ -1,8 +1,6 @@
 //! Settings and authored images for the GPU Tile Generator. Placement and random draws
 //! are constant per cell. The shader evaluates shapes and blends at each material texel.
 
-use crate::gpu_composite::{CompositeTiming, time_composite};
-use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use texturecraft_compose::{
@@ -13,16 +11,13 @@ use texturecraft_compose::{
 use texturecraft_core::{TileBlending, TileGenerator, TileShape};
 use texturecraft_texel::{TILE, TileImage};
 
+use crate::gpu_memory::upload_budget::UploadBudget;
+
 pub(crate) const TILE_GENERATOR_OPCODE: u32 = 80;
 const NO_IMAGE: u32 = u32::MAX;
 
 // Keep uploads banded even for an image that fills an entire atlas slice
 const IMAGE_ROWS: usize = 64;
-
-// Put a bound on packing overhead as well as authored pixels
-const MAX_ATLAS_BYTES: u64 = 256 << 20;
-const MAX_COLOR_ATLAS_BYTES: u64 = 1 << 30;
-const MAX_PENDING_UPLOAD_BYTES: u64 = 64 << 20;
 
 mod atlas_mips;
 mod image_region;
@@ -47,7 +42,7 @@ pub(crate) use tile_patterns::TilePatterns;
 #[derive(Clone, Copy)]
 pub(crate) enum ColorImage<'a> {
     Authored(&'a Arc<ImageRes>),
-    Cooked { key: &'a Arc<str>, name: &'a str, image: &'a TileImage, srgb: bool, levels: &'a [Mip] },
+    Cooked { key: &'a Arc<str>, name: &'a str, image: &'a TileImage, srgb: bool, levels: Option<&'a Arc<Vec<Mip>>> },
 }
 
 impl<'a> ColorImage<'a> {
@@ -67,26 +62,56 @@ impl<'a> ColorImage<'a> {
     }
 
     /// The image and the requested halved levels, each with its own encoding
-    fn parts(self, mips: AtlasMips) -> Vec<ColorPart<'a>> {
+    fn parts(self, mips: AtlasMips, budget: Option<&UploadBudget>) -> Result<Vec<ColorPart<'a>>, String> {
+        if let Some(budget) = budget {
+            budget.check()?;
+        }
         match self {
             Self::Authored(image) => std::iter::once((image.rgba.as_slice(), self.size()))
                 .chain(levels_of(image, mips))
-                .map(|(texels, size)| (PartTexels::Rgba(texels), size, RgbaEncoding::for_texels(texels)))
+                .map(|(texels, size)| Ok((PartTexels::Rgba(texels), size, RgbaEncoding::for_texels(texels, budget)?)))
                 .collect(),
             Self::Cooked { image, levels, .. } => {
                 let encoding = if image.comps() == 1 { RgbaEncoding::Gray16 } else { RgbaEncoding::Shorts };
                 let base = (PartTexels::Cooked(image), self.size(), encoding);
 
-                std::iter::once(base)
-                    .chain(levels.iter().map(|level| {
+                Ok(std::iter::once(base)
+                    .chain(levels.into_iter().flat_map(|levels| levels.iter()).map(|level| {
                         let (texels, encoding) = match level.pixels() {
                             MipPixels::Grey(texels) => (PartTexels::Gray(texels), RgbaEncoding::GrayFloat),
                             MipPixels::Rgba(texels) => (PartTexels::Rgba(texels), RgbaEncoding::Floats),
                         };
                         (texels, level.size(), encoding)
                     }))
-                    .collect()
+                    .collect())
             }
+        }
+    }
+
+    /// Retain the graph tiles and mip pixels while a background upload owns the sources.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn retain(self) -> OwnedColorImage {
+        match self {
+            Self::Authored(image) => OwnedColorImage::Authored(image.clone()),
+            Self::Cooked { key, name, image, srgb, levels } => {
+                OwnedColorImage::Cooked { key: key.clone(), name: name.to_owned(), image: image.clone(), srgb, levels: levels.cloned() }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum OwnedColorImage {
+    Authored(Arc<ImageRes>),
+    Cooked { key: Arc<str>, name: String, image: TileImage, srgb: bool, levels: Option<Arc<Vec<Mip>>> },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OwnedColorImage {
+    pub(crate) fn borrow(&self) -> ColorImage<'_> {
+        match self {
+            Self::Authored(image) => ColorImage::Authored(image),
+            Self::Cooked { key, name, image, srgb, levels } => ColorImage::Cooked { key, name, image, srgb: *srgb, levels: levels.as_ref() },
         }
     }
 }
@@ -200,7 +225,7 @@ fn levels_of(image: &ImageRes, mips: AtlasMips) -> Vec<(&[[f32; 4]], [u32; 2])> 
     chain.iter().map(|level| (level.rgba.as_slice(), [level.width.max(1), level.height.max(1)])).collect()
 }
 
-fn arrange_images(images: &[[u32; 2]], side_limit: u32, layer_limit: u32, backend: wgpu::Backend, budget: u64) -> Result<([u32; 3], Vec<ImageRegion>), String> {
+fn arrange_images(images: &[[u32; 2]], side_limit: u32, layer_limit: u32, backend: wgpu::Backend) -> Result<([u32; 3], Vec<ImageRegion>), String> {
     let mut order: Vec<_> = images.iter().enumerate().map(|(i, &[w, h])| (i, w, h)).collect();
     order.sort_by_key(|&(_, _, height)| std::cmp::Reverse(height));
     let widest = order.iter().map(|&(_, width, _)| width).max().unwrap_or(1);
@@ -246,13 +271,7 @@ fn arrange_images(images: &[[u32; 2]], side_limit: u32, layer_limit: u32, backen
             return Err("The authored image atlas exceeds the GPU array limit.".into());
         }
     }
-    let extent = [used_w, used_h, layers];
-    let bytes = extent.into_iter().map(u64::from).product::<u64>() * size_of::<u32>() as u64;
-    if bytes > budget {
-        return Err("The authored image atlas exceeds the GPU memory budget.".into());
-    }
-
-    Ok((extent, regions))
+    Ok(([used_w, used_h, layers], regions))
 }
 
 fn atlas_texture(device: &wgpu::Device, width: u32, height: u32, layers: u32) -> wgpu::Texture {
@@ -272,14 +291,16 @@ fn atlas_texture(device: &wgpu::Device, width: u32, height: u32, layers: u32) ->
 mod tests {
     use super::*;
 
+    /// Two 8K images fill two array slices; only the device's slice count refuses a third
     #[test]
-    fn image_atlas_counts_unoccupied_space_in_every_array_slice() {
+    fn image_atlas_holds_what_the_device_limits_allow() {
         let large = [8192; 2];
-        let small = [16; 2];
-        let (extent, _) = arrange_images(&[large], 8192, 16, wgpu::Backend::Vulkan, MAX_ATLAS_BYTES).unwrap();
-        assert_eq!(extent, [8192, 8192, 1]);
-        let error = arrange_images(&[large, small], 8192, 16, wgpu::Backend::Vulkan, MAX_ATLAS_BYTES).err();
-        assert!(error.is_some_and(|error| error.contains("memory budget")));
+
+        let (extent, _) = arrange_images(&[large, large], 8192, 2, wgpu::Backend::Vulkan).unwrap();
+        let error = arrange_images(&[large; 3], 8192, 2, wgpu::Backend::Vulkan).err();
+
+        assert_eq!(extent, [8192, 8192, 2]);
+        assert!(error.is_some_and(|error| error.contains("array limit")));
     }
 
     /// Without mips or raw planes the atlas words are exactly the old ones and the cache still
@@ -291,7 +312,7 @@ mod tests {
         let image = Arc::new(ImageRes::new(8, 4, (0..32).map(|i| [i as f32 / 31.0, 0.5, 0.25, 1.0]).collect(), true));
         let bytes = Arc::new(ImageRes::new(2, 2, vec![[1.0, 0.0, 0.0, 1.0]; 4], true));
         let plain = [(ColorImage::Authored(&image), AtlasMips::None), (ColorImage::Authored(&bytes), AtlasMips::None)];
-        let atlas = TileImageAtlas::new(&gpu.device, &gpu.queue, &[], &plain, &[], None).unwrap();
+        let atlas = TileImageAtlas::new((&gpu.device, &gpu.queue), &[], &plain, &[], None, None, false).unwrap();
         assert!(atlas.matches(&[], &plain, &[]));
         for (index, image) in [&image, &bytes].into_iter().enumerate() {
             let mut words = Vec::new();
@@ -304,29 +325,33 @@ mod tests {
 
         let with_mips = [(ColorImage::Authored(&image), AtlasMips::LinearColor), (ColorImage::Authored(&bytes), AtlasMips::None)];
         assert!(!atlas.matches(&[], &with_mips, &[]));
-        let plane = RawPlane { size: [3, 2], texels: Arc::new(vec![0.5, -1.0, f32::NEG_INFINITY, 2.0, 3.0, 4.0]) };
-        let atlas = TileImageAtlas::new(&gpu.device, &gpu.queue, &[], &with_mips, std::slice::from_ref(&plane), None).unwrap();
+        let plane = RawPlane { size: [3, 2], texels: Arc::new(vec![0.5, -1.0, f32::NEG_INFINITY, 2.0, 3.0, 4.0]), raster: None };
+        let atlas = TileImageAtlas::new((&gpu.device, &gpu.queue), &[], &with_mips, std::slice::from_ref(&plane), None, None, false).unwrap();
         assert!(atlas.matches(&[], &with_mips, std::slice::from_ref(&plane)));
         assert!(!atlas.matches(&[], &with_mips, &[RawPlane { texels: Arc::new(plane.texels.to_vec()), ..plane.clone() }]));
         let mut words = Vec::new();
         atlas.append_rgba(&mut words, 0, true);
+
         assert_ne!(words[2] & (1 << 9), 0);
         let levels = image.linear_mip_chain();
         let planes = atlas.color[0].planes.len();
+
         assert_eq!(words[3 + planes * 3] as usize, levels.len());
         let first_level = words[4 + planes * 3] as usize;
+
         assert_eq!(words[first_level..first_level + 2], [levels[0].width, levels[0].height]);
         let mut raw = Vec::new();
         atlas.append_raw(&mut raw, 0);
+
         assert_eq!(raw[..2], [3, 2]);
     }
 
     #[test]
     fn gl_image_atlas_uses_a_2d_array_target() {
         let image = [4; 2];
-        let (extent, _) = arrange_images(&[image], 4, 16, wgpu::Backend::Gl, MAX_ATLAS_BYTES).unwrap();
+        let (extent, _) = arrange_images(&[image], 4, 16, wgpu::Backend::Gl).unwrap();
         assert_eq!(extent, [4, 4, 2]);
-        let (extent, _) = arrange_images(&[image; 6], 4, 16, wgpu::Backend::Gl, MAX_ATLAS_BYTES).unwrap();
+        let (extent, _) = arrange_images(&[image; 6], 4, 16, wgpu::Backend::Gl).unwrap();
         assert_eq!(extent, [4, 4, 7]);
     }
 }

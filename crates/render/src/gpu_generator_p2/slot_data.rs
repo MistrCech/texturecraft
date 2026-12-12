@@ -1,7 +1,7 @@
+use crate::buffer_init::BufferInit as _;
 use std::sync::Arc;
 
 use texturecraft_compose::ImageRes;
-use wgpu::util::DeviceExt;
 
 use super::micro_request::MicroRequest;
 use super::micro_slot::MicroSlot;
@@ -47,7 +47,7 @@ impl SlotData {
         let [height_size, normal_size] = [slot_size(height_image), slot_size(normal_image)];
         let reads = if request.height.is_some() { READS_HEIGHT } else { 0 } | if request.normal.is_some() { READS_NORMAL } else { 0 };
         Ok(Self {
-            buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            buffer: device.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_micro_slots"),
                 contents: bytemuck::cast_slice(&words),
                 usage: wgpu::BufferUsages::STORAGE,

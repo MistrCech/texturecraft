@@ -142,12 +142,20 @@ pub fn configure(options: &mut NativeOptions, cli_gpu: Option<String>, cli_power
 
     if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
         create.power_preference = effective_power;
+
+        // Use the same GPU memory policy as headless rendering and baking
+        create.instance_descriptor.memory_budget_thresholds = texturecraft_ui_egui::gpu_memory::instance_thresholds();
         let device_descriptor = create.device_descriptor.clone();
         create.device_descriptor = Arc::new(move |adapter| {
             let mut descriptor = device_descriptor(adapter);
+            texturecraft_ui_egui::gpu_memory::configure_device_memory(adapter, &mut descriptor);
 
             // Request adapter limits so compositor bands fit the same budget as headless renders
             descriptor.required_limits = adapter.limits();
+
+            // Ask for app-managed pipeline caching only on adapters that expose it
+            descriptor.required_features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
+
             descriptor
         });
 
@@ -178,6 +186,7 @@ pub fn configure(options: &mut NativeOptions, cli_gpu: Option<String>, cli_power
             adapters.get(chosen_idx).cloned().ok_or_else(|| "selected adapter index out of range".to_string())
         }));
     }
+
     Ok(())
 }
 

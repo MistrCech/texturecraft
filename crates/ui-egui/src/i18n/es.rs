@@ -611,7 +611,7 @@ pub const TABLE: &[(&str, &str)] = &[
         "Los valores parciales de la máscara siguen la altura de la capa: las partes altas aparecen primero",
     ),
     ("Passthrough", "Paso directo"),
-    ("Paste as instance", "Pegar como instancia"),
+    ("Paste layer as instance", "Pegar como instancia"),
     ("Paste effect", "Pegar efecto"),
     ("Paste layer(s)", "Pegar capa(s)"),
     ("Path", "Trazado"),

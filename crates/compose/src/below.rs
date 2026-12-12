@@ -15,15 +15,12 @@ use texturecraft_core::{BakedMap, Channel, CompositeRules, EffectKind, Filter, G
 use texturecraft_geom::Mesh;
 use texturecraft_texel::TileImage;
 
+use crate::cache_budget::LedgerShare;
 use crate::eval::{Inputs, PaintTarget, lights_material};
 use crate::field_cache::SetFieldCache;
 use crate::held_fields::HeldFields;
 use crate::image_identity::ImageIdentity;
 use crate::store::{BakedMaps, ImageStore, PixelStore};
-
-/// Default byte budget of a [`BelowCache`], per nesting level it holds (see
-/// [`BelowCache::limit`]).
-pub const BELOW_BUDGET: usize = 256 << 20;
 
 /// See the module docs. One per texture set.
 #[derive(Debug)]
@@ -39,9 +36,11 @@ pub struct BelowCache {
     order: VecDeque<((u32, u32), u64)>,
     clock: u64,
     bytes: usize,
-    /// Byte budget per nesting level; the least recently used tiles are dropped beyond
-    /// [`BelowCache::limit`].
-    pub budget: usize,
+    /// A fixed byte limit; unset, the cache may grow by what the cache ledger can still take
+    /// ([`BelowCache::limit`]), and the least recently used tiles are dropped beyond it.
+    pub budget: Option<usize>,
+    /// The tiles' bytes counted in the cache ledger, which empties the cache when memory gets tight
+    ledger: LedgerShare,
     /// Nesting levels of the path to the hot layer (at least 1).
     levels: usize,
     /// Tiles of the whole pass a caller splits into several composites (0: each composite is a
@@ -55,6 +54,12 @@ pub struct BelowCache {
     /// the composites that follow, instead of filtering each small chunk's surroundings again.
     pub ahead: Vec<(u32, u32)>,
     pub(crate) held: Option<HeldFields>,
+    /// When the cache was last used before the composite in progress ([`CacheLedger::age`]):
+    /// caches nothing has read since then are room it may grow into. An evicted cache keeps the
+    /// age it had, so the caches that pushed it out keep their room; None until its first use.
+    ///
+    /// [`CacheLedger::age`]: crate::cache_budget::CacheLedger::age
+    colder_than: Option<u64>,
 }
 
 impl Default for BelowCache {
@@ -67,8 +72,10 @@ impl Default for BelowCache {
             tiles: HashMap::new(),
             order: VecDeque::new(),
             clock: 0,
+            colder_than: None,
             bytes: 0,
-            budget: BELOW_BUDGET,
+            budget: None,
+            ledger: LedgerShare::default(),
             levels: 1,
             pass: 0,
             fields: SetFieldCache::default(),
@@ -107,7 +114,7 @@ pub struct StackKey {
     roots: Vec<LayerId>,
     /// The layers drawn, without names and other display-only fields.
     layers: Vec<Layer>,
-    pixels: Vec<(LayerId, Option<Channel>, Shared)>,
+    pixels: BTreeMap<(LayerId, Option<Channel>), Shared>,
     baked: (u32, Vec<(BakedMap, usize)>),
     images: Vec<(String, ImageIdentity)>,
     /// The viewport environment, its rotation (bits) and its image when it is an imported one, where Baked Lighting Environment lights with them
@@ -144,15 +151,34 @@ impl StackKey {
         set.bake = Default::default();
 
         let effect_ids: BTreeSet<LayerId> = render_tree.iter().filter_map(|id| project.layers.get(id)).flat_map(effect_ids).collect();
-        let pixel_handles = render_tree
-            .iter()
-            .chain(&effect_ids)
-            .flat_map(|id| {
-                let layer_channels =
-                    Channel::ALL.into_iter().filter_map(move |channel| pixels.layer(*id, channel).map(|image| (*id, Some(channel), Shared(image.clone()))));
-                layer_channels.chain(pixels.masks.get(id).map(|image| (*id, None, Shared(image.clone()))))
-            })
-            .collect();
+        let owners = render_tree.union(&effect_ids).copied();
+        let mut pixel_handles = BTreeMap::new();
+        let subtree_channels = render_tree.len().saturating_add(effect_ids.len()).saturating_mul(Channel::ALL.len());
+
+        // Walking a hash table visits empty buckets too: scan only when it is smaller than the subtree's possible channels
+        if pixels.layers.capacity() < subtree_channels {
+            for (&(id, channel), image) in &pixels.layers {
+                if render_tree.contains(&id) || effect_ids.contains(&id) {
+                    pixel_handles.insert((id, Some(channel)), Shared(image.clone()));
+                }
+            }
+        } else if !pixels.layers.is_empty() {
+            for id in owners.clone() {
+                for channel in Channel::ALL {
+                    if let Some(image) = pixels.layer(id, channel) {
+                        pixel_handles.insert((id, Some(channel)), Shared(image.clone()));
+                    }
+                }
+            }
+        }
+
+        if !pixels.masks.is_empty() {
+            for id in owners {
+                if let Some(image) = pixels.masks.get(&id) {
+                    pixel_handles.insert((id, None), Shared(image.clone()));
+                }
+            }
+        }
 
         // Compare only referenced image origins. Looking up an origin does not decode its pixels.
         let mut image_identities = BTreeMap::new();
@@ -211,8 +237,7 @@ impl StackKey {
 
 impl StackKey {
     /// The tiles whose pixels differ between `self` and `other` when nothing but painted pixels
-    /// changed (same set, roots, layers, baked maps and images; the same images by id, channel
-    /// and size). None when anything else differs: the caller recomposites everything.
+    /// changed. A changed input on another grid or a different stack requires a full composite.
     pub fn changed_tiles(&self, other: &StackKey) -> Option<BTreeSet<(u32, u32)>> {
         self.changed_paint(other).map(|targets| targets.into_values().flatten().collect())
     }
@@ -230,47 +255,28 @@ impl StackKey {
             return None;
         }
 
-        if self.pixels.len() != other.pixels.len() {
-            return None;
-        }
-
         let size = self.set.size();
         let mut changed = BTreeMap::new();
-        for ((left_id, left_channel, left_image), (right_id, right_channel, right_image)) in self.pixels.iter().zip(&other.pixels) {
-            let (left_image, right_image) = (&left_image.0, &right_image.0);
-            let same_shape = left_id == right_id
-                && left_channel == right_channel
-                && left_image.width() == right_image.width()
-                && left_image.height() == right_image.height()
-                && left_image.comps() == right_image.comps();
-
-            if !same_shape {
-                return None;
-            }
-
-            if left_image.same_tiles(right_image) {
+        let previous = self.pixels.iter().map(|(key, image)| (key, image, other.pixels.get(key)));
+        let added = other.pixels.iter().filter(|(key, _)| !self.pixels.contains_key(*key)).map(|(key, image)| (key, image, None));
+        for (&(id, channel), Shared(image), other) in previous.chain(added) {
+            let other = other.map(|shared| &shared.0);
+            if other.is_some_and(|other| image.same_tiles(other)) {
                 continue;
             }
 
-            // Unchanged resampled instances do not constrain the grid of another target
-            if (left_image.width(), left_image.height()) != size {
+            // A changed resampled instance can affect tiles outside its source grid
+            if (image.width(), image.height()) != size || other.is_some_and(|other| (other.width(), other.height()) != size || image.comps() != other.comps()) {
                 return None;
             }
 
-            let target = if left_channel.is_some() { PaintTarget::Layer(*left_id) } else { PaintTarget::Mask(*left_id) };
-            for tile_y in 0..left_image.tiles_y() {
-                for tile_x in 0..left_image.tiles_x() {
-                    let equal = match (left_image.tile_handle(tile_x, tile_y), right_image.tile_handle(tile_x, tile_y)) {
-                        (None, None) => true,
-                        (Some(left_tile), Some(right_tile)) => Arc::ptr_eq(left_tile, right_tile),
-                        _ => false,
-                    };
-                    if !equal {
-                        changed.entry(target).or_insert_with(BTreeSet::new).insert((tile_x, tile_y));
-                    }
-                }
+            // Creating or removing the first stroke changes only its allocated tiles
+            let target = if channel.is_some() { PaintTarget::Layer(id) } else { PaintTarget::Mask(id) };
+            for tile in image.changed_tiles(other) {
+                changed.entry(target).or_insert_with(BTreeSet::new).insert(tile);
             }
         }
+
         Some(changed)
     }
 }
@@ -289,14 +295,7 @@ impl PartialEq for Shared {
         left_image.width() == right_image.width()
             && left_image.height() == right_image.height()
             && left_image.comps() == right_image.comps()
-            && (left_image.same_tiles(right_image)
-                || (0..left_image.tiles_y()).all(|tile_y| {
-                    (0..left_image.tiles_x()).all(|tile_x| match (left_image.tile_handle(tile_x, tile_y), right_image.tile_handle(tile_x, tile_y)) {
-                        (None, None) => true,
-                        (Some(left_tile), Some(right_tile)) => Arc::ptr_eq(left_tile, right_tile),
-                        _ => false,
-                    })
-                }))
+            && left_image.changed_tiles(Some(right_image)).next().is_none()
     }
 }
 
@@ -375,18 +374,32 @@ impl BelowCache {
     pub fn clear(&mut self) {
         let tiles = std::mem::take(&mut self.tiles);
 
+        // The bands' bytes stay counted in the ledger until they are freed
+        let empty = self.ledger.empty();
+        let share = std::mem::replace(&mut self.ledger, empty);
+
         // Native builds free cached bands off-thread to avoid a frame stall
         #[cfg(not(target_arch = "wasm32"))]
         if !tiles.is_empty() {
-            let _ = std::thread::Builder::new().name("texturecraft-free".into()).spawn(move || drop(tiles));
+            let _ = std::thread::Builder::new().name("texturecraft-free".into()).spawn(move || {
+                drop(tiles);
+                drop(share);
+            });
         }
         #[cfg(target_arch = "wasm32")]
-        drop(tiles);
+        drop((tiles, share));
 
         self.order.clear();
         self.bytes = 0;
         self.key = None;
         self.held = None;
+    }
+
+    /// Empty the cache when the cache ledger evicted it for memory; a cache in use does this itself
+    pub fn release_if_evicted(&mut self) {
+        if self.ledger.evicted() {
+            self.clear();
+        }
     }
 
     /// A parked material can reuse its bands later. Look-ahead fields belong to the old pass.
@@ -404,10 +417,21 @@ impl BelowCache {
         self.held.is_some()
     }
 
-    /// The byte limit: the budget for the top level and as much again for a hot layer nested in
-    /// folders (each tile then holds the stack at two or more levels).
+    /// The byte limit: the fixed budget (for the top level and as much again for a hot layer
+    /// nested in folders, whose tiles hold the stack at two or more levels), or what the cache
+    /// holds plus what the cache ledger can still take, the room of caches nothing has read since
+    /// this one was last used before this composite included (they are evicted as it grows).
     pub fn limit(&self) -> usize {
-        self.budget.saturating_mul(self.levels.clamp(1, 2))
+        match self.budget {
+            Some(budget) => budget.saturating_mul(self.levels.clamp(1, 2)),
+            None => self.bytes.saturating_add(self.ledger.ledger().headroom_beside(self.colder_than.unwrap_or_default())),
+        }
+    }
+
+    /// Count the cache in `ledger` instead of the app's (it starts empty)
+    pub fn count_in(&mut self, ledger: Arc<crate::cache_budget::CacheLedger>) {
+        self.clear();
+        self.ledger = LedgerShare::in_ledger(ledger);
     }
 
     pub fn len(&self) -> usize {
@@ -430,9 +454,11 @@ impl BelowCache {
     /// Mark tile `t` used now (it is evicted last).
     pub(crate) fn touch(&mut self, t: (u32, u32)) {
         let Some((stamp, _)) = self.tiles.get_mut(&t) else { return };
+        self.ledger.touch();
         self.clock += 1;
         *stamp = self.clock;
         self.order.push_back((t, self.clock));
+
         // Drop superseded uses once they outnumber the tiles
         if self.order.len() > 2 * self.tiles.len() + 64 {
             let tiles = &self.tiles;
@@ -441,14 +467,19 @@ impl BelowCache {
     }
 
     pub(crate) fn insert(&mut self, t: (u32, u32), mut bands: Vec<Band>) {
+        self.release_if_evicted();
         for b in &mut bands {
             b.shrink_to_fit();
         }
         let size: usize = bands.iter().map(band_bytes).sum();
-        if size > self.limit() {
+
+        // The limit counts the tiles held now: dropping some makes room within it
+        let limit = self.limit();
+        if size > limit {
             return;
         }
-        while self.bytes + size > self.limit() {
+
+        while self.bytes + size > limit {
             let Some((old, stamp)) = self.order.pop_front() else { break };
             if self.tiles.get(&old).is_some_and(|(s, _)| *s == stamp)
                 && let Some((_, d)) = self.tiles.remove(&old)
@@ -462,6 +493,7 @@ impl BelowCache {
         }
         self.order.push_back((t, self.clock));
         self.bytes += size;
+        self.ledger.set_bytes(self.bytes);
     }
 
     /// The path to the hot layer for `inp`: everything off the path is served from the cache.
@@ -469,6 +501,10 @@ impl BelowCache {
     /// to cache, or when the cached part could change (anchors read the stack, or it holds the
     /// live stroke, or effect layers start from it). Empties the cache when what the cached part reads changed.
     pub(crate) fn prepare(&mut self, inp: &Inputs) -> Option<Vec<Level>> {
+        self.release_if_evicted();
+        if self.ledger.entry().is_some() || self.colder_than.is_none() {
+            self.colder_than = Some(self.ledger.ledger().age(self.ledger.entry()));
+        }
         let hot = self.hot?;
         let project = inp.project;
         // The stack values it keeps carry no coverage, which the measured blend rules read: such a project (an
@@ -553,6 +589,7 @@ fn path(p: &Project, stack: &[LayerId], hot: LayerId) -> Option<Vec<Level>> {
         if at == hot || content.id == hot || !content.is_group() {
             return Some(levels);
         }
+
         list = content.children();
     }
     None
@@ -564,27 +601,33 @@ mod tests {
 
     #[test]
     fn insert_keeps_to_the_budget_dropping_the_least_recently_used() {
-        let mut c = BelowCache { budget: 3 * 16, ..BelowCache::default() };
+        let mut c = BelowCache { budget: Some(3 * 16), ..BelowCache::default() };
         let band = |n: usize| vec![vec![0.0; n]];
         for i in 0..5 {
             c.insert((i, 0), band(4));
         }
+
         assert_eq!(c.len(), 3);
         assert_eq!(c.bytes(), 48);
         assert_eq!(c.tile_bytes(), Some(16));
         assert!(c.tile((0, 0)).is_none() && c.tile((4, 0)).is_some());
-        // A used tile outlives newer ones; superseded uses stay bounded.
+
+        // A used tile outlives newer ones; superseded uses stay bounded
         for _ in 0..100 {
             c.touch((2, 0));
         }
+
         assert!(c.order.len() <= 2 * c.len() + 65);
         c.insert((5, 0), band(4));
         c.insert((6, 0), band(4));
+
         assert!(c.tile((2, 0)).is_some() && c.tile((3, 0)).is_none() && c.tile((4, 0)).is_none());
         assert_eq!(c.bytes(), 48);
         c.insert((9, 9), band(100));
+
         assert!(c.tile((9, 9)).is_none(), "bigger than the whole budget");
         c.set_hot(Some(LayerId(3)));
+
         assert!(c.is_empty() && c.bytes() == 0);
     }
 
@@ -606,11 +649,31 @@ mod tests {
     #[test]
     fn changed_tiles_lists_only_rewritten_tiles() {
         let (project, mut pixels, id) = painted();
+        let unpainted = key(&project, &pixels);
         pixels.layer_mut(id, Channel::BaseColor, (128, 128)).set(70, 5, &[9, 9, 9, 9]);
         let before = key(&project, &pixels);
         pixels.layer_mut(id, Channel::BaseColor, (128, 128)).set(70, 6, &[1, 1, 1, 1]);
         let after = key(&project, &pixels);
+        assert_eq!(unpainted.changed_tiles(&after), Some(BTreeSet::from([(1, 0)])));
+        assert_eq!(after.changed_tiles(&unpainted), Some(BTreeSet::from([(1, 0)])));
         assert_eq!(before.changed_tiles(&after), Some(BTreeSet::from([(1, 0)])));
+    }
+
+    #[test]
+    fn paint_on_another_set_keeps_the_first_sets_undo_tiles_local() {
+        let (mut project, mut pixels, id) = painted();
+        pixels.layer_mut(id, Channel::BaseColor, (128, 128)).set(70, 5, &[9; 4]);
+        let first = key(&project, &pixels);
+        project.texture_sets.push(TextureSet::new("Other", 1, 128));
+        let other = project.alloc_id();
+        project.insert_layer(1, Layer::new(other, "Paint", LayerKind::Paint, &Channel::ALL), None, false).unwrap();
+        for channel in Channel::ALL {
+            pixels.layer_mut(other, channel, (128, 128)).set(4, 4, &[7; 4][..channel.components() + 1]);
+        }
+
+        assert_eq!(first, key(&project, &pixels));
+        pixels.layer_mut(id, Channel::BaseColor, (128, 128)).set(70, 5, &[3; 4]);
+        assert_eq!(first.changed_tiles(&key(&project, &pixels)), Some(BTreeSet::from([(1, 0)])));
     }
 
     #[test]

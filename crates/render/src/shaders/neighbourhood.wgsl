@@ -169,11 +169,14 @@ fn add_box_sample(acc: BoxSum, texel: Texel, weight: f32) -> BoxSum {
 }
 
 // Reuse the row segment's initial sum as its window advances
-fn box_segment(line: u32, vertical: bool, start: u32, end: u32) {
+fn box_segment(line: u32, vertical: bool, first: u32, last: u32, chunk: vec2<u32>) {
+    let start = max(chunk.x, first);
+    let end = min(chunk.y, last);
+    if start >= end { return; }
     let radius = params.mode.x;
     let reciprocal = 1.0 / f32(radius * 2u + 1u);
     var acc = BoxSum(EMPTY, EMPTY, vec4(0), 0);
-    for (var index = start; index < min(start + radius + 1u, end); index++) {
+    for (var index = max(start - min(start, radius), first); index < min(start + radius + 1u, last); index++) {
         let point = vec2(index, line);
         acc = add_box_sample(acc, box_sample(select(point, point.yx, vertical)), 1.0);
     }
@@ -185,11 +188,11 @@ fn box_segment(line: u32, vertical: bool, start: u32, end: u32) {
         let coverage = select(0.0, round_fixed(vec4(max(acc.sum.coverage, 0.0) * reciprocal * FIX)).x / FIX, acc.covered > 0);
         write_at(params.buffers.z, select(point, point.yx, vertical), Texel(value, coverage));
         let next = index + radius + 1u;
-        if next < end {
+        if next < last {
             let added = vec2(next, line);
             acc = add_box_sample(acc, box_sample(select(added, added.yx, vertical)), 1.0);
         }
-        if index >= start + radius {
+        if index >= first + radius {
             let previous = vec2(index - radius, line);
             acc = add_box_sample(acc, box_sample(select(previous, previous.yx, vertical)), -1.0);
         }
@@ -198,24 +201,26 @@ fn box_segment(line: u32, vertical: bool, start: u32, end: u32) {
 
 // Compute sums separately for each nonwrapping copy
 @compute @workgroup_size(64)
-fn box_blur(@builtin(global_invocation_id) id: vec3<u32>) {
+fn box_blur(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
     let vertical = params.buffers.w != 0u;
     let size = select(params.rect.zw, params.rect.wz, vertical);
 
     // A dispatch split by lines (NeighbourhoodGpu::run under a work budget) starts at line stage.z
     let line = id.x + params.stage.z;
     if line >= size.y { return; }
+    let span = (size.x + groups.y - 1u) / groups.y;
+    let chunk = vec2(id.y * span, (id.y + 1u) * span);
     if stage_wraps() {
-        box_segment(line, vertical, 0u, size.x);
+        box_segment(line, vertical, 0u, size.x, chunk);
         return;
     }
 
     let length = i32(size.x);
     let first = u32(clamp(select(params.bounds.x, params.bounds.y, vertical), 0, length));
     let last = u32(clamp(select(params.bounds.z, params.bounds.w, vertical), 0, length));
-    box_segment(line, vertical, 0u, first);
-    box_segment(line, vertical, first, last);
-    box_segment(line, vertical, last, size.x);
+    box_segment(line, vertical, 0u, first, chunk);
+    box_segment(line, vertical, first, last, chunk);
+    box_segment(line, vertical, last, size.x, chunk);
 }
 
 fn filtered_box(original: vec4<f32>, blurred: vec4<f32>) -> vec4<f32> {
@@ -276,9 +281,12 @@ fn warp_offset(point: vec2<f32>, seed: u32, radius: f32) -> f32 {
     return clamp((height_noise(point, vec2(0.0), seed) - 0.5) * 3.0, -1.0, 1.0) * radius;
 }
 
+// Texels between two reads along a directional blur (eval.rs `TEXELS_PER_LINE_READ`)
+const LINE_READ_STRIDE: f32 = 2.0;
+
 fn gathered(point: vec2<f32>, original: vec4<f32>) -> vec4<f32> {
     let radius = f32(params.mode.x);
-    let n = i32(clamp(params.mode.x, 1u, 24u));
+    let n = max(i32(ceil(radius / LINE_READ_STRIDE)), 1);
     let step = radius / f32(n);
     let seed = params.mode.z;
 
@@ -288,8 +296,10 @@ fn gathered(point: vec2<f32>, original: vec4<f32>) -> vec4<f32> {
     var acc = EMPTY;
     switch params.mode.y {
         case 5u: {
+            // Each read takes the middle of the texels since the one before it (eval.rs gather)
+            let middle = max(step - 1.0, 0.0) / 2.0;
             for (var i = -n; i <= n; i++) {
-                acc = sample_field(acc, point + params.direction.xy * (f32(i) * step));
+                acc = sample_field(acc, point + params.direction.xy * (f32(i) * step - f32(sign(i)) * middle));
             }
         }
         case 6u: {
