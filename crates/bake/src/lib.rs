@@ -463,7 +463,28 @@ fn bake_rows(
         .collect();
     let samples = || samples_by_row.par_iter().flat_map_iter(|row| row.iter());
 
-    let transfers = match context.has_high() {
+    // Share occlusion results when the bent-normal ray settings match
+    let separate_bent_pass = context.bent.filter(|_| context.bent != context.ao);
+    let passes: Vec<tracing::Hemisphere> = [context.ao, separate_bent_pass, context.thickness].into_iter().flatten().collect();
+    // These maps consume the secondary rays and the low tangent frame; no CPU caller needs the high hit
+    let projected = if context.has_high()
+        && !passes.is_empty()
+        && !samples_by_row.iter().all(Vec::is_empty)
+        && maps.iter().all(|map| matches!(map, BakedMap::AmbientOcclusion | BakedMap::BentNormal | BakedMap::Thickness))
+        && let Some(projector) = scene.projected_hemispheres()
+    {
+        let inputs = samples()
+            .map(|sample| {
+                let (ray, _) = context.transfer_ray(&sample.surface, sample.bary);
+                tracing::ProjectedQuery::new(ray, context.query(None, &sample.surface, sample.seed))
+            })
+            .collect::<Vec<_>>();
+        Some(projector.trace_projected(&passes, &inputs, context.ignore_transfer_backface())?)
+    } else {
+        None
+    };
+
+    let transfers = match context.has_high() && projected.is_none() {
         true => {
             let (rays, frontal_distances): (Vec<tracing::Ray>, Vec<f32>) = samples().map(|sample| context.transfer_ray(&sample.surface, sample.bary)).unzip();
             let hits = scene.closest(1, &rays, context.ignore_transfer_backface())?;
@@ -486,7 +507,7 @@ fn bake_rows(
         false => Vec::new(),
     };
 
-    let queries: Vec<tracing::Query> = match context.ao.is_some() || context.bent.is_some() || context.thickness.is_some() {
+    let queries: Vec<tracing::Query> = match !passes.is_empty() && projected.is_none() {
         true => samples_by_row
             .par_iter()
             .zip(&row_offsets)
@@ -496,10 +517,11 @@ fn bake_rows(
         false => Vec::new(),
     };
 
-    // Share occlusion results when the bent-normal ray settings match
-    let separate_bent_pass = context.bent.filter(|_| context.bent != context.ao);
-    let passes: Vec<tracing::Hemisphere> = [context.ao, separate_bent_pass, context.thickness].into_iter().flatten().collect();
-    let mut results = scene.hemispheres(&passes, &queries)?.into_iter();
+    let mut results = match projected {
+        Some(results) => results,
+        None => scene.hemispheres(&passes, &queries)?,
+    }
+    .into_iter();
     let mut next = |enabled: bool| if enabled { results.next().unwrap_or_default() } else { Vec::new() };
     let (occlusion_results, separate_bent_results, thickness) =
         (next(context.ao.is_some()), next(separate_bent_pass.is_some()), next(context.thickness.is_some()));

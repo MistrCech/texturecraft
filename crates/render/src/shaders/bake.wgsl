@@ -31,10 +31,10 @@ struct Params {
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
-// Triangle rows: w words (part key, 0, 0), last row (0, 0, 0, original index).
+// Triangle rows: w words (part key, 0, 0), last row (high vertex indices, original triangle index).
 // Transfer: per ray (origin, tmax), (direction, part key or NONE).
 // Hemisphere: per query (pos, rotation u), (normal, rotation v), (geometric normal, part key), (BVH root, 0, 0, 0).
-@group(0) @binding(3) var<storage, read> items: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read_write> items: array<vec4<u32>>;
 // Transfer: (t, u, v, original triangle or NONE); hemisphere: (value, bent normal).
 @group(0) @binding(4) var<storage, read_write> results: array<vec4<u32>>;
 
@@ -72,6 +72,54 @@ fn transfer_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     results[P.out + k] = out;
 }
 
+// A projected item holds a transfer ray and a low-surface query. Replace it in place with
+// a query in the same slot. A separate dispatch consumes those queries after this one.
+@group(1) @binding(0) var<storage, read> high_normals: array<f32>;
+const PROJECTED: u32 = 16u;
+
+fn high_normal(vertex: u32) -> vec3<f32> {
+    let i = vertex * 3u;
+    return vec3<f32>(high_normals[i], high_normals[i + 1u], high_normals[i + 2u]);
+}
+
+fn unit_or(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let inv = inverseSqrt(dot(v, v));
+    return select(fallback, v * inv, inv > 0.0 && inv <= 3.4028234e38);
+}
+
+@compute @workgroup_size(64)
+fn project_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.count) { return; }
+    let base = gid.x * 5u;
+    let a = items[base];
+    let b = items[base + 1u];
+    var position = items[base + 2u];
+    var normal = items[base + 3u];
+    var geo = items[base + 4u];
+    var root = P.out; // low-poly BVH for a missed transfer
+    want_key = b.w;
+    skip_back = (P.flags & IGNORE_BACKFACE) != 0u;
+    backface_by_name = false;
+    let hit = traverse_from(P.root, bitcast<vec3<f32>>(a.xyz), bitcast<vec3<f32>>(b.xyz), bitcast<f32>(a.w), false);
+    if (hit.idx != NONE) {
+        let corners = tris[hit.idx * 4u + 3u];
+        let w = 1.0 - hit.u - hit.v;
+        let p0 = tri_p(hit.idx, 0u);
+        let p1 = tri_p(hit.idx, 1u);
+        let p2 = tri_p(hit.idx, 2u);
+        let n = unit_or(high_normal(corners.x) * w + high_normal(corners.y) * hit.u + high_normal(corners.z) * hit.v, vec3<f32>(0.0, 1.0, 0.0));
+        let g = unit_or(cross(p1 - p0, p2 - p0), n);
+        position = vec4<u32>(bitcast<vec3<u32>>(p0 * w + p1 * hit.u + p2 * hit.v), position.w);
+        normal = vec4<u32>(bitcast<vec3<u32>>(n), normal.w);
+        geo = vec4<u32>(bitcast<vec3<u32>>(select(g, -g, dot(g, n) < 0.0)), tris[hit.idx * 4u].w);
+        root = P.root;
+    }
+    items[base] = position;
+    items[base + 1u] = normal;
+    items[base + 2u] = geo;
+    items[base + 3u] = vec4<u32>(root, 0u, 0u, 0u);
+}
+
 // Per thread: (sum, bent normal) and ray count, reduced per query.
 var<workgroup> red: array<vec4<f32>, WORKGROUP>;
 var<workgroup> red_n: array<u32, WORKGROUP>;
@@ -82,10 +130,11 @@ fn hemisphere_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
     let item = wg.x * (WORKGROUP / P.lanes) + li / P.lanes;
     let valid = item < P.count;
     let k = P.offset + min(item, max(P.count, 1u) - 1u);
-    let r0 = items[k * 4u];
-    let r1 = items[k * 4u + 1u];
-    let r2 = items[k * 4u + 2u];
-    let root = items[k * 4u + 3u].x;
+    let base = k * select(4u, 5u, (P.flags & PROJECTED) != 0u);
+    let r0 = items[base];
+    let r1 = items[base + 1u];
+    let r2 = items[base + 2u];
+    let root = items[base + 3u].x;
     let nrm = bitcast<vec3<f32>>(r1.xyz);
     let rot = vec2<f32>(bitcast<f32>(r0.w), bitcast<f32>(r1.w));
     let occlusion = P.kind == 0u;

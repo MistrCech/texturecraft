@@ -1,10 +1,11 @@
 use super::{BakeDevice, BatchBuffers, DispatchPass, Params, WORKGROUP, err};
+use crate::gpu_memory::StagingBudget;
 use crate::gpu_trace::scoped;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use texturecraft_bake::{
     BakeError,
-    tracing::{Hemisphere, Query, Ray, RayKind, RayScene},
+    tracing::{Hemisphere, ProjectedHemispheres, ProjectedQuery, Query, Ray, RayKind, RayScene},
 };
 use texturecraft_core::{AmbientOcclusionAttenuation, BackfaceMode};
 use texturecraft_geom::{Hit, glam::Vec3};
@@ -18,6 +19,7 @@ const UNIFORM: u32 = 1;
 const IGNORE_BACKFACE: u32 = 2;
 const SAME_KEY: u32 = 4;
 const GROUND_PLANE: u32 = 8;
+const PROJECTED: u32 = 16;
 
 /// The meshes of one bake on the GPU: every BVH in one node and one triangle buffer.
 pub(super) struct GpuScene<'g> {
@@ -27,6 +29,8 @@ pub(super) struct GpuScene<'g> {
     pub(super) tris: wgpu::Buffer,
     /// Root node of each mesh.
     pub(super) roots: Vec<u32>,
+    pub(super) high_normals: Option<&'g [Vec3]>,
+    pub(super) normals_bind: Option<wgpu::BindGroup>,
     /// Batch buffers, grown as needed and reused across batches.
     pub(super) buffers: Option<BatchBuffers>,
 }
@@ -96,6 +100,7 @@ impl GpuScene<'_> {
         items: &[u8],
         item_count: usize,
         passes: &[DispatchPass],
+        projection: Option<(Params, &wgpu::ComputePipeline, &wgpu::BindGroup)>,
         read: impl FnOnce(&[[u32; 4]]),
     ) -> Result<(), BakeError> {
         let gpu = self.gpu;
@@ -112,6 +117,13 @@ impl GpuScene<'_> {
             }
         }
 
+        let projection_offset = blocks.len() as u32;
+        if let Some((params, _, _)) = projection {
+            let block = Params { count: item_count as u32, ..params };
+            blocks.extend_from_slice(bytemuck::bytes_of(&block));
+            blocks.resize(blocks.len().next_multiple_of(gpu.stride), 0);
+        }
+
         let (in_bytes, out_bytes) = (items.len() as u64, (item_count * passes.len()) as u64 * size_of::<[u32; 4]>() as u64);
         if in_bytes.max(out_bytes) > gpu.max_buffer() {
             return Err(err("a batch exceeds this GPU's buffer limit"));
@@ -123,6 +135,13 @@ impl GpuScene<'_> {
             gpu.queue.write_buffer(&buffers.items, 0, items);
             gpu.queue.write_buffer(&buffers.params, 0, &blocks);
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_bake") });
+            if let Some((_, project, normals)) = projection {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tc_bake_project"), timestamp_writes: None });
+                pass.set_pipeline(project);
+                pass.set_bind_group(0, &buffers.bind, &[projection_offset]);
+                pass.set_bind_group(1, normals, &[]);
+                pass.dispatch_workgroups((item_count as u32).div_ceil(WORKGROUP), 1, 1);
+            }
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tc_bake"), timestamp_writes: None });
                 pass.set_pipeline(pipeline);
@@ -157,6 +176,32 @@ fn row(v: Vec3, w: u32) -> [u32; 4] {
 }
 
 impl RayScene for GpuScene<'_> {
+    fn projected_hemispheres(&mut self) -> Option<&mut dyn ProjectedHemispheres> {
+        if self.normals_bind.is_none() {
+            let gpu = self.gpu;
+            let normals = self.high_normals.take()?;
+            if normals.is_empty() || std::mem::size_of_val(normals) as u64 > gpu.max_buffer() {
+                return None;
+            }
+            let (layout, _) = gpu.projection()?;
+            let buffer = StagingBudget::default()
+                .upload_mesh(&gpu.device, &gpu.queue, "GPU baking: high normals", |staging| {
+                    staging.upload_buffer(&gpu.device, &gpu.queue, "tc_bake_high_normals", bytemuck::cast_slice(normals), wgpu::BufferUsages::STORAGE)
+                })
+                .ok()?;
+            self.normals_bind = scoped(&gpu.device, "GPU baking: high normals binding", || {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tc_bake_high_normals"),
+                    layout,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+                })
+            })
+            .ok();
+        }
+        self.normals_bind.as_ref()?;
+        Some(self)
+    }
+
     fn closest(&mut self, mesh: usize, rays: &[Ray], ignore_backface: bool) -> Result<Vec<Option<Hit>>, BakeError> {
         let pass = DispatchPass {
             params: Params { root: self.root(mesh)?, flags: u32::from(ignore_backface) * IGNORE_BACKFACE, ..Params::default() },
@@ -170,7 +215,7 @@ impl RayScene for GpuScene<'_> {
         hits.resize(rays.len(), None);
         for (rays, destination) in rays.chunks(batch).zip(hits.chunks_mut(batch)) {
             self.check_cancelled()?;
-            self.run(&gpu.transfer, bytemuck::cast_slice(rays), rays.len(), std::slice::from_ref(&pass), |out| {
+            self.run(&gpu.transfer, bytemuck::cast_slice(rays), rays.len(), std::slice::from_ref(&pass), None, |out| {
                 destination.par_iter_mut().zip(out).for_each(|(hit, &[t, u, v, tri])| {
                     *hit = (tri != NONE).then(|| Hit { t: f32::from_bits(t), tri, u: f32::from_bits(u), v: f32::from_bits(v) });
                 });
@@ -186,41 +231,7 @@ impl RayScene for GpuScene<'_> {
             return Ok(results);
         }
 
-        let passes: Vec<DispatchPass> = passes
-            .iter()
-            .map(|h| {
-                // Each sample occupies a power-of-two lane group
-                let lanes = h.rays.clamp(1, WORKGROUP).next_power_of_two();
-                let flags = [(h.uniform, UNIFORM), (h.ground_height.is_some(), GROUND_PLANE), (h.same_key, SAME_KEY)]
-                    .iter()
-                    .filter(|(on, _)| *on)
-                    .fold(0, |f, (_, b)| f | b);
-                let params = Params {
-                    kind: u32::from(h.kind == RayKind::Thickness),
-                    rays: h.rays,
-                    dmax: h.dmax,
-                    min_distance: h.min_distance,
-                    attenuation: match h.attenuation {
-                        AmbientOcclusionAttenuation::None => 0,
-                        AmbientOcclusionAttenuation::Linear => 1,
-                        AmbientOcclusionAttenuation::Smooth => 2,
-                    },
-                    ground_height: h.ground_height.unwrap_or(0.0),
-                    backface_mode: match h.ignore_backface {
-                        BackfaceMode::Never => 0,
-                        BackfaceMode::Always => 1,
-                        BackfaceMode::ByMeshName => 2,
-                    },
-                    eps: h.eps,
-                    cos_max: h.cos_max,
-                    sin_max: h.sin_max,
-                    flags,
-                    lanes,
-                    ..Params::default()
-                };
-                DispatchPass { params, items_per_dispatch: RAYS_PER_DISPATCH / h.rays.max(1) as usize, items_per_group: (WORKGROUP / lanes) as usize }
-            })
-            .collect();
+        let passes = hemisphere_passes(passes);
         let gpu = self.gpu;
         let batch = self.batch_items(size_of::<[[u32; 4]; 4]>(), passes.len())?;
         for output in &mut results {
@@ -236,7 +247,7 @@ impl RayScene for GpuScene<'_> {
                 *item = [row(q.pos, q.rot[0].to_bits()), row(q.nrm, q.rot[1].to_bits()), row(q.geo, q.key), [root, 0, 0, 0]];
                 Ok::<_, BakeError>(())
             })?;
-            self.run(&gpu.hemisphere, bytemuck::cast_slice(input), chunk.len(), &passes, |out| {
+            self.run(&gpu.hemisphere, bytemuck::cast_slice(input), chunk.len(), &passes, None, |out| {
                 for (output, rows) in results.iter_mut().zip(out.chunks_exact(chunk.len())) {
                     output.extend_from_slice(bytemuck::cast_slice(rows));
                 }
@@ -245,4 +256,71 @@ impl RayScene for GpuScene<'_> {
 
         Ok(results)
     }
+}
+
+impl ProjectedHemispheres for GpuScene<'_> {
+    fn trace_projected(&mut self, passes: &[Hemisphere], queries: &[ProjectedQuery], ignore_backface: bool) -> Result<Vec<Vec<[f32; 4]>>, BakeError> {
+        let gpu = self.gpu;
+        let (_, pipeline) = gpu.projection().ok_or_else(|| err("no projection pipeline"))?;
+        let normals = self.normals_bind.clone().ok_or_else(|| err("no high-poly normals"))?;
+        let projection = Params { root: self.root(1)?, out: self.root(0)?, flags: u32::from(ignore_backface) * IGNORE_BACKFACE, ..Params::default() };
+        let mut passes = hemisphere_passes(passes);
+        let mut results = vec![Vec::new(); passes.len()];
+        if passes.is_empty() {
+            return Ok(results);
+        }
+        for (pass, output) in passes.iter_mut().zip(&mut results) {
+            pass.params.flags |= PROJECTED;
+            output.try_reserve_exact(queries.len()).map_err(err)?;
+        }
+        let max_projected = gpu.device.limits().max_compute_workgroups_per_dimension as usize * WORKGROUP as usize;
+        let batch = self.batch_items(size_of::<ProjectedQuery>(), passes.len())?.min(max_projected);
+        for chunk in queries.chunks(batch) {
+            self.check_cancelled()?;
+            self.run(&gpu.hemisphere, bytemuck::cast_slice(chunk), chunk.len(), &passes, Some((projection, pipeline, &normals)), |out| {
+                for (output, rows) in results.iter_mut().zip(out.chunks_exact(chunk.len())) {
+                    output.extend_from_slice(bytemuck::cast_slice(rows));
+                }
+            })?;
+        }
+        Ok(results)
+    }
+}
+
+fn hemisphere_passes(passes: &[Hemisphere]) -> Vec<DispatchPass> {
+    passes
+        .iter()
+        .map(|h| {
+            // Each sample occupies a power-of-two lane group
+            let lanes = h.rays.clamp(1, WORKGROUP).next_power_of_two();
+            let flags = [(h.uniform, UNIFORM), (h.ground_height.is_some(), GROUND_PLANE), (h.same_key, SAME_KEY)]
+                .iter()
+                .filter(|(on, _)| *on)
+                .fold(0, |f, (_, b)| f | b);
+            let params = Params {
+                kind: u32::from(h.kind == RayKind::Thickness),
+                rays: h.rays,
+                dmax: h.dmax,
+                min_distance: h.min_distance,
+                attenuation: match h.attenuation {
+                    AmbientOcclusionAttenuation::None => 0,
+                    AmbientOcclusionAttenuation::Linear => 1,
+                    AmbientOcclusionAttenuation::Smooth => 2,
+                },
+                ground_height: h.ground_height.unwrap_or(0.0),
+                backface_mode: match h.ignore_backface {
+                    BackfaceMode::Never => 0,
+                    BackfaceMode::Always => 1,
+                    BackfaceMode::ByMeshName => 2,
+                },
+                eps: h.eps,
+                cos_max: h.cos_max,
+                sin_max: h.sin_max,
+                flags,
+                lanes,
+                ..Params::default()
+            };
+            DispatchPass { params, items_per_dispatch: RAYS_PER_DISPATCH / h.rays.max(1) as usize, items_per_group: (WORKGROUP / lanes) as usize }
+        })
+        .collect()
 }

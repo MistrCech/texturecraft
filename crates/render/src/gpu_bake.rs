@@ -193,6 +193,57 @@ mod tests {
     }
 
     #[test]
+    fn projected_queries_use_smooth_high_hits_and_the_low_surface_on_a_miss() {
+        use texturecraft_bake::tracing::{ProjectedQuery, Ray};
+        use texturecraft_geom::{glam::Vec3, surface_at};
+
+        let _turn = crate::headless::TestGpuTurn::take();
+        let Some(gpu) = gpu() else { return };
+        if gpu.gpu().unwrap().device.limits().max_storage_buffers_per_shader_stage < super::RAY_STORAGE_BUFFERS + 1 {
+            return;
+        }
+        let low = primitives::plane(2.0, 1);
+        let mut high = low.clone();
+        for (n, p) in high.normals.iter_mut().zip(&high.positions) {
+            *n = Vec3::new(p.x, 1.0, p.z).normalize();
+        }
+        let bvh = Bvh::new(&low);
+        let keys = vec![7; high.triangle_count()];
+        let meshes =
+            [TraceMesh { mesh: &low, bvh: &bvh, keys: &[], backface_culling: &[] }, TraceMesh { mesh: &high, bvh: &bvh, keys: &keys, backface_culling: &[] }];
+        let fallback = Query { pos: Vec3::new(0.0, 0.125, 0.0), nrm: Vec3::Y, geo: Vec3::Y, rot: [0.3, 0.6], key: 9, mesh: 0 };
+        let ray = Ray { origin: Vec3::new(0.6, 0.5, 0.2), direction: Vec3::NEG_Y, max_distance: 1.0, key: 7 };
+        let rays = [ray, Ray { key: 9, ..ray }];
+        let mut oracle = CpuTracer.scene(&meshes).unwrap();
+        let hits = oracle.closest(1, &rays, false).unwrap();
+        let hit = hits[0].unwrap();
+        assert!(hits[1].is_none());
+        let surface = surface_at(&high, hit.tri, hit.u, hit.v).unwrap();
+        let geo = if surface.geo_nrm.dot(surface.nrm) < 0.0 { -surface.geo_nrm } else { surface.geo_nrm };
+        let projected = Query { pos: surface.pos, nrm: surface.nrm, geo, key: 7, mesh: 1, ..fallback };
+        let mut passes = hemisphere_passes();
+        for pass in &mut passes {
+            pass.rays = 8;
+            pass.same_key = true;
+        }
+        let expected = oracle.hemispheres(&passes, &[projected, fallback]).unwrap();
+        assert_ne!(expected[0][0], expected[0][1]);
+
+        let mut scene = gpu.scene(&meshes).unwrap();
+        let inputs = rays.map(|r| ProjectedQuery::new(r, fallback));
+        let actual = scene.projected_hemispheres().unwrap().trace_projected(&passes, &inputs, false).unwrap();
+        for (pass, reference) in actual.iter().zip(&expected) {
+            for (row, want) in pass.iter().zip(reference) {
+                for (value, wanted) in row.iter().zip(want) {
+                    assert!((value - wanted).abs() < 1e-4, "{value} != {wanted}");
+                }
+            }
+        }
+        assert_eq!(actual.len(), passes.len());
+        assert!(actual.iter().all(|pass| pass.len() == rays.len()));
+    }
+
+    #[test]
     fn gpu_respects_secondary_ray_filters_and_ground_plane() {
         let _turn = crate::headless::TestGpuTurn::take();
         let Some(gpu) = gpu() else { return };
