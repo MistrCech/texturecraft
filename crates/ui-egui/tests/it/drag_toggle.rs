@@ -180,6 +180,19 @@ fn a_new_sweep_starts_from_the_previous_frames_clicked_eye_value() {
 }
 
 #[test]
+fn batched_eye_clicks_allow_release_within_click_slop_outside_the_widget() {
+    let mut harness = bake_sets();
+    let [first, middle, _] = eyes(&harness);
+    let rect = harness.get_all_by_label("Show or hide the texture set").find(|node| node.rect().contains(first)).unwrap().rect();
+    let inside = egui::pos2(rect.right() - 1.0, first.y);
+    let outside = egui::pos2(rect.right() + 1.0, first.y);
+
+    batch(&mut harness, [button(inside, true), button(outside, false), button(middle, true), button(middle, false)]);
+
+    assert_eq!(visibility(&harness), [false, true, true]);
+}
+
+#[test]
 fn two_sweeps_in_one_frame_use_the_value_left_by_the_first_sweep() {
     let mut harness = bake_sets();
     let [first, middle, last] = eyes(&harness);

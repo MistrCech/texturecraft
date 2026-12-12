@@ -136,35 +136,15 @@ impl Toggles {
             (events, i.time, i.pointer.primary_down())
         });
         let options = ctx.options(|o| o.input_options);
-        let mut released = false;
-        let compound = events.iter().any(|event| match event {
-            Event::PointerButton { button: PointerButton::Primary, pressed, .. } if *pressed => released,
-            Event::PointerButton { button: PointerButton::Primary, .. } => {
-                released = true;
-                false
-            }
-            _ => false,
-        });
-
-        let single_held_press = held && !released;
+        let release = events.iter().position(|event| matches!(event, Event::PointerButton { pressed: false, .. }));
+        let compound = release.is_some_and(|index| events[index + 1..].iter().any(|event| matches!(event, Event::PointerButton { pressed: true, .. })));
+        if !held && release.is_none() {
+            self.gesture = None;
+        }
         for event in events {
             match event {
                 Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } => {
-                    let layer = ctx.layer_id_at(pos);
-                    self.gesture = self
-                        .controls
-                        .iter()
-                        .rev()
-                        .find(|c| {
-                            Some(c.layer) == layer
-                                && c.click.contains(pos)
-                                && (!single_held_press || ctx.read_response(c.id).is_some_and(|r| r.is_pointer_button_down_on()))
-                        })
-                        .map(|source| {
-                            let mut source = *source;
-                            source.on = self.values.get(&source.id).copied().unwrap_or(source.on);
-                            Gesture { source, origin: pos, last: Some(pos), time, dragging: false }
-                        });
+                    self.gesture = self.source_at(ctx, pos).map(|source| Gesture { source, origin: pos, last: Some(pos), time, dragging: false });
                 }
                 Event::PointerMoved(pos) | Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
                     if let Some(gesture) = &mut self.gesture {
@@ -175,8 +155,6 @@ impl Toggles {
                         && compound
                         && !gesture.dragging
                         && time - gesture.time <= options.max_click_duration
-                        && gesture.source.click.contains(pos)
-                        && ctx.layer_id_at(pos) == Some(gesture.source.layer)
                     {
                         // A compound batch can contain more clicks than egui's single clicked widget
                         self.values.insert(gesture.source.id, !gesture.source.on);
@@ -192,22 +170,31 @@ impl Toggles {
         }
         self.controls.clear();
     }
+
+    fn source_at(&self, ctx: &Context, pos: Pos2) -> Option<Control> {
+        let (_, clicked, _) = ctx.widgets_at(ctx.viewport_id(), pos)?;
+        let id = clicked?;
+        let layer = ctx.layer_id_at(pos)?;
+        let source = self.controls.iter().find(|c| c.id == id && c.layer == layer && c.click.contains(pos))?;
+        Some(Control { on: self.values.get(&id).copied().unwrap_or(source.on), ..*source })
+    }
 }
 
 impl Gesture {
     fn move_to(&mut self, ctx: &Context, pos: Pos2, max_click_dist: f32, controls: &[Control], values: &mut IdMap<bool>) {
-        let mut from = self.last.replace(pos).unwrap_or(pos);
+        let mut from = self.last.replace(pos);
         if !self.dragging {
             if self.origin.distance(pos) <= max_click_dist {
                 return;
             }
             self.dragging = true;
-            from = self.origin;
+            from = from.map(|_| self.origin);
             values.insert(self.source.id, !self.source.on);
         }
-        if from == pos {
+        if from == Some(pos) {
             return;
         }
+        let from = from.unwrap_or(pos);
         for control in controls {
             if control.kind == self.source.kind
                 && control.layer == self.source.layer
