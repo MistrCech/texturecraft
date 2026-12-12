@@ -44,6 +44,16 @@ fn bake_checks(harness: &Harness<'_, TextureCraftApp>) -> [Pos2; 3] {
     })
 }
 
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+}
+
+fn batch(harness: &mut Harness<'_, TextureCraftApp>, events: impl IntoIterator<Item = Event>) {
+    // Harness::event schedules a separate frame per event; raw input delivers one backend batch
+    harness.input_mut().events.extend(events);
+    harness.step();
+}
+
 fn start(harness: &mut Harness<'_, TextureCraftApp>, at: Pos2) {
     harness.hover_at(at);
     harness.run_steps(1);
@@ -134,14 +144,52 @@ fn a_press_in_the_same_frame_as_release_uses_the_completed_eye_state() {
     harness.state_mut().session.doc.project.texture_sets[1].visible = true;
 
     start(&mut harness, first);
-    harness.hover_at(middle);
-    harness.event(Event::PointerButton { pos: middle, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-    harness.event(Event::PointerButton { pos: middle, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-    harness.run_steps(1);
+    batch(&mut harness, [Event::PointerMoved(middle), button(middle, false), button(middle, true)]);
     assert_eq!(visibility(&harness), [false, false, true], "the first sweep reached the new gesture's source");
 
     harness.hover_at(last);
     release(&mut harness, last);
+
+    assert_eq!(visibility(&harness), [false, true, true]);
+}
+
+#[test]
+fn a_click_after_a_sweep_in_one_frame_toggles_the_resulting_visibility() {
+    let mut harness = bake_sets();
+    let [first, middle, _] = eyes(&harness);
+    harness.state_mut().session.doc.project.texture_sets[1].visible = true;
+
+    start(&mut harness, first);
+    batch(&mut harness, [Event::PointerMoved(middle), button(middle, false), button(middle, true), button(middle, false)]);
+
+    assert_eq!(visibility(&harness), [false, true, true]);
+}
+
+#[test]
+fn a_new_sweep_starts_from_the_previous_frames_clicked_eye_value() {
+    let mut harness = bake_sets();
+    let [first, middle, _] = eyes(&harness);
+    start(&mut harness, first);
+    batch(&mut harness, [button(first, false)]);
+    assert_eq!(visibility(&harness), [false, false, true]);
+
+    batch(&mut harness, [button(first, true)]);
+    batch(&mut harness, [Event::PointerMoved(middle), button(middle, false)]);
+
+    assert_eq!(visibility(&harness), [true, true, true]);
+}
+
+#[test]
+fn two_sweeps_in_one_frame_use_the_value_left_by_the_first_sweep() {
+    let mut harness = bake_sets();
+    let [first, middle, last] = eyes(&harness);
+    harness.state_mut().session.doc.project.texture_sets[1].visible = true;
+    harness.step();
+
+    batch(
+        &mut harness,
+        [button(first, true), Event::PointerMoved(middle), button(middle, false), button(middle, true), Event::PointerMoved(last), button(last, false)],
+    );
 
     assert_eq!(visibility(&harness), [false, true, true]);
 }

@@ -105,11 +105,16 @@ pub(super) fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
             ui.label(tr("Symmetry color display"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| color_swatch(ui, "symmetry_color", &mut display.color, COLOR_SWATCH_WIDTH));
         });
+        // Each checkbox occupies one automatic widget ID, even when its row is hidden
         if show_plane_setting {
             checkbox(ui, &mut display.show_plane, tr("Show plane"));
+        } else {
+            ui.skip_ahead_auto_ids(1);
         }
         if show_radial_settings {
             checkbox(ui, &mut display.show_axis, tr("Show axis"));
+        } else {
+            ui.skip_ahead_auto_ids(1);
         }
         checkbox(ui, &mut display.show_intersection, tr("Show intersection"));
         checkbox(ui, &mut display.show_cursor, tr("Show cursor"));

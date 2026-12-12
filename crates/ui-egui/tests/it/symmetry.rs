@@ -2,7 +2,7 @@
 
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::{Queryable, by};
+use egui_kittest::kittest::{NodeT, Queryable, by};
 use serde_json::{Value, json};
 use texturecraft_engine::Tool;
 use texturecraft_engine::geom::glam::Vec3;
@@ -145,6 +145,30 @@ fn the_toolbar_popup_and_manipulator_change_the_brush_symmetry() {
     let settings = brush(&mut harness);
     assert_eq!(settings["symmetryOn"], json!(false), "the toggle turns it off");
     assert_eq!(settings["symmetry"], json!([false, true, false]), "and keeps the settings");
+}
+
+#[test]
+fn hiding_the_plane_during_a_sweep_keeps_the_intersection_checkbox() {
+    let mut harness = app_harness();
+    harness.get_by_label("Symmetry settings").click();
+    harness.run_steps(2);
+    if !harness.state().session.tool.brush.symmetry.x {
+        harness.get_by_role_and_label(egui::accesskit::Role::CheckBox, "X").click();
+        harness.run_steps(2);
+    }
+    harness.state_mut().ui.symmetry.show_plane = true;
+    harness.state_mut().ui.symmetry.show_intersection = true;
+    harness.run_steps(1);
+    let plane = harness.get_by_label("Show plane").rect().center();
+    let x = harness.get_by_role_and_label(egui::accesskit::Role::CheckBox, "X").rect().center();
+    let intersection_id = harness.get_by_label("Show intersection").accesskit_node().id();
+
+    hold_drag(&mut harness, plane, x);
+    harness.run_steps(2);
+
+    assert!(harness.query_by_label("Show plane").is_none());
+    assert!(harness.state().ui.symmetry.show_intersection);
+    assert_eq!(harness.get_by_label("Show intersection").accesskit_node().id(), intersection_id);
 }
 
 #[test]
