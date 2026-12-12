@@ -9,7 +9,6 @@ struct Control {
     id: Id,
     kind: DragToggleKind,
     layer: LayerId,
-    click: Rect,
     sweep: Rect,
     on: bool,
 }
@@ -93,7 +92,6 @@ fn swept(ui: &Ui, response: &Response, kind: DragToggleKind, on: bool, hit: Rect
         let clipped = rect.intersect(ui.clip_rect());
         ctx.layer_transform_to_global(response.layer_id).map_or(clipped, |transform| transform * clipped)
     };
-    let click = global(response.interact_rect);
     let sweep = global(hit);
     let value = ui.data_mut(|data| {
         let toggles = data.get_temp_mut_or_default::<Toggles>(id);
@@ -102,7 +100,7 @@ fn swept(ui: &Ui, response: &Response, kind: DragToggleKind, on: bool, hit: Rect
             toggles.pass = pass;
         }
         let value = toggles.values.get(&response.id).copied();
-        toggles.controls.push(Control { id: response.id, kind, layer: response.layer_id, click, sweep, on: value.unwrap_or(on) });
+        toggles.controls.push(Control { id: response.id, kind, layer: response.layer_id, sweep, on: value.unwrap_or(on) });
         value
     });
     if value.is_some_and(|value| value != on) {
@@ -175,7 +173,7 @@ impl Toggles {
         let (_, clicked, _) = ctx.widgets_at(ctx.viewport_id(), pos)?;
         let id = clicked?;
         let layer = ctx.layer_id_at(pos)?;
-        let source = self.controls.iter().find(|c| c.id == id && c.layer == layer && c.click.contains(pos))?;
+        let source = self.controls.iter().find(|c| c.id == id && c.layer == layer)?;
         Some(Control { on: self.values.get(&id).copied().unwrap_or(source.on), ..*source })
     }
 }

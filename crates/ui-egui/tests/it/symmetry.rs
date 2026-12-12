@@ -175,6 +175,38 @@ fn hiding_the_plane_during_a_sweep_keeps_the_intersection_checkbox() {
 }
 
 #[test]
+fn releasing_a_sweep_as_the_radial_section_disappears_reaches_the_intersection_checkbox() {
+    let mut session = texturecraft_engine::sample_session(256, 64).unwrap();
+    session.tool.tool = Tool::Paint;
+    session.tool.brush.symmetry.radial = 6;
+    let mut harness = Harness::builder()
+        .with_size(WINDOW_SIZE)
+        .with_context_setup(texturecraft_ui_egui::framework::install_headless)
+        .build_eframe(|cc| TextureCraftApp::new(cc, session));
+    harness.run_steps(4);
+    harness.get_by_label("Symmetry settings").click();
+    harness.run_steps(2);
+    harness.state_mut().ui.symmetry.show_intersection = true;
+    harness.run_steps(1);
+    let radial = harness.get_by_label("Radial symmetry").rect().center();
+    let intersection = harness.get_by_label("Show intersection").rect().center();
+
+    harness.hover_at(radial);
+    harness.run_steps(1);
+    harness.event(Event::PointerButton { pos: radial, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    harness.run_steps(1);
+    harness.hover_at(radial + egui::vec2(16.0, 0.0));
+    harness.run_steps(1);
+    assert_eq!(harness.state().session.tool.brush.symmetry.radial, 0);
+    assert!(harness.state().ui.symmetry.show_intersection);
+
+    // The release arrives against the previous frame, which still shows the radial controls
+    release(&mut harness, intersection);
+    assert!(harness.query_by_label("Radial settings").is_none());
+    assert!(!harness.state().ui.symmetry.show_intersection);
+}
+
+#[test]
 fn the_color_picker_opens_inside_the_combined_symmetry_popup() {
     let mut harness = app_harness();
     harness.get_by_label("Symmetry").click();

@@ -1,6 +1,6 @@
 //! The symmetry settings popup: independent mirror and radial copies, their position and display
 
-use egui::{Align, Color32, Layout, Stroke, Ui, vec2};
+use egui::{Align, Color32, Layout, Stroke, Ui, UiBuilder, vec2};
 use texturecraft_engine::paint::{FULL_TURN_DEGREES, MAX_RADIAL_COPIES, Symmetry};
 
 use super::{DEFAULT_RADIAL_COUNT, movable_axes};
@@ -100,29 +100,33 @@ pub(super) fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
         }
     });
 
-    section(ui, "symmetry_display", tr("Display"), true, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(tr("Symmetry color display"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| color_swatch(ui, "symmetry_color", &mut display.color, COLOR_SWATCH_WIDTH));
+    // The disappearing radial section changes the parent's auto IDs, including the Display body
+    let display_scope = ui.make_persistent_id("symmetry_display_controls");
+    ui.scope_builder(UiBuilder::new().scope_id(display_scope), |ui| {
+        section(ui, "symmetry_display", tr("Display"), true, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(tr("Symmetry color display"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| color_swatch(ui, "symmetry_color", &mut display.color, COLOR_SWATCH_WIDTH));
+            });
+            // Each checkbox occupies one automatic widget ID, even when its row is hidden
+            if show_plane_setting {
+                checkbox(ui, &mut display.show_plane, tr("Show plane"));
+            } else {
+                ui.skip_ahead_auto_ids(1);
+            }
+            if show_radial_settings {
+                checkbox(ui, &mut display.show_axis, tr("Show axis"));
+            } else {
+                ui.skip_ahead_auto_ids(1);
+            }
+            checkbox(ui, &mut display.show_intersection, tr("Show intersection"));
+            checkbox(ui, &mut display.show_cursor, tr("Show cursor"));
+            ui.indent("symmetry_hide_while_painting", |ui| {
+                checkbox_enabled(ui, show_cursor, &mut display.hide_while_painting, tr("Hide while painting"));
+            });
+            checkbox(ui, &mut display.show_manipulator, tr("Show axis position manipulator"));
+            ui.add_enabled_ui(display.show_manipulator, |ui| slider(ui, tr("Manipulator size"), &mut display.manipulator_size, MANIPULATOR_SIZES, 1));
         });
-        // Each checkbox occupies one automatic widget ID, even when its row is hidden
-        if show_plane_setting {
-            checkbox(ui, &mut display.show_plane, tr("Show plane"));
-        } else {
-            ui.skip_ahead_auto_ids(1);
-        }
-        if show_radial_settings {
-            checkbox(ui, &mut display.show_axis, tr("Show axis"));
-        } else {
-            ui.skip_ahead_auto_ids(1);
-        }
-        checkbox(ui, &mut display.show_intersection, tr("Show intersection"));
-        checkbox(ui, &mut display.show_cursor, tr("Show cursor"));
-        ui.indent("symmetry_hide_while_painting", |ui| {
-            checkbox_enabled(ui, show_cursor, &mut display.hide_while_painting, tr("Hide while painting"));
-        });
-        checkbox(ui, &mut display.show_manipulator, tr("Show axis position manipulator"));
-        ui.add_enabled_ui(display.show_manipulator, |ui| slider(ui, tr("Manipulator size"), &mut display.manipulator_size, MANIPULATOR_SIZES, 1));
     });
 
     if radial_changed {
