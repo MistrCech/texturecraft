@@ -62,10 +62,9 @@ impl ProjectedHemispheres for &Probe {
     fn trace_projected(&mut self, passes: &[Hemisphere], queries: &[ProjectedQuery], _: bool) -> Result<Vec<Vec<[f32; 4]>>, BakeError> {
         self.record("projected");
         match self.route {
-            Route::Projected => Ok(vec![vec![[1.0; 4]; queries.len()]; passes.len()]),
+            Route::Projected | Route::Declined => Ok(vec![vec![[1.0; 4]; queries.len()]; passes.len()]),
             Route::Fails => Err(BakeError::Tracer("projection failed".into())),
             Route::Cancels => Err(BakeError::Cancelled),
-            Route::Declined => unreachable!(),
         }
     }
 }
