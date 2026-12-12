@@ -1359,7 +1359,12 @@ fn streamed_ray_maps_share_geometry_and_still_match_the_whole_bake() {
 #[test]
 fn streamed_high_poly_maps_keep_the_first_preview_and_share_later_transfer_rays() {
     let low = quad();
-    let high = primitives::plane(2.0, 4);
+    let mut high = primitives::plane(2.0, 4);
+    for position in &mut high.positions {
+        position.y = 0.005;
+    }
+    high.normals.fill(Vec3::new(0.6, 0.8, 0.0));
+    high.compute_tangents();
     let bvh = Bvh::new(&low);
     let high_bvh = Bvh::new(&high);
     let selected = [BakedMap::Normal, BakedMap::WorldNormal, BakedMap::Position, BakedMap::Height];
@@ -1378,6 +1383,10 @@ fn streamed_high_poly_maps_keep_the_first_preview_and_share_later_transfer_rays(
     };
     let progress = Progress::new();
     let expected = bake(&request, &progress).unwrap();
+    let center = 8 * 16 + 8;
+    assert!(expected.maps[&BakedMap::WorldNormal][center * 3] > 0.5, "the high surface tilts toward +X");
+    assert!(expected.maps[&BakedMap::Height][center] > 0.5, "the high surface is above the low surface");
+
     let tracer = SceneCountingTracer::default();
     let mut passes = BakePasses::new(request);
     let mut outputs = passes.maps_in_with_budget(&progress, &[], None, Some(&tracer), u64::MAX).unwrap();
