@@ -229,7 +229,7 @@ mod tests {
         let expected = oracle.hemispheres(&passes, &[projected, fallback]).unwrap();
         assert_ne!(expected[0][0], expected[0][1]);
 
-        let mut scene = gpu.scene(&meshes).unwrap();
+        let mut scene = gpu.upload_scene(&meshes, None, true).unwrap();
         let inputs = rays.map(|r| ProjectedQuery::new(r, fallback));
         let actual = scene.projected_hemispheres().unwrap().trace_projected(&passes, &inputs, false).unwrap();
         for (pass, reference) in actual.iter().zip(&expected) {
@@ -241,6 +241,42 @@ mod tests {
         }
         assert_eq!(actual.len(), passes.len());
         assert!(actual.iter().all(|pass| pass.len() == rays.len()));
+    }
+
+    #[test]
+    fn corrugated_high_surface_preserves_thickness_at_silhouettes() {
+        let _turn = crate::headless::TestGpuTurn::take();
+        let Some(gpu) = gpu() else { return };
+        let mut low = primitives::sphere(1.0, 48, 24);
+        for uv in &mut low.uvs {
+            *uv = *uv * 0.875 + texturecraft_geom::glam::Vec2::splat(0.0625);
+        }
+        let mut high = primitives::sphere(1.0, 96, 48);
+        for p in &mut high.positions {
+            *p *= 1.0 + 0.012 * (p.x * 17.0).sin() * (p.y * 19.0).cos() + 0.22 * p.z.max(0.0).powi(3);
+        }
+        high.compute_normals();
+
+        let mut settings = BakeSettings::default();
+        settings.common.resolution = BakeResolution::R128;
+        settings.common.dilation = 16;
+        settings.cage.max_frontal = 0.024;
+        settings.cage.max_rear = 0.024;
+        settings.maps.thickness.parameters.rays.rays = 16;
+        settings.maps.select([BakedMap::Thickness]);
+        let actual = run(&low, Some(&high), &settings, Some(&gpu));
+        // Position consumes the transferred surface on the host, selecting the established GPU tracer.
+        settings.maps.select([BakedMap::Thickness, BakedMap::Position]);
+        let reference = run(&low, Some(&high), &settings, Some(&gpu));
+        assert!(actual.tracer.starts_with("GPU (") && actual.tracer == reference.tracer);
+        let (pixel, error) = actual.maps[&BakedMap::Thickness]
+            .iter()
+            .zip(&reference.maps[&BakedMap::Thickness])
+            .enumerate()
+            .map(|(i, (a, b))| (i, (a - b).abs()))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        assert!(error <= 1.0 / 255.0, "thickness differs by {error} at ({}, {})", pixel % 128, pixel / 128);
     }
 
     #[test]

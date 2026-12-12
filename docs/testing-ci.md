@@ -160,6 +160,22 @@ cargo test -p texturecraft-render --release --lib bench_gather_filters -- --igno
 The [headless benchmarks](../crates/automation/tests/perf.rs) cover bake and
 composite stages used by the CLI and MCP.
 
+### Experimental high-poly hemisphere projection
+
+The optional `texturecraft-render/experimental-projected-bake` feature keeps high-poly
+hits on the GPU for ambient occlusion, bent normals and thickness. Small differences in
+GPU surface interpolation can change a grazing ray's hit. Thickness normalization can
+amplify that difference into a visible texel. The default build uses the established
+GPU tracer with host surface interpolation.
+
+To compare both paths on the same corrugated high-poly sphere, use a hardware adapter
+and run the oracle with the feature enabled. On an RTX 5090 this reproduces the thickness
+discrepancy. The second bake includes a position map to exercise host interpolation.
+
+```sh
+cargo test -p texturecraft-render --release --features experimental-projected-bake corrugated_high_surface_preserves_thickness_at_silhouettes -- --nocapture
+```
+
 ### Cache effectiveness and startup
 
 During discovery, inventory reuse in the engine, compositor, previews,

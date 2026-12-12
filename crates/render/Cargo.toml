@@ -22,6 +22,8 @@ field_reassign_with_default = "allow"
 # Other crates' tests: `Headless::for_tests` shares one device and its compiled pipelines per
 # process on software adapters, as the render crate's own tests do
 test-support = []
+# Investigate high-poly query rounding against the established GPU baker.
+experimental-projected-bake = []
 
 [dependencies]
 texturecraft-core = { workspace = true }
