@@ -207,6 +207,60 @@ fn releasing_a_sweep_as_the_radial_section_disappears_reaches_the_intersection_c
 }
 
 #[test]
+fn releasing_a_sweep_on_the_disappearing_show_axis_checkbox_changes_its_value() {
+    sweep_onto_disappearing_checkbox("Radial symmetry", "Show axis");
+}
+
+#[test]
+fn releasing_a_sweep_on_the_disappearing_show_plane_checkbox_changes_its_value() {
+    sweep_onto_disappearing_checkbox("X", "Show plane");
+}
+
+fn sweep_onto_disappearing_checkbox(source: &str, target: &str) {
+    use egui::accesskit::{Role, Toggled};
+
+    let mut session = texturecraft_engine::sample_session(256, 64).unwrap();
+    session.tool.tool = Tool::Paint;
+    session.tool.brush.symmetry.x = true;
+    session.tool.brush.symmetry.radial = 6;
+    let mut harness = Harness::builder()
+        .with_size(WINDOW_SIZE)
+        .with_context_setup(texturecraft_ui_egui::framework::install_headless)
+        .build_eframe(|cc| TextureCraftApp::new(cc, session));
+    harness.run_steps(4);
+    harness.get_by_label("Symmetry settings").click();
+    harness.run_steps(2);
+    harness.state_mut().ui.symmetry.show_axis = true;
+    harness.state_mut().ui.symmetry.show_plane = true;
+    harness.run_steps(1);
+
+    // Hiding the row with an ordinary click preserves the preference.
+    harness.get_by_role_and_label(Role::CheckBox, source).click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label(target).is_none());
+    harness.get_by_role_and_label(Role::CheckBox, source).click();
+    harness.run_steps(2);
+    assert_eq!(harness.get_by_label(target).accesskit_node().toggled(), Some(Toggled::True));
+
+    let from = harness.get_by_role_and_label(Role::CheckBox, source).rect().center();
+    let to = harness.get_by_label(target).rect().center();
+    harness.hover_at(from);
+    harness.run_steps(1);
+    harness.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    harness.run_steps(1);
+    harness.hover_at(from + egui::vec2(16.0, 0.0));
+    harness.run_steps(1);
+    assert_eq!(harness.get_by_role_and_label(Role::CheckBox, source).accesskit_node().toggled(), Some(Toggled::False));
+
+    // Release on the checkbox's position in the frame that still drew it.
+    release(&mut harness, to);
+    assert!(harness.query_by_label(target).is_none());
+    harness.get_by_role_and_label(Role::CheckBox, source).click();
+    harness.run_steps(2);
+    assert_eq!(harness.get_by_label(target).accesskit_node().toggled(), Some(Toggled::False));
+}
+
+#[test]
 fn the_color_picker_opens_inside_the_combined_symmetry_popup() {
     let mut harness = app_harness();
     harness.get_by_label("Symmetry").click();

@@ -41,6 +41,25 @@ pub(crate) fn checkbox_enabled(ui: &mut Ui, enabled: bool, on: &mut bool, label:
     checkbox_response(ui, response, on)
 }
 
+/// Apply a sweep over the previous layout even when the checkbox disappears this frame.
+pub(crate) fn checkbox_visible(ui: &mut Ui, visible: bool, on: &mut bool, label: impl Into<WidgetText>) {
+    if visible {
+        checkbox(ui, on, label);
+    } else {
+        let id = ui.next_auto_id();
+        ui.skip_ahead_auto_ids(1);
+        if ui.is_enabled() {
+            let ctx = ui.ctx();
+            let state_id = frame_state(ctx);
+            ui.data_mut(|data| {
+                if let Some(value) = data.get_temp_mut_or_default::<Toggles>(state_id).values.get(&id) {
+                    *on = *value;
+                }
+            });
+        }
+    }
+}
+
 pub(crate) fn checkbox_response(ui: &Ui, mut response: Response, on: &mut bool) -> Response {
     if let Some(value) = swept(ui, &response, DragToggleKind::Checkbox, *on, response.interact_rect)
         && *on != value
@@ -76,17 +95,8 @@ fn swept(ui: &Ui, response: &Response, kind: DragToggleKind, on: bool, hit: Rect
     // Reserve the drag from scroll areas and draggable rows, retaining the original click response
     let _ = response.interact(egui::Sense::drag());
     let ctx = ui.ctx();
-    let frame = ctx.cumulative_frame_nr();
     let pass = ctx.cumulative_pass_nr();
-    let id = Id::unique(("drag_toggle", ctx.viewport_id()));
-    let old = ui.data_mut(|data| {
-        let toggles = data.get_temp_mut_or_default::<Toggles>(id);
-        (toggles.frame != Some(frame)).then(|| std::mem::take(toggles))
-    });
-    if let Some(mut toggles) = old {
-        toggles.begin_frame(ctx, frame);
-        ui.data_mut(|data| data.insert_temp(id, toggles));
-    }
+    let id = frame_state(ctx);
 
     let global = |rect: Rect| {
         let clipped = rect.intersect(ui.clip_rect());
@@ -107,6 +117,21 @@ fn swept(ui: &Ui, response: &Response, kind: DragToggleKind, on: bool, hit: Rect
         ctx.request_repaint();
     }
     value
+}
+
+/// Replay input once per frame against the previously drawn controls.
+fn frame_state(ctx: &Context) -> Id {
+    let frame = ctx.cumulative_frame_nr();
+    let id = Id::unique(("drag_toggle", ctx.viewport_id()));
+    let old = ctx.data_mut(|data| {
+        let toggles = data.get_temp_mut_or_default::<Toggles>(id);
+        (toggles.frame != Some(frame)).then(|| std::mem::take(toggles))
+    });
+    if let Some(mut toggles) = old {
+        toggles.begin_frame(ctx, frame);
+        ctx.data_mut(|data| data.insert_temp(id, toggles));
+    }
+    id
 }
 
 impl Toggles {

@@ -5,7 +5,7 @@ use texturecraft_engine::paint::{FULL_TURN_DEGREES, MAX_RADIAL_COPIES, Symmetry}
 
 use super::{DEFAULT_RADIAL_COUNT, movable_axes};
 use crate::TextureCraftApp;
-use crate::drag_toggle::{checkbox, checkbox_enabled};
+use crate::drag_toggle::{checkbox, checkbox_enabled, checkbox_visible};
 use crate::i18n::tr;
 use crate::theme::AXIS_NAMES;
 use crate::widgets::{color_swatch, section, slider};
@@ -108,17 +108,8 @@ pub(super) fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
                 ui.label(tr("Symmetry color display"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| color_swatch(ui, "symmetry_color", &mut display.color, COLOR_SWATCH_WIDTH));
             });
-            // Each checkbox occupies one automatic widget ID, even when its row is hidden
-            if show_plane_setting {
-                checkbox(ui, &mut display.show_plane, tr("Show plane"));
-            } else {
-                ui.skip_ahead_auto_ids(1);
-            }
-            if show_radial_settings {
-                checkbox(ui, &mut display.show_axis, tr("Show axis"));
-            } else {
-                ui.skip_ahead_auto_ids(1);
-            }
+            checkbox_visible(ui, show_plane_setting, &mut display.show_plane, tr("Show plane"));
+            checkbox_visible(ui, show_radial_settings, &mut display.show_axis, tr("Show axis"));
             checkbox(ui, &mut display.show_intersection, tr("Show intersection"));
             checkbox(ui, &mut display.show_cursor, tr("Show cursor"));
             ui.indent("symmetry_hide_while_painting", |ui| {
