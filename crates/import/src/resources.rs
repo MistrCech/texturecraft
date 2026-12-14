@@ -99,6 +99,10 @@ pub fn mesh_map_alias<'a>(url: &'a str, maps: &'a [MeshMapRef]) -> MeshMapAlias<
     match maps.iter().find(|m| m.usage == usage) {
         Some(m) if m.url.starts_with(ALIAS_SCHEME) => MeshMapAlias::Unassigned(name),
         Some(m) => MeshMapAlias::Assigned(&m.url),
+        // A set that lists no mesh map slot at all has no mesh maps: what reads one reads an empty slot. Measured on a
+        // format 81 set with `additionalMaps` empty: its light generators come out in the original's result as they do
+        // fed white, not as fed black (nothing lit) or an upward world normal (partly dimmed).
+        None if usage.is_some() && maps.iter().all(|m| m.usage.is_none()) => MeshMapAlias::Unassigned(name),
         None => MeshMapAlias::Unknown,
     }
 }
@@ -287,6 +291,71 @@ impl<'a> ProjectImages<'a> {
         Ok(Loaded { name, image })
     }
 
+    /// The bytes of a resource the file carries (a font), by its URL.
+    pub fn resource_file(&self, url: &str) -> Result<Vec<u8>, String> {
+        // a shelf font the file embedded (`resource://starter_assets/<name>?version=<id>.ttf`) is under its version id
+        let (id, shelf) = match split_resource_url(url) {
+            Some((_, id)) => (id, false),
+            None => match shelf_version(url) {
+                Some(id) => (id, true),
+                None => return Err(format!("resource \"{}\" is not stored in the file", url_name(url))),
+            },
+        };
+        let Some(project) = self.project else { return Err(format!("resource \"{}\" is not available", url_name(url))) };
+        let dataset = resource_dataset(project, id).map_err(|e| match e {
+            PartError::Missing(_) if shelf => format!("resource \"{}\" is a shelf resource, not stored in the file", url_name(url)),
+            e => format!("resource \"{}\": {e}", url_name(url)),
+        })?;
+        project.read(&dataset).map_err(|e| format!("resource \"{}\": {e}", url_name(url)))
+    }
+
+    /// An image the import draws itself (text), added to the project's resources once per `key` (named after `stem`);
+    /// `draw` runs again when a later texture set uses it after [`ProjectImages::release`]. Or why it cannot be drawn.
+    pub fn drawn(&self, key: &str, stem: &str, draw: impl FnOnce() -> Result<Rgba, String>) -> Result<Loaded, String> {
+        let key = format!("drawn:{key}");
+        let hit = self.loaded.lock().ok().and_then(|l| l.get(&key).cloned());
+        if let Some(Err(why)) = &hit {
+            return Err(why.clone());
+        }
+        let held = self.held.lock().ok().and_then(|h| h.get(&key).cloned());
+        let image = match held {
+            Some(image) => image,
+            None => match draw() {
+                Ok(image) => Arc::new(ResourceImage { image, float: false, missing_bytes: 0 }),
+                Err(why) => {
+                    if let Ok(mut l) = self.loaded.lock() {
+                        l.insert(key, Err(why.clone()));
+                    }
+                    return Err(why);
+                }
+            },
+        };
+        let name = match hit {
+            Some(Ok(name)) => name,
+            _ => resource_name(stem, &format!("{:016x}", fnv1a(key.as_bytes())), false),
+        };
+        if let Ok(mut out) = self.out.lock() {
+            match out.get_mut(&name) {
+                Some(resource) => {
+                    if resource.1.is_none() {
+                        resource.1 = Some(Arc::new(image.image.image_res(true)));
+                    }
+                }
+                None => {
+                    let bytes = image.image.resource_bytes(true).map_err(|e| format!("text image: {e}"))?;
+                    out.insert(name.clone(), (bytes, Some(Arc::new(image.image.image_res(true)))));
+                }
+            }
+        }
+        if let Ok(mut l) = self.loaded.lock() {
+            l.insert(key.clone(), Ok(name.clone()));
+        }
+        if let Ok(mut h) = self.held.lock() {
+            h.insert(key, image.clone());
+        }
+        Ok(Loaded { name, image })
+    }
+
     /// The resources the imported project carries: name → file bytes.
     pub fn files(&self) -> BTreeMap<String, Vec<u8>> {
         self.out.lock().map(|o| o.iter().map(|(k, (b, _))| (k.clone(), b.clone())).collect()).unwrap_or_default()
@@ -296,6 +365,13 @@ impl<'a> ProjectImages<'a> {
     pub fn store(&self) -> ImageStore {
         self.out.lock().map(|o| o.iter().filter_map(|(k, (_, r))| Some((k.clone(), r.clone()?))).collect()).unwrap_or_default()
     }
+}
+
+/// A stable 64-bit hash (FNV-1a) naming drawn images.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    bytes.iter().fold(OFFSET, |h, b| (h ^ u64::from(*b)).wrapping_mul(PRIME))
 }
 
 /// A resource name safe as a file name: `[A-Za-z0-9_.-]`, the bitmap's name and a short id, with the extension of the
@@ -333,6 +409,11 @@ mod tests {
         assert_eq!(mesh_map_alias("resourcealias:Curvature", &maps), MeshMapAlias::Unknown);
         assert_eq!(mesh_map_alias("resourcealias:Nonsense", &maps), MeshMapAlias::Unknown);
         assert_eq!(mesh_map_alias("/a?version=2", &maps), MeshMapAlias::NotAlias);
+        // a set without mesh map slots (only its normal map entry, empty) has every slot empty
+        let none = vec![MeshMapRef { usage: None, url: String::new() }];
+        assert_eq!(mesh_map_alias("resourcealias:NormalWorldSpace", &none), MeshMapAlias::Unassigned("NormalWorldSpace"));
+        assert_eq!(mesh_map_alias("resourcealias:Position", &[]), MeshMapAlias::Unassigned("Position"));
+        assert_eq!(mesh_map_alias("resourcealias:Nonsense", &none), MeshMapAlias::Unknown);
     }
 
     #[test]

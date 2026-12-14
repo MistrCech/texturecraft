@@ -56,8 +56,9 @@ pub fn runs(geometry: Option<&SetGeometry>, fill: &PolygonFillEffect) -> FillRun
     let mut runs: Vec<FillRun> = Vec::new();
     for hit in &fill.hits {
         if hit.view == StrokeView::Uv && hit.duplicate_count > 0 {
-            // the original adds symmetry copies to 2D-view picks too, by a rule not known yet (3D-view copies are exact)
-            status.and(&Status::approximated("polygon fill picked in the 2D view with symmetry"));
+            // the original adds symmetry copies to 2D-view picks too; found in 3D by each picked triangle's centroid (two
+            // projects with mirror copies: base colour 3.55 to 1.51 and 5.17 to 2.19 steps), not known to be its rule
+            status.and(&Status::approximated("polygon fill picked in the 2D view with symmetry: copies by the picked triangles' centroids in 3D"));
         }
         let picked = match pick::pick(geometry, hit) {
             Ok(p) => p,

@@ -343,7 +343,15 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
                 return Err("cancelled".into());
             }
             let mut canvas = StrokeCanvas::new(set.resolution, set.resolution);
-            lay_stroke(set, step, &tip, stroke, &mut canvas);
+            // a material with its own coverage is a stamp: read in the square of the last dab reaching the texel
+            let stamped = sources.stamps() && step.particles.is_none() && step.placed.is_none();
+            let places = match stamped.then(|| lay_stamped_stroke(set, &step.brush, &tip, stroke, &mut canvas)).flatten() {
+                Some(places) => places,
+                None => {
+                    lay_stroke(set, step, &tip, stroke, &mut canvas);
+                    HashMap::new()
+                }
+            };
             if let Some(stencil) = &stencil {
                 through(set, stroke, stencil, &mut canvas);
             }
@@ -360,7 +368,7 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
                     // projection on content: each channel's image where the texel lies on the view; else texel for texel
                     let reading = match step.placed {
                         Some(m) => Reading::View(OnView::of(set, stroke), Mat3::from_cols_array(&m)),
-                        None => Reading::Places(HashMap::new()),
+                        None => Reading::Places(places),
                     };
                     commit(&mut pixels, set, job.target, step, &canvas, &sources, &reading)
                 }
@@ -428,6 +436,12 @@ impl Sources {
 
     fn is_empty(&self) -> bool {
         self.channels.is_empty() && self.mask.is_none()
+    }
+
+    /// Whether a source is a material with its own coverage output: a stamp the reference app lays in each dab's
+    /// square, transparent where that output is (a zipper's tape at opacity 0 paints nothing; measured on one project).
+    fn stamps(&self) -> bool {
+        self.mask.iter().chain(self.channels.iter().map(|(_, t, _)| t)).any(|t| matches!(**t, ReplayTexels::Graph { alpha: Some(_), .. }))
     }
 }
 
@@ -721,6 +735,20 @@ fn lay_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, start: usize, eye: Ve
     for (shape, group) in tip.by_stamp(dabs, start, |d| d.seed) {
         rasterize(canvas, &raster_ctx(set, brush, eye, shape), &group);
     }
+}
+
+/// A 3D-view stroke laid as [`lay_mesh_stroke`] lays it, with each texel's place in the square of the last dab reaching
+/// it (as a path's dabs give them). `None` for a stroke of another space or without a camera: nothing laid.
+fn lay_stamped_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) -> Option<HashMap<usize, [f32; 2]>> {
+    let StrokeSpace::Mesh { view, projection } = &stroke.space else { return None };
+    let camera = ViewCamera::new(view, projection, set.center, set.radius)?;
+    let (eye, start) = (camera.orbit.eye(), tip.start(stroke.seed));
+    let mut all = Vec::new();
+    mesh_dabs(set, brush, tip, stroke, &camera, true, |dabs| {
+        lay_dabs(set, brush, tip, start, eye, dabs, canvas);
+        all.extend_from_slice(dabs);
+    });
+    Some(dab_places(set, brush, tip, &all))
 }
 
 /// A 3D-view stroke through TextureCraft's [`Stroke`], fed point by point, dabs laid batch by batch.

@@ -61,7 +61,10 @@ fn inverse(m: &Mat4) -> Option<Mat4> {
 pub fn pick(geometry: &SetGeometry, hit: &DecalHit) -> Result<Picked, PickProblem> {
     let mut picked = Picked::new();
     match hit.view {
-        StrokeView::Uv => uv_pick(geometry, hit, &mut picked),
+        StrokeView::Uv => {
+            uv_pick(geometry, hit, &mut picked);
+            uv_copies(geometry, hit, &mut picked)?;
+        }
         StrokeView::Mesh => {
             let inv = mat(&hit.proj_view_inv).ok_or(PickProblem::BadCamera)?;
             let proj_view = inverse(&inv).ok_or(PickProblem::BadCamera)?;
@@ -117,6 +120,29 @@ fn uv_pick(geometry: &SetGeometry, hit: &DecalHit, picked: &mut Picked) {
             }
         }
     }
+}
+
+/// The symmetry copies of a 2D-view pick, made in 3D as the original's symmetry is: each picked triangle's centroid,
+/// mapped as a 3D-view pick's copy maps the mesh, picks the triangle whose centroid lies there (within half the picked
+/// triangle's longest edge; none on a mesh not symmetric there).
+fn uv_copies(geometry: &SetGeometry, hit: &DecalHit, picked: &mut Picked) -> Result<(), PickProblem> {
+    let maps: Vec<Mat4> = copies(hit)?.iter().skip(1).filter_map(inverse).collect();
+    if maps.is_empty() {
+        return Ok(());
+    }
+    let mut found = Vec::new();
+    for (p, tris) in picked.iter() {
+        let Some(part) = geometry.parts.get(*p) else { continue };
+        for t in tris {
+            let Some([a, b, c]) = geometry.corners(part, *t as usize) else { continue };
+            let reach = 0.5 * a.distance(b).max(b.distance(c)).max(c.distance(a));
+            found.extend(maps.iter().filter_map(|m| geometry.triangle_near(point(m, (a + b + c) / 3.0), reach)));
+        }
+    }
+    for (p, t) in found {
+        picked.entry(p).or_default().insert(t as u32);
+    }
+    Ok(())
 }
 
 /// A 2D-view rectangle with "Contained center": each unit whose UV centre, the mean of its distinct corners, lies inside.

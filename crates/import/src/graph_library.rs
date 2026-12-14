@@ -24,6 +24,34 @@ pub(crate) fn package_version(p: &Procedural) -> Option<&str> {
     p.url.split_once("?version=").map(|(_, version)| version.trim_end_matches(PACKAGE_SUFFIX))
 }
 
+/// The coverage output the reference app names on a material source (`outputIdentifierAlpha`): the alpha of the
+/// material's base colour, which no output of the package carries on its own (a zipper with its tape at opacity 0 lays
+/// only its teeth; measured on one project, both its zipper graphs).
+pub const COLOUR_ALPHA: &str = "channels_Alpha";
+
+/// `d` with a [`COLOUR_ALPHA`] output, when it has none and has a colour output: a grey node reading the alpha of its
+/// base colour (the colour output so named, else its first).
+fn with_colour_alpha(mut d: Decompiled) -> Decompiled {
+    use std::fmt::Write as _;
+    if d.outputs.iter().any(|(o, _)| o == COLOUR_ALPHA) {
+        return d;
+    }
+    let colour = d.colour_outputs.iter().find(|o| o.eq_ignore_ascii_case("basecolor")).or(d.colour_outputs.first());
+    let Some(node) = colour.and_then(|c| d.outputs.iter().find(|(o, _)| o == c)).map(|(_, n)| *n) else { return d };
+    let ids = d.text.lines().filter_map(|l| l.strip_prefix("node ")?.split_whitespace().next()?.parse::<usize>().ok());
+    let next = ids.max().map_or(1, |m| m + 1);
+    let mut text = String::with_capacity(d.text.len() + 96);
+    text.push_str(&d.text);
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let _ = writeln!(text, "node {next} grayscale_conversion in=@{node} r=0 g=0 b=0 a=1");
+    let _ = writeln!(text, "output {COLOUR_ALPHA} {next}");
+    d.text = text.into();
+    d.outputs.push((COLOUR_ALPHA.to_string(), next));
+    d
+}
+
 /// A decompiled graph with its text key.
 #[derive(Debug, Clone)]
 pub struct LibraryGraph {
@@ -131,18 +159,29 @@ impl GraphLibrary {
     fn add_matching_package(&mut self, version: &str, data: &[u8], wanted: impl Fn(&str, Option<&str>) -> bool) {
         let Ok(archive) = GraphPackage::read(data) else { return };
         for g in archive.graphs() {
-            let Ok(desc) = g.description() else { continue };
-            let package_path = desc.pkg_url.strip_prefix("pkg://").map(|p| p.trim_start_matches('/'));
-            if !wanted(g.name(), package_path) {
-                continue;
+            let Ok(descs) = g.descriptions() else { continue };
+            let assembly = std::cell::OnceCell::new();
+            // one assembly can compile several graphs: each is found by its own url, the member's name finds the first
+            for (k, desc) in descs.iter().enumerate() {
+                let member = (k == 0).then(|| g.name());
+                let package_path = desc.pkg_url.strip_prefix("pkg://").map(|p| p.trim_start_matches('/'));
+                let found = match member {
+                    Some(m) => wanted(m, package_path),
+                    None => package_path.is_some_and(|p| wanted(p, Some(p))),
+                };
+                if !found {
+                    continue;
+                }
+                let Ok(asm) = assembly.get_or_init(|| g.assembly()) else { continue };
+                let d = decompile(desc, asm, NOMINAL);
+                // recognized by the package's own text, before the reference app's coverage output is added
+                let native = recognize(version, &desc.pkg_url, &texturecraft_core::text_key(&d.text), g.compiled_graph);
+                let d = with_colour_alpha(d);
+                let key = texturecraft_core::text_key(&d.text);
+                let mut names: Vec<String> = member.map(str::to_owned).into_iter().collect();
+                names.extend(package_path.map(str::to_owned));
+                self.insert_graph(&names, version, d, key, native);
             }
-            let Ok(asm) = g.assembly() else { continue };
-            let d = decompile(&desc, &asm, NOMINAL);
-            let key = texturecraft_core::text_key(&d.text);
-            let native = recognize(version, &desc.pkg_url, &key, g.compiled_graph);
-            let mut names = vec![g.name().to_string()];
-            names.extend(package_path.map(str::to_owned));
-            self.insert_graph(&names, version, d, key, native);
         }
     }
 
@@ -257,6 +296,23 @@ mod tests {
         assert_eq!(lib.len(), 2);
         let key = texturecraft_core::text_key("second");
         assert_eq!(lib.text(&key).as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_material_gets_the_alpha_of_its_base_colour_as_its_coverage_output() {
+        let mut d =
+            graph("size 512\nnode 3 color r=1 g=0 b=0\nnode 5 color r=0 g=1 b=0\nnode 100000 f_float\noutput diffuse 3\noutput baseColor 5\noutput height 3");
+        d.outputs = vec![("diffuse".into(), 3), ("baseColor".into(), 5), ("height".into(), 3)];
+        d.colour_outputs = vec!["diffuse".into(), "baseColor".into()];
+        let d = with_colour_alpha(d);
+        assert_eq!(d.outputs.last(), Some(&(COLOUR_ALPHA.to_string(), 100_001)));
+        assert!(d.text.ends_with("output height 3\nnode 100001 grayscale_conversion in=@5 r=0 g=0 b=0 a=1\noutput channels_Alpha 100001\n"));
+        // one already there, or no colour output: unchanged
+        let again = with_colour_alpha(d.clone());
+        assert_eq!(again, d);
+        let mut grey = graph("node 1 color r=1 g=1 b=1\noutput mask 1\n");
+        grey.outputs = vec![("mask".into(), 1)];
+        assert_eq!(with_colour_alpha(grey.clone()), grey);
     }
 
     #[test]

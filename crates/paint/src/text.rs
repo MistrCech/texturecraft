@@ -34,9 +34,63 @@ pub struct TextImage {
     pub coverage: Vec<u8>,
 }
 
+/// The size of `text`'s layout in ems with face `index` of `font`: the widest line's advance and
+/// the height of its lines (the font's line height each).
+pub fn measure_text(font: &[u8], index: u32, text: &str) -> Result<(f32, f32), String> {
+    let text = text.trim_end();
+    if text.trim().is_empty() {
+        return Err("the text is empty".into());
+    }
+    let font = FontRef::from_index(font, index).map_err(|e| format!("not a usable font: {e}"))?;
+    let m = font.metrics(Size::unscaled(), LocationRef::default());
+    let upem = f32::from(m.units_per_em.max(1));
+    let line = (m.ascent - m.descent + m.leading).max(upem * 0.5);
+    let data = ShaperData::new(&font);
+    let shaper = data.shaper(&font).build();
+    let mut widest: f32 = 0.0;
+    let mut count = 0usize;
+    for t in text.lines() {
+        let mut buffer = UnicodeBuffer::new();
+        buffer.push_str(t);
+        buffer.guess_segment_properties();
+        let shaped = shaper.shape(buffer, ShapeOptions::new());
+        widest = widest.max(shaped.glyph_positions().iter().map(|p| p.x_advance as f32).sum());
+        count += 1;
+    }
+    Ok((widest / upem, line * count as f32 / upem))
+}
+
 /// Draw `text` (one or more lines) with face `index` of `font` at `px` texels per em, cropped to
 /// the ink with a margin of a tenth of an em.
 pub fn render_text(font: &[u8], index: u32, text: &str, px: f32) -> Result<TextImage, String> {
+    render_text_in_layout(font, index, text, px).map(|(image, _)| image)
+}
+
+/// Where a text's layout lies in its drawn image, in texels: the left edge (the widest line's pen
+/// start) and the first line's baseline (the next lines a line height of [`measure_text`] below).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutCorner {
+    pub left: f32,
+    pub baseline: f32,
+}
+
+/// The font's typographic ascender and descender (OS/2 `sTypoAscender`, `sTypoDescender`: the
+/// descender negative) in ems; the line metrics [`measure_text`] spaces lines by when the font has
+/// no OS/2 table.
+pub fn typo_extent(font: &[u8], index: u32) -> Result<(f32, f32), String> {
+    use skrifa::raw::TableProvider;
+    let font = FontRef::from_index(font, index).map_err(|e| format!("not a usable font: {e}"))?;
+    let m = font.metrics(Size::unscaled(), LocationRef::default());
+    let upem = f32::from(m.units_per_em.max(1));
+    let (ascent, descent) = match font.os2() {
+        Ok(os2) => (f32::from(os2.s_typo_ascender()), f32::from(os2.s_typo_descender())),
+        Err(_) => (m.ascent, m.descent),
+    };
+    Ok((ascent / upem, descent / upem))
+}
+
+/// [`render_text`], with where the layout lies in the image.
+pub fn render_text_in_layout(font: &[u8], index: u32, text: &str, px: f32) -> Result<(TextImage, LayoutCorner), String> {
     const INK_MARGIN_EM: f32 = 0.1;
 
     let text = text.trim_end();
@@ -101,7 +155,9 @@ pub fn render_text(font: &[u8], index: u32, text: &str, px: f32) -> Result<TextI
 
     let (width, height) = ((w * fit).ceil().max(1.0) as u32, (h * fit).ceil().max(1.0) as u32);
 
-    Ok(TextImage { width, height, coverage: fill(pen.edges, width as usize, height as usize)? })
+    // the first line's baseline is at 0 before the crop
+    let corner = LayoutCorner { left: (margin - lo.0) * fit, baseline: (margin - lo.1) * fit };
+    Ok((TextImage { width, height, coverage: fill(pen.edges, width as usize, height as usize)? }, corner))
 }
 
 /// Line segments (texel space, y down) collected from glyph outlines: font units times `scale`
@@ -245,6 +301,43 @@ fn span(row: &mut [f32], x0: f32, x1: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measures_the_widest_line_and_every_line() {
+        let font = epaint_default_fonts::HACK_REGULAR;
+        let (one, line) = measure_text(font, 0, "H").unwrap();
+        let (two, _) = measure_text(font, 0, "HH").unwrap();
+        let (wide, lines) = measure_text(font, 0, "H\nHH").unwrap();
+
+        assert!((two - 2.0 * one).abs() < 1e-4);
+        assert_eq!(wide, two);
+        assert!((lines - 2.0 * line).abs() < 1e-4);
+        assert!(measure_text(font, 0, " ").is_err());
+    }
+
+    #[test]
+    fn the_layout_starts_a_left_bearing_before_the_ink() {
+        let font = epaint_default_fonts::HACK_REGULAR;
+        let (image, corner) = render_text_in_layout(font, 0, "H", 100.0).unwrap();
+
+        // the margin is a tenth of an em; H has a small positive left bearing
+        assert!(corner.left > 0.0 && corner.left < 10.0, "{corner:?}");
+        assert_eq!(image, render_text(font, 0, "H", 100.0).unwrap());
+    }
+
+    #[test]
+    fn the_baseline_lies_under_the_ink_by_its_height() {
+        let font = epaint_default_fonts::HACK_REGULAR;
+        let (h_image, h) = render_text_in_layout(font, 0, "H", 100.0).unwrap();
+        let (x_image, x) = render_text_in_layout(font, 0, "x", 100.0).unwrap();
+
+        // H and x stand on the baseline: the ink ends there, then the tenth of an em margin
+        assert!((h_image.height as f32 - h.baseline - 10.0).abs() <= 1.0, "{h:?} {}", h_image.height);
+        assert!((x_image.height as f32 - x.baseline - 10.0).abs() <= 1.0, "{x:?} {}", x_image.height);
+        assert!(x.baseline < h.baseline);
+        let (ascent, descent) = typo_extent(font, 0).unwrap();
+        assert!(ascent > 0.5 && descent < 0.0, "{ascent} {descent}");
+    }
 
     #[test]
     fn spans_spread_partial_texels() {

@@ -39,6 +39,7 @@ use crate::replay::brush::StepTarget;
 use crate::replay::{PaintMode, REPLAYED, ReplayJob, ReplayStep, ReplayTarget};
 use crate::resources::{MeshMapAlias, mesh_map_alias};
 use crate::status::Status;
+use crate::text_source;
 
 /// A layer's mapped content.
 pub struct Mapped {
@@ -627,6 +628,20 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
                         Ok(s) => Some(s),
                         Err(why) => {
                             status.and(&why);
+                            None
+                        }
+                    }
+                }
+                ProjectSource::Text(t) => {
+                    status.and(&mapped.status);
+                    let ink = if c.components() == 3 { text_source::Ink::Colour } else { text_source::Ink::Scalar };
+                    match text_source::load(self.input.images, t, ink, self.input.text) {
+                        Ok(drawn) => {
+                            status.and(&drawn.status);
+                            Some(Source::image(drawn.loaded.name))
+                        }
+                        Err(why) => {
+                            status.and(&Status::not_computable(Blocker::feature("unreadable-text", why)));
                             None
                         }
                     }

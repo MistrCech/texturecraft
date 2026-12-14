@@ -527,8 +527,16 @@ fn run_kept(
     let publish = |preview| progress.publish_preview(preview);
     let preview = progress.preview.as_ref().map(|_| &publish as &(dyn Fn(StoredPreview) + Sync));
     let replayer = crate::import_replay::CancellableReplayer::new(progress.cancel.clone());
-    let mut hooks =
-        Hooks { progress: &report, cancel: &progress.cancel, replay: Some(&replayer), kept_cooks: kept, trace: progress.cook_trace(), accelerator, preview };
+    let mut hooks = Hooks {
+        progress: &report,
+        cancel: &progress.cancel,
+        replay: Some(&replayer),
+        kept_cooks: kept,
+        trace: progress.cook_trace(),
+        accelerator,
+        preview,
+        text: Some(&crate::import_text::PaintText),
+    };
     let imported = convert(&mut hooks).map_err(|(e, path)| match (e, path) {
         (texturecraft_import::ImportError::Cancelled, _) => bad(ID, CANCELLED),
         (e, Some(path)) => bad(ID, format!("{path}: {e}")),

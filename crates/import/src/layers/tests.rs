@@ -129,6 +129,7 @@ fn build(layers: Vec<ProjectLayer>) -> ImportedStack {
         graphs: None,
         geometry: None,
         layers_done: None,
+        text: None,
     };
     import(&set(layers), &input, 10)
 }
@@ -353,6 +354,7 @@ fn build_replaying(layers: Vec<ProjectLayer>) -> ImportedStack {
         graphs: None,
         geometry: None,
         layers_done: None,
+        text: None,
     };
     import(&set(layers), &input, 10)
 }
@@ -467,6 +469,7 @@ fn a_decompiled_fill_lays_each_channel_with_its_own_blend() {
         graphs: Some(&lib),
         geometry: None,
         layers_done: None,
+        text: None,
     };
     let blending = vec![blend(BASE, 2, 1.0), blend(HEIGHT, 4, 1.0)];
     let l = layer(1, "Strata", ProjectLayerKind::Paint, vec![fill(2, BASE | HEIGHT, vec![procedural(BASE | HEIGHT, "strata")], blending)]);
@@ -607,6 +610,7 @@ fn build_with_mesh(layers: Vec<ProjectLayer>, mesh: &texturecraft_geom::Mesh) ->
         graphs: None,
         geometry: Some(&geometry),
         layers_done: None,
+        text: None,
     };
     import(&set(layers), &input, 10)
 }
@@ -630,6 +634,7 @@ fn a_mask_group_of_strokes_with_polygon_fills_above_them_is_one_paint_effect() {
             graphs: None,
             geometry: Some(&geometry),
             layers_done: None,
+            text: None,
         };
         import(&set(vec![l]), &input, 10)
     };

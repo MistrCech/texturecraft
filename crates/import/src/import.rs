@@ -158,6 +158,8 @@ pub struct Hooks<'h> {
     pub accelerator: Option<std::sync::Arc<dyn texturecraft_compose::graphs::GraphAccelerator>>,
     /// Publishes the saved material before translating the editable stack.
     pub preview: Option<&'h (dyn Fn(StoredPreview) + Sync)>,
+    /// Draws text sources; `None` keeps them placeholders.
+    pub text: Option<&'h dyn crate::text_source::TextRenderer>,
 }
 
 impl Hooks<'_> {
@@ -688,6 +690,7 @@ fn build_set(
                 graphs: ctx.graphs,
                 geometry: Some(&geometry),
                 layers_done: Some(&done),
+                text: ctx.hooks.text,
             };
             // the layers as they are translated (brush tips render here)
             let expected = layer_count(&project_set.layers) as f32;

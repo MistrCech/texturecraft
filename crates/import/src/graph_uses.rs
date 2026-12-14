@@ -38,6 +38,9 @@ pub const NOT_COMPUTED: &str = "compiled graphs are kept as placeholders";
 /// value (they start with this).
 const SEED_INPUT: &str = "$randomseed";
 const SYSTEM_PREFIX: char = '$';
+/// What a graph input reads from a mesh map slot that holds no map: white (measured on a set with no mesh maps, whose
+/// "light" masks came out full where white feeds them and empty where black does).
+const EMPTY_MESH_MAP: [f32; 3] = [1.0; 3];
 
 /// Whether the import runs the project's graphs or keeps them as placeholders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -159,6 +162,12 @@ impl Cook<'_, '_> {
                     None => None,
                 },
                 Some(ProjectSource::Bitmap(b)) if !b.url.is_empty() && baked_map_for(name).is_none() => self.bitmap(&b.url),
+                // a mesh map input on an empty slot reads what the original reads there, not the map the project may
+                // bake later
+                Some(ProjectSource::Bitmap(b)) if matches!(mesh_map_alias(&b.url, self.input.mesh_maps), MeshMapAlias::Unassigned(_)) => {
+                    self.status.and(&Status::approximated("a graph input on an empty mesh map slot read as white"));
+                    Some(GraphInput::Constant(EMPTY_MESH_MAP))
+                }
                 Some(ProjectSource::Reference(rs)) if !is_dangling(rs) => match reads.anchors && depth == 0 {
                     true => self.anchor(rs),
                     false => {
@@ -168,6 +177,10 @@ impl Cook<'_, '_> {
                 },
                 Some(ProjectSource::Other(raw)) => {
                     self.block(Blocker::class(&raw.class, format!("input {name} of \"{}\"", p.name())));
+                    None
+                }
+                Some(ProjectSource::Text(_)) => {
+                    self.block(Blocker::feature("graph-input-text", format!("text in input {name} of \"{}\"", p.name())));
                     None
                 }
                 _ => None,
@@ -187,7 +200,7 @@ impl Cook<'_, '_> {
     /// texture space).
     fn bitmap(&mut self, url: &str) -> Option<GraphInput> {
         let url = match mesh_map_alias(url, self.input.mesh_maps) {
-            MeshMapAlias::Unassigned(_) => return Some(GraphInput::Constant([0.0; 3])),
+            MeshMapAlias::Unassigned(_) => return Some(GraphInput::Constant(EMPTY_MESH_MAP)),
             MeshMapAlias::Assigned(u) => u,
             MeshMapAlias::Unknown => {
                 self.block(Blocker::feature("mesh-map-alias", "graph input from an unknown mesh map slot"));
@@ -291,6 +304,16 @@ pub fn fill_sources(input: &SetInput, anchors: &Anchors, source: &ProceduralSour
 
 /// A procedural source of a fill in a mask (a mask generator), laid on through `projection`.
 pub fn mask_generator(input: &SetInput, anchors: &Anchors, source: &ProceduralSource, projection: Projection) -> GraphUse {
+    mask_graph(input, anchors, source, projection, false)
+}
+
+/// The graph a brush painting `source` into a mask lays: the mask generator's grey output, with the material's coverage
+/// output kept (a stamp's shape: the replay reads it in each dab's square).
+pub fn brush_mask(input: &SetInput, anchors: &Anchors, source: &ProceduralSource) -> GraphUse {
+    mask_graph(input, anchors, source, Projection::default(), true)
+}
+
+fn mask_graph(input: &SetInput, anchors: &Anchors, source: &ProceduralSource, projection: Projection, coverage: bool) -> GraphUse {
     let graph = name_of(source.procedural.as_ref());
     let label = format!("mask generator \"{graph}\"");
     let Some(p) = source.procedural.as_ref() else { return placeholder(label.clone(), graph.clone(), Status::not_computable(Blocker::graph(&graph, label))) };
@@ -306,6 +329,10 @@ pub fn mask_generator(input: &SetInput, anchors: &Anchors, source: &ProceduralSo
     }
     r.output = mono_output(p, &g.graph);
     r.keep.extend(r.output.clone());
+    if coverage {
+        r.alpha_output = alpha_output(p, &g.graph);
+        r.keep.extend(r.alpha_output.clone());
+    }
     GraphUse { effect: EffectKind::Graph { graph: r, projection }, status: cook.status, graph }
 }
 
@@ -578,6 +605,7 @@ mod tests {
             graphs: lib,
             geometry: None,
             layers_done: None,
+            text: None,
         };
         let mut anchors = Anchors::new();
         anchors.insert(7, AnchorInfo { id: LayerId(70), in_mask: false, status: Status::Exact });
@@ -639,6 +667,21 @@ mod tests {
         assert_eq!((n.name.as_str(), n.output.as_deref()), ("noise", Some("output")));
         assert_eq!(n.params.get("scale"), Some(&GraphValue::Float(4.0)));
         assert_eq!(r.output.as_deref(), Some("output"));
+    }
+
+    #[test]
+    fn a_mesh_map_input_on_an_empty_slot_reads_white() {
+        use texturecraft_import_reader::model::BitmapSource;
+        let d = graph("light", &["world_space_normals", "position"], &["output"]);
+        let mut p = procedural("light");
+        let slot = ProjectSource::Bitmap(BitmapSource { uid: None, channels: ChannelMask(1), url: "resourcealias:Position".into() });
+        p.inputs = vec![input("position", slot)];
+        let lib = library(vec![("light", d)]);
+        // the set lists no mesh map slots at all (`mesh_maps` empty): the original reads the slot as empty
+        let g = with(Some(&lib), |i, a| mask_generator(i, a, &source(p), Projection::default()));
+        let EffectKind::Graph { graph: r, .. } = &g.effect else { panic!("a graph effect: {g:?}") };
+        assert_eq!(r.inputs[&1], GraphInput::Constant([1.0; 3]));
+        assert_eq!(r.inputs[&0], GraphInput::Baked(texturecraft_core::BakedMap::WorldNormal), "nothing feeds it: the map of its name");
     }
 
     #[test]

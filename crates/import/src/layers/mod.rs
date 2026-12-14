@@ -48,6 +48,8 @@ pub struct SetInput<'a> {
     pub geometry: Option<&'a crate::polygon_fill::geometry::SetGeometry<'a>>,
     /// Counts the layers translated (once per layer and pass), for a progress display; `None` counts nothing.
     pub layers_done: Option<&'a std::sync::atomic::AtomicUsize>,
+    /// Draws text sources; `None` keeps them placeholders.
+    pub text: Option<&'a dyn crate::text_source::TextRenderer>,
 }
 
 /// One anchor of the set: the effect id it became, whether it sits in a mask, and how exactly what it holds is
@@ -88,7 +90,7 @@ impl crate::replay::SourceGraphs for LayerSources<'_> {
     }
 
     fn mask(&self, source: &texturecraft_import_reader::model::ProceduralSource) -> Result<texturecraft_core::GraphRef, Blocker> {
-        let used = crate::graph_uses::mask_generator(self.input, self.anchors, source, texturecraft_core::Projection::default());
+        let used = crate::graph_uses::brush_mask(self.input, self.anchors, source);
         match used.effect {
             EffectKind::Graph { graph, .. } => Ok(graph),
             _ => Err(graph_blocker(source, &used.status)),

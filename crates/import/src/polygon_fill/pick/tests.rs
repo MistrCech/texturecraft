@@ -187,3 +187,21 @@ fn hostile_hits_pick_nothing_or_fail() {
     let empty = SetGeometry::new(&m, 7, &[]);
     assert_eq!(list(&pick(&empty, &hit(HitShape::Point([0.4, 0.1]), HitGranularity::Mesh, StrokeView::Uv, [0.0; 16])).unwrap()), []);
 }
+
+#[test]
+fn uv_picks_add_their_symmetry_copies_in_3d() {
+    let m = mesh();
+    let g = SetGeometry::new(&m, 0, &[POLYGONS.to_vec(), POLYGONS.to_vec()]);
+    let mirrored = |matrix: [f32; 16]| {
+        let mut h = hit(HitShape::Point([0.4, 0.1]), HitGranularity::Polygon, StrokeView::Uv, [0.0; 16]);
+        h.duplicate_count = 1;
+        h.duplicate_matrix = matrix;
+        list(&pick(&g, &h).unwrap())
+    };
+    // the quads mirror each other across x = 1: the click's copy lands on the second quad, whose polygon it grows to
+    assert_eq!(mirrored(MIRROR_X1), [(0, vec![0, 1]), (1, vec![0, 1])]);
+    // across x = 10 nothing lies where the copy lands
+    let mut far = MIRROR_X1;
+    far[12] = 20.0;
+    assert_eq!(mirrored(far), [(0, vec![0, 1])]);
+}

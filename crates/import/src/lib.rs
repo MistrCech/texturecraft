@@ -45,6 +45,7 @@ pub mod safety_net;
 pub mod sets;
 pub mod status;
 pub mod stored;
+pub mod text_source;
 pub mod uv_tiles;
 
 pub use error::{ImportError, PartError};

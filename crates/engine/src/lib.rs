@@ -47,6 +47,7 @@ pub mod id_mask_view;
 pub mod import_cmds;
 pub mod import_library_cmds;
 pub mod import_replay;
+pub mod import_text;
 pub mod inspect;
 pub mod instance_cmds;
 pub mod layer_cmds;

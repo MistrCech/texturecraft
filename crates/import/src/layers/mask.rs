@@ -27,6 +27,7 @@ use crate::replay::brush::StepTarget;
 use crate::replay::{PaintMode, ReplayJob, ReplayTarget};
 use crate::resources::{MeshMapAlias, mesh_map_alias, split_resource_url};
 use crate::status::Status;
+use crate::text_source;
 
 /// The mask for a layer (`None` = no mask) and how exact it is.
 pub struct MaskOutcome {
@@ -447,6 +448,18 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
                 self.push(Some(&fill.header), EffectKind::Fill { source: Source::Uniform([v; 3]), projection, sampling: Sampling::SAVED_BEFORE }, on);
             }
             ProjectSource::Bitmap(b) => self.bitmap(fill, b, counts, on, mapped),
+            ProjectSource::Text(t) => match text_source::load(self.input.images, t, text_source::Ink::Mask, self.input.text) {
+                Ok(drawn) => {
+                    self.note(counts, &mapped.status);
+                    self.note(counts, &drawn.status);
+                    let source = Source::image(drawn.loaded.name);
+                    self.push(Some(&fill.header), EffectKind::Fill { source, projection, sampling: Sampling::SAVED_BEFORE }, on);
+                }
+                Err(why) => {
+                    let why = Status::not_computable(Blocker::feature("unreadable-text", why));
+                    self.placeholder(Some(&fill.header), "text", "the text could not be drawn", on, why);
+                }
+            },
             ProjectSource::Procedural(p) => {
                 let mut g = graph_uses::mask_generator(self.input, self.anchors, p, projection);
                 if let EffectKind::Graph { graph, .. } = &mut g.effect {

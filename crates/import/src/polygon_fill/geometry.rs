@@ -121,6 +121,8 @@ pub struct SetGeometry<'m> {
     pub mesh: &'m Mesh,
     pub parts: Vec<GeometryPart>,
     bvh: OnceLock<Bvh>,
+    /// Every triangle's centroid with its part and local index, sorted by x.
+    centroids: OnceLock<Vec<(Vec3, usize, usize)>>,
 }
 
 impl<'m> SetGeometry<'m> {
@@ -138,7 +140,7 @@ impl<'m> SetGeometry<'m> {
                 GeometryPart { name: s.name.clone(), first: (s.start / 3) as usize, count, faces, topology: OnceLock::new() }
             })
             .collect();
-        SetGeometry { mesh, parts, bvh: OnceLock::new() }
+        SetGeometry { mesh, parts, bvh: OnceLock::new(), centroids: OnceLock::new() }
     }
 
     /// The corner positions of triangle `t` of part `p`.
@@ -224,6 +226,33 @@ impl<'m> SetGeometry<'m> {
             (Some(x), Some(y)) => same(x[0], y[0]) && same(x[1], y[1]),
             _ => false,
         }
+    }
+
+    /// The triangle (part, local index) whose centroid lies nearest `q`, if one lies within `reach`.
+    pub fn triangle_near(&self, q: Vec3, reach: f32) -> Option<(usize, usize)> {
+        let all = self.centroids.get_or_init(|| {
+            let mut all: Vec<(Vec3, usize, usize)> = Vec::new();
+            for (p, part) in self.parts.iter().enumerate() {
+                for t in 0..part.count {
+                    if let Some([a, b, c]) = self.corners(part, t) {
+                        all.push(((a + b + c) / 3.0, p, t));
+                    }
+                }
+            }
+            all.sort_by(|x, y| x.0.x.total_cmp(&y.0.x));
+            all
+        });
+        if !(reach.is_finite() && q.is_finite()) {
+            return None;
+        }
+        let from = all.partition_point(|(c, _, _)| c.x < q.x - reach);
+        let to = all.partition_point(|(c, _, _)| c.x <= q.x + reach);
+        all.get(from..to)?
+            .iter()
+            .map(|(c, p, t)| (c.distance_squared(q), *p, *t))
+            .filter(|(d, _, _)| *d <= reach * reach)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, p, t)| (p, t))
     }
 
     /// The part and local triangle of mesh triangle `global`.
