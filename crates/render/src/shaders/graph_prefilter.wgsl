@@ -3,6 +3,9 @@ fn graph_finite(value: f32) -> bool {
     return abs(value) <= 3.402823466e38;
 }
 
+// texturecraft_core::rules::MEASURED_GRAPH_FOOTPRINT: under the measured rules a graph fill reads a sharper mip level
+const MEASURED_GRAPH_FOOTPRINT: f32 = 0.5358867;
+
 fn graph_prefilters(layer: Operation) -> bool {
     return layer.ids.y == IMAGE_SOURCE_OPCODE && is_graph_image(layer.ids.w) && layer.ext.x != 0u;
 }
@@ -118,7 +121,7 @@ fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>) -> vec4<f32
     var probes = 1u;
     if tap.footprint > 0.0 {
         let side = f32(max(srgb[image], srgb[image + 1u]));
-        let footprint = tap.footprint * side;
+        let footprint = tap.footprint * side * select(1.0, MEASURED_GRAPH_FOOTPRINT, measured_blend);
         let flags = srgb[image + 2u];
         if footprint > 1.0 && graph_finite(footprint) {
             probes = tap.probes;

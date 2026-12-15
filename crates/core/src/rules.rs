@@ -52,10 +52,27 @@ pub enum BlendRules {
     ///   `t w (1 - a) + b a (1 - w) + f(b, t) w a` ([`mix_over`]), so over nothing it shows its own value whatever its
     ///   mode. A folder that does not pass through composites its children on their own, from nothing, and lays the
     ///   result over the stack below with its own mode.
+    /// - A graph fill read smaller than it was cooked takes a sharper mip level ([`MEASURED_GRAPH_FOOTPRINT`]).
     Measured,
 }
 
+/// Under [`BlendRules::Measured`] a prefiltered graph fill's footprint counts as this share of the texel: 2^-0.9, the
+/// mip level 0.9 sharper than the texel's own. Measured with `verify` against the stored results of three projects
+/// (T-Shirt, USV2_BadDragon, Normal Baggy Techware; tiled fabric graphs): in each the error is least at a level
+/// 0.9 to 1.0 sharper and grows on both sides (0.7, 1.25). Height mean error 2.31, 1.87, 1.82 at the texel's own
+/// level against 0.50, 0.60, 0.46 at this one.
+pub const MEASURED_GRAPH_FOOTPRINT: f32 = 0.535_886_7;
+
 impl BlendRules {
+    /// The footprint a prefiltered graph fill reads its mip levels by under these rules: `footprint` (image units per
+    /// texel) as TextureCraft's own rules take it, [`MEASURED_GRAPH_FOOTPRINT`] of it under the measured ones.
+    pub fn graph_footprint(self, footprint: f32) -> f32 {
+        match self {
+            BlendRules::Native => footprint,
+            BlendRules::Measured => footprint * MEASURED_GRAPH_FOOTPRINT,
+        }
+    }
+
     /// One component of a separable blend under these rules (non-separable modes act as `Normal`).
     pub fn blend1(self, mode: BlendMode, a: f32, b: f32) -> f32 {
         match self {

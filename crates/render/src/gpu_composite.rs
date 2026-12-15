@@ -3710,7 +3710,12 @@ mod procedural_tests {
             ..Default::default()
         };
         scaled.insert_layer(0, Layer::new(id, "Scale", LayerKind::Fill(fill), &channels), None, true).unwrap();
-        for projection in projections {
+        // the measured rules read the filtered graph at a sharper mip level, on the GPU as on the CPU
+        for (rules, projection) in [CompositeRules::default(), CompositeRules::measured(HeightNormal::Backward)]
+            .into_iter()
+            .flat_map(|rules| projections.iter().map(move |projection| (rules, projection.clone())))
+        {
+            scaled.rules = rules;
             let LayerKind::Fill(fill) = &mut scaled.layers.get_mut(&id).unwrap().kind else { panic!("expected the graph fill") };
             fill.projection = projection;
             let inputs = Inputs { project: &scaled, block_scales: scaled.texture_sets[0].block_scales(), ..inputs };
@@ -3724,8 +3729,12 @@ mod procedural_tests {
             let expected = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::Orm, 0, 0);
             let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][1]).unwrap();
             let sample = ((10 * TILE + 10) * 4) as usize;
-            assert!(expected[sample + 1].abs_diff(128) <= 2, "the filtered graph should average to gray");
-            assert!(expected[sample + 1].abs_diff(expected[sample + 2]) > 100, "the unfiltered graph should keep its contrast");
+            if rules.is_native() {
+                assert!(expected[sample + 1].abs_diff(128) <= 2, "the filtered graph should average to gray");
+                assert!(expected[sample + 1].abs_diff(expected[sample + 2]) > 100, "the unfiltered graph should keep its contrast");
+            } else {
+                assert!(expected[sample + 1].abs_diff(128) > 30, "the measured rules read a sharper level: {}", expected[sample + 1]);
+            }
             for (index, (gpu, cpu)) in actual.iter().zip(expected).enumerate() {
                 assert!(gpu.abs_diff(cpu) <= 2, "scaled graph sample {index}: GPU {gpu}, CPU {cpu}");
             }

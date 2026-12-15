@@ -4500,7 +4500,7 @@ impl<'a, 'b> Texel<'a, 'b> {
         }
 
         let (coords, _) = self.projected(projection);
-        let footprint = if unfiltered { 0.0 } else { self.footprint(projection) };
+        let footprint = if unfiltered { 0.0 } else { self.inp.project.rules.blend.graph_footprint(self.footprint(projection)) };
         let cooked = cooked?;
         let mut sum = [0.0f32; 4];
         for (uv, weight) in self.image_uvs(projection, &coords).into_iter().filter(|(_, weight)| *weight > 0.0) {
@@ -4628,7 +4628,10 @@ impl<'a, 'b> Texel<'a, 'b> {
         let image = cooked.output(output)?;
         let side = image.width().max(image.height());
         let wrap = p.sampling_repeat().axes();
-        Some(self.placed_read(p, |tap| placed::filtered(tap, side, unfiltered, |uv, footprint| cooked.sample_wrapped(output, uv.x, uv.y, footprint, wrap))))
+        let rules = self.inp.project.rules.blend;
+        Some(self.placed_read(p, |tap| {
+            placed::filtered(tap, side, unfiltered, |uv, footprint| cooked.sample_wrapped(output, uv.x, uv.y, rules.graph_footprint(footprint), wrap))
+        }))
     }
 
     /// An image through placed projection `p` (bilinear per tap).
@@ -7813,6 +7816,30 @@ mod tests {
         assert!((filtered - 0.5).abs() < 0.02, "a texel spanning the whole image reads its mean: {filtered}");
         let unfiltered = roughness(true);
         assert!(unfiltered < 0.02, "bilinear at the texel's centre: {unfiltered}");
+    }
+
+    #[test]
+    fn measured_rules_read_minified_graph_fills_a_sharper_level() {
+        // white on the left half of the image, black on the right
+        let halves = "format 3\nsize 64\nsubgraph c\nmeta kind \"function\"\nnode 2 f_pos\nnode 3 f_swizzle a=@2 mask=\"x\"\nnode 4 f_float v=0.5\nnode 5 f_lt a=@3 b=@4\nnode 1 f_out in=@5\nend\nnode 1 pixel_processor fn=\"c\"\noutput out 1\n";
+        let mut graphs = GraphStore::default();
+        let key = graphs.add_text(halves);
+        let roughness = |rules: CompositeRules| {
+            let mut f = fixture();
+            f.project.rules = rules;
+            let id = fill_layer(&mut f.project, [0.0; 3], 0.0);
+            if let Some(LayerKind::Fill(fill)) = f.project.layers.get_mut(&id).map(|l| &mut l.kind) {
+                fill.sources.insert(Channel::Roughness, Source::Graph(Box::new(GraphRef::new(key.clone(), "halves"))));
+                // the image once per texel, each texel's centre on the black half
+                fill.projection = Projection::Uv { scale: [64.0, 64.0], rotation: 0.0, offset: [0.25, 0.0] };
+            }
+            run_with(&f, &graphs).value(Channel::Roughness, 10, 10)[0]
+        };
+        let native = roughness(CompositeRules::default());
+        assert!((native - 0.5).abs() < 0.02, "the texel's own level, the 1 x 1 mean: {native}");
+        // 0.9 levels sharper: mostly the 2 x 2 level, its black texel
+        let measured = roughness(CompositeRules::measured(HeightNormal::Native));
+        assert!((measured - 0.05).abs() < 0.02, "a sharper level: {measured}");
     }
 
     #[test]
