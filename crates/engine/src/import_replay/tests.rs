@@ -121,6 +121,20 @@ fn a_3d_view_stroke_paints_where_its_camera_saw_it() {
 }
 
 #[test]
+fn a_3d_view_click_lays_a_dab_unless_the_tip_follows_the_path() {
+    let mesh = wall();
+    let c = RES / 2;
+    let mut click = mask_job(vec![stroke(camera(Vec3::Y), &[[0.0, 0.0]])]);
+    assert!(mask_at(&replay(&mesh, &[click.clone()])[0], c, c).1 > 0.9, "a click lays a dab");
+    click.steps[0].brush.follow = true;
+    assert_eq!(mask_at(&replay(&mesh, &[click.clone()])[0], c, c).1, 0.0, "following the path, a click lays nothing");
+    click.steps[0].strokes[0] = stroke(camera(Vec3::Y), &[[0.0, 0.0], [0.0, 0.0]]);
+    assert_eq!(mask_at(&replay(&mesh, &[click.clone()])[0], c, c).1, 0.0, "nor does a stroke that never moves");
+    click.steps[0].strokes[0] = stroke(camera(Vec3::Y), &[[-0.1, 0.0], [0.1, 0.0]]);
+    assert!(mask_at(&replay(&mesh, &[click])[0], c, c).1 > 0.9, "a drag does");
+}
+
+#[test]
 fn a_rolled_camera_turns_its_strokes_on_the_mesh() {
     // the camera's up is +x: its right is −y, so a stroke across the view runs down the wall
     let mesh = wall();

@@ -758,8 +758,13 @@ fn lay_mesh_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &Repla
 }
 
 /// A 3D-view stroke's dabs through TextureCraft's [`Stroke`], fed point by point, handed to `lay` in order batch by
-/// batch; each batch's symmetry copies after its originals when `copies`.
+/// batch; each batch's symmetry copies after its originals when `copies`. A stroke that never moves lays nothing when
+/// its tip follows the path: there is no way to follow (measured: a zipper stamp clicked once with its symmetry copy
+/// leaves nothing in the reference's result, on one project).
 fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, camera: &ViewCamera, copies: bool, mut lay: impl FnMut(&[Stamp])) {
+    if brush.follow && stroke.points.windows(2).all(|w| w[0].position == w[1].position) {
+        return;
+    }
     let (mut settings, size_scale) = settings(brush, stroke.lazy * VIEWPORT_HEIGHT);
     settings.hardness = tip.hardness;
     settings.alpha = tip.alpha;
