@@ -71,7 +71,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             anchor_source(s, CMD, layer, anchor, channel)?;
         }
 
-        if let Some(missing) = effect.images_read().find(|name| !s.images.contains_key(*name)) {
+        if let Some(missing) = effect.images_read().find(|name| !s.images.contains_key(name)) {
             return Err(bad(CMD, format!("no image resource `{missing}` (the copied mask reads it; import it first)")));
         }
     }
