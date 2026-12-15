@@ -689,6 +689,7 @@ fn build_set(
                 replay,
                 graphs: ctx.graphs,
                 geometry: Some(&geometry),
+                resolution,
                 layers_done: Some(&done),
                 text: ctx.hooks.text,
             };

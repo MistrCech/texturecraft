@@ -44,8 +44,10 @@ pub struct SetInput<'a> {
     pub replay: bool,
     /// The project's graphs, decompiled; `None` keeps graph uses placeholders.
     pub graphs: Option<&'a crate::graph_library::GraphLibrary>,
-    /// The set's mesh parts, for polygon-fill picks; `None` keeps polygon fills placeholders.
+    /// The set's mesh parts, for polygon-fill picks and the UV mask; `None` keeps polygon fills placeholders.
     pub geometry: Option<&'a crate::polygon_fill::geometry::SetGeometry<'a>>,
+    /// The set's width in texels: the side images the import draws for the set's graphs (the UV mask) have.
+    pub resolution: u32,
     /// Counts the layers translated (once per layer and pass), for a progress display; `None` counts nothing.
     pub layers_done: Option<&'a std::sync::atomic::AtomicUsize>,
     /// Draws text sources; `None` keeps them placeholders.

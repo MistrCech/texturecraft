@@ -25,8 +25,9 @@ use super::{ReplayTip, StencilImage};
 use crate::graph_library::GraphLibrary;
 use crate::resources::ProjectImages;
 
-/// Side of a drawn tip image.
-pub const TIP_SIDE: u32 = 256;
+/// Side of a drawn tip image (Measured: an `arrow_circle` stamp ~470 texels across on a 2048 set comes out with edges
+/// ~2 texels softer than the original's from 256; 512, 1024 and 2048 all match its edges, 512 the closest).
+pub const TIP_SIDE: u32 = 512;
 /// Longest side a bitmap tip keeps (larger ones are box-reduced).
 pub const MAX_BITMAP_SIDE: u32 = 1024;
 /// Side of a stencil drawn by its graph (it spans the whole view, so finer than a tip), and the longest side a bitmap

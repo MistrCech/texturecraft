@@ -128,6 +128,7 @@ fn build(layers: Vec<ProjectLayer>) -> ImportedStack {
         replay: false,
         graphs: None,
         geometry: None,
+        resolution: 256,
         layers_done: None,
         text: None,
     };
@@ -383,6 +384,7 @@ fn build_replaying(layers: Vec<ProjectLayer>) -> ImportedStack {
         replay: true,
         graphs: None,
         geometry: None,
+        resolution: 256,
         layers_done: None,
         text: None,
     };
@@ -498,6 +500,7 @@ fn a_decompiled_fill_lays_each_channel_with_its_own_blend() {
         replay: false,
         graphs: Some(&lib),
         geometry: None,
+        resolution: 256,
         layers_done: None,
         text: None,
     };
@@ -639,6 +642,7 @@ fn build_with_mesh(layers: Vec<ProjectLayer>, mesh: &texturecraft_geom::Mesh) ->
         replay: false,
         graphs: None,
         geometry: Some(&geometry),
+        resolution: 256,
         layers_done: None,
         text: None,
     };
@@ -663,6 +667,7 @@ fn a_mask_group_of_strokes_with_polygon_fills_above_them_is_one_paint_effect() {
             replay: true,
             graphs: None,
             geometry: Some(&geometry),
+            resolution: 256,
             layers_done: None,
             text: None,
         };

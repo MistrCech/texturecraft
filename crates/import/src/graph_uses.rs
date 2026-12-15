@@ -185,15 +185,35 @@ impl Cook<'_, '_> {
                 }
                 _ => None,
             };
-            let fed = fed.or_else(|| baked_map_for(name).map(GraphInput::Baked)).or_else(|| {
-                // nothing feeds it: the colour the input declares
-                d.image_defaults.get(k as usize).copied().flatten().map(GraphInput::Constant)
-            });
+            let fed = fed
+                .or_else(|| baked_map_for(name).map(GraphInput::Baked))
+                .or_else(|| if crate::uv_mask::feeds(name) { self.uv_mask() } else { None })
+                .or_else(|| {
+                    // nothing feeds it: the colour the input declares
+                    d.image_defaults.get(k as usize).copied().flatten().map(GraphInput::Constant)
+                });
             if let Some(f) = fed {
                 r.inputs.insert(k, f);
             }
         }
         r
+    }
+
+    /// The set's UV mask feeding an input the original feeds it to ([`crate::uv_mask`]): drawn once per set as a
+    /// resource of the imported project. `None` without the set's mesh.
+    fn uv_mask(&mut self) -> Option<GraphInput> {
+        let geometry = self.input.geometry?;
+        let side = self.input.resolution.max(1);
+        match self.input.images.drawn(&crate::uv_mask::key(geometry, side), "UV mask", || Ok(crate::uv_mask::draw(geometry, side))) {
+            Ok(loaded) => {
+                self.status.and(&Status::approximated("the mesh's UV mask drawn by the import (texel centres covered)"));
+                Some(GraphInput::Image(loaded.name))
+            }
+            Err(why) => {
+                self.block(Blocker::feature("uv-mask", why));
+                None
+            }
+        }
     }
 
     /// A bitmap feeding an image input: the image as a resource of the imported project (approximated: laid on in
@@ -604,6 +624,7 @@ mod tests {
             replay: false,
             graphs: lib,
             geometry: None,
+            resolution: 256,
             layers_done: None,
             text: None,
         };
@@ -682,6 +703,49 @@ mod tests {
         let EffectKind::Graph { graph: r, .. } = &g.effect else { panic!("a graph effect: {g:?}") };
         assert_eq!(r.inputs[&1], GraphInput::Constant([1.0; 3]));
         assert_eq!(r.inputs[&0], GraphInput::Baked(texturecraft_core::BakedMap::WorldNormal), "nothing feeds it: the map of its name");
+    }
+
+    #[test]
+    fn the_uv_mask_input_reads_the_sets_uv_mask_drawn_once() {
+        let d = graph("stitcher", &["mesh_uv_mask", "curvature"], &["mask"]);
+        let lib = library(vec![("stitcher", d)]);
+        let p = procedural("stitcher");
+        // without the set's mesh nothing feeds it
+        let g = with(Some(&lib), |i, a| mask_generator(i, a, &source(p.clone()), Projection::default()));
+        let EffectKind::Graph { graph: r, .. } = &g.effect else { panic!("a graph effect: {g:?}") };
+        assert!(!r.inputs.contains_key(&0));
+        let mesh = texturecraft_geom::Mesh {
+            positions: vec![glam::Vec3::ZERO, glam::Vec3::X, glam::Vec3::Y],
+            normals: vec![glam::Vec3::Z; 3],
+            uvs: vec![glam::Vec2::new(0.0, 0.0), glam::Vec2::new(1.0, 0.0), glam::Vec2::new(0.0, 1.0)],
+            indices: vec![0, 1, 2],
+            submeshes: vec![texturecraft_geom::SubMesh { name: "Body".into(), material: 0, start: 0, count: 3 }],
+            materials: vec!["m".into()],
+            ..texturecraft_geom::Mesh::default()
+        };
+        let geometry = crate::polygon_fill::geometry::SetGeometry::new(&mesh, 0, &[]);
+        let (ch, images, options) = (channels(), ProjectImages::none(), ImportOptions::default());
+        let input = SetInput {
+            channels: &ch,
+            images: &images,
+            mesh_maps: &[],
+            parts: &[],
+            options: &options,
+            replay: false,
+            graphs: Some(&lib),
+            geometry: Some(&geometry),
+            resolution: 8,
+            layers_done: None,
+            text: None,
+        };
+        let uses: Vec<GraphUse> = (0..2).map(|_| mask_generator(&input, &Anchors::new(), &source(p.clone()), Projection::default())).collect();
+        let EffectKind::Graph { graph: r, .. } = &uses[0].effect else { panic!("a graph effect") };
+        let GraphInput::Image(name) = &r.inputs[&0] else { panic!("an image: {:?}", r.inputs) };
+        assert_eq!(r.inputs[&1], GraphInput::Baked(texturecraft_core::BakedMap::Curvature));
+        assert!(uses[0].status.is_computable() && !uses[0].status.is_exact());
+        let EffectKind::Graph { graph: again, .. } = &uses[1].effect else { panic!("a graph effect") };
+        assert_eq!(again.inputs[&0], GraphInput::Image(name.clone()), "one image for the set");
+        assert_eq!(images.files().len(), 1);
     }
 
     #[test]
