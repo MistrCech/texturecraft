@@ -7,7 +7,9 @@
 //! - **3D view**: the stroke's recorded camera becomes an orbit camera (its roll turned into the recorded points, an
 //!   off-centre projection shifted out) on a view [`VIEWPORT_HEIGHT`] pixels high; the pen's points feed a
 //!   [`texturecraft_paint::Stroke`] (picking, lazy mouse, spacing along the surface, jitter drawn from the stroke's seed
-//!   as the file's app draws it), picking only the set's own triangles.
+//!   as the file's app draws it), picking only the set's own triangles; a dab with no direction to follow turned so its
+//!   up looks straight up on the recorded view, roll included (measured: a logo stamped on a surface tilted across and
+//!   up the view sat 2° off with the view's up projected along the normal, the error of the project 18 % lower level).
 //! - **2D view**: dabs walked along the path in texels, spaced by the set's average density (measured), jittered from
 //!   the stroke's seed, laid by [`texturecraft_paint::rasterize_uv`].
 //! - **Symmetry**: copies of either view's dabs are the recorded matrix applied once more per copy, laid on the mesh
@@ -697,6 +699,14 @@ impl ViewCamera {
         Some(ViewCamera { orbit, viewport: Vec2::new(VIEWPORT_HEIGHT * aspect, VIEWPORT_HEIGHT), aspect, roll, shift })
     }
 
+    /// The recorded view's right: the orbit camera's turned by the roll.
+    fn right(&self) -> Vec3 {
+        let forward = self.orbit.forward();
+        let right = forward.cross(Vec3::Y).try_normalize().unwrap_or(Vec3::X);
+        let (s, c) = self.roll;
+        right * c + right.cross(forward) * s
+    }
+
     /// The pixel on the orbit camera's view of a recorded point (normalised device coordinates).
     fn screen(&self, ndc: [f32; 2]) -> Vec2 {
         let (x, y) = (ndc[0] + self.shift.x, ndc[1] + self.shift.y);
@@ -768,7 +778,7 @@ fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStrok
     let (mut settings, size_scale) = settings(brush, stroke.lazy * VIEWPORT_HEIGHT);
     settings.hardness = tip.hardness;
     settings.alpha = tip.alpha;
-    let mut pen = Stroke::new(&settings, &set.mesh).seeded(seeded(brush, stroke));
+    let mut pen = Stroke::new(&settings, &set.mesh).seeded(seeded(brush, stroke)).level_with(camera.right());
     pen.radius = brush.radius * size_scale;
     let ctx = PickCtx { mesh: &set.mesh, bvh: &set.bvh, camera: &camera.orbit, viewport: camera.viewport };
     let copies = if copies { symmetry(stroke) } else { Vec::new() };

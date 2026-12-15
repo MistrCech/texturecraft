@@ -126,6 +126,8 @@ pub struct Stroke {
     random: Option<StrokeRandom>,
     /// Seeded jitter: the step after the last stamp, which follows the size that stamp got.
     last_step: Option<f32>,
+    /// A view's right the stamps keep level with ([`Stroke::level_with`]); `None`: the camera's up projected.
+    level: Option<Vec3>,
     /// Every stamp emitted so far (for replay, inspect and tests).
     pub stamps: Vec<Stamp>,
 }
@@ -167,8 +169,17 @@ impl Stroke {
             last_direction: None,
             random: None,
             last_step: None,
+            level: None,
             stamps: Vec::new(),
         }
+    }
+
+    /// This stroke with stamps that have no direction to follow turned so their up looks straight up on a view whose
+    /// right is `right` (the surface direction square to `right`), instead of the camera's up projected along the
+    /// normal: the two differ on a surface tilted both across and up the view.
+    pub fn level_with(mut self, right: Vec3) -> Stroke {
+        self.level = right.try_normalize();
+        self
     }
 
     /// This stroke with its jitter drawn from `jitter`'s seed: the same seed lays the same jitter, stamp for stamp
@@ -383,7 +394,13 @@ impl Stroke {
             right.cross(forward)
         };
         let up_source = if settings.follow_path { self.last_direction.unwrap_or(camera_up) } else { camera_up };
-        let up = (up_source - normal * normal.dot(up_source)).try_normalize().unwrap_or_else(|| normal.any_orthonormal_vector());
+        let projected = || (up_source - normal * normal.dot(up_source)).try_normalize();
+        let level = self.level.filter(|_| !(settings.follow_path && self.last_direction.is_some()));
+        let levelled = level.and_then(|right| {
+            let up = normal.cross(right).try_normalize()?;
+            Some(if up.dot(right.cross(forward)) < 0.0 { -up } else { up })
+        });
+        let up = levelled.or_else(projected).unwrap_or_else(|| normal.any_orthonormal_vector());
         let unturned_tangent = up.cross(normal).try_normalize().unwrap_or_else(|| normal.any_orthonormal_vector());
 
         // Jitter: angle, size, position and flow
@@ -602,6 +619,24 @@ mod tests {
         let stamps = stroke.add(&context, Vec2::new(250.0, 200.0), 1.0);
 
         assert!(stamps.first().is_some_and(|stamp| stamp.center.distance(target) < 0.01), "the run starts at its sample");
+    }
+
+    /// On a surface tilted both across and up the view, a stamp levelled with the view looks straight up on it; the
+    /// camera's up projected along the normal leans
+    #[test]
+    fn a_levelled_stamp_looks_straight_up_on_the_view() {
+        let (mesh, bvh, camera) = ctx_parts();
+        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0) };
+        let right = camera.forward().cross(Vec3::Y).normalize();
+        let up = right.cross(camera.forward());
+        let settings = BrushSettings { size: 0.01, ..BrushSettings::default() };
+        let at = Vec2::new(240.0, 160.0);
+        let plain = Stroke::new(&settings, &mesh).add(&context, at, 1.0);
+        let levelled = Stroke::new(&settings, &mesh).level_with(right).add(&context, at, 1.0);
+        let (Some(p), Some(l)) = (plain.first(), levelled.first()) else { panic!("both strokes stamp") };
+        assert!(p.bitangent.dot(right).abs() > 0.05, "the projected up leans on the view: {}", p.bitangent.dot(right));
+        assert!(l.bitangent.dot(right).abs() < 1e-5 && l.bitangent.dot(up) > 0.0, "the levelled up looks straight up: {:?}", l.bitangent);
+        assert!(l.tangent.dot(right) > 0.0 && l.normal.dot(l.bitangent).abs() < 1e-5 && l.normal.dot(l.tangent).abs() < 1e-5);
     }
 
     /// A camera-aligned stamp on a surface the view cannot see faces that surface's side

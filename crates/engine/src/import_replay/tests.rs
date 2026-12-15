@@ -145,6 +145,15 @@ fn a_rolled_camera_turns_its_strokes_on_the_mesh() {
 }
 
 #[test]
+fn a_rolled_camera_levels_its_dabs_with_its_own_right() {
+    for (up, right) in [(Vec3::Y, Vec3::X), (Vec3::X, -Vec3::Y), (Vec3::new(1.0, 1.0, 0.0).normalize(), Vec3::new(1.0, -1.0, 0.0).normalize())] {
+        let StrokeSpace::Mesh { view, projection } = camera(up) else { unreachable!() };
+        let c = ViewCamera::new(&view, &projection, Vec3::ZERO, 1.0).unwrap();
+        assert!(c.right().distance(right) < 1e-4, "up {up}: right {}", c.right());
+    }
+}
+
+#[test]
 fn symmetry_copies_apply_the_recorded_matrix() {
     let mesh = wall();
     let mut s = stroke(camera(Vec3::Y), &[[-0.3, 0.2]]);
