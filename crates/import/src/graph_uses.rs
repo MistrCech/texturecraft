@@ -694,6 +694,7 @@ mod tests {
             levels: None,
             bindings: vec![(bit_of(Channel::Height), 0)],
             mode: 2,
+            alpha_matte: 0,
         };
         let mut p = procedural("ao");
         p.inputs = vec![input("micro_height", ProjectSource::Reference(anchor))];
@@ -716,6 +717,7 @@ mod tests {
             levels: None,
             bindings: vec![(bit_of(Channel::Height), 0)],
             mode: 2,
+            alpha_matte: 0,
         };
         let mut p = procedural("mask_editor");
         p.inputs = vec![input("mask", ProjectSource::Reference(anchor))];

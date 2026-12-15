@@ -225,7 +225,16 @@ fn brush_strokes_stay_in_the_stored_result_and_lock_the_layer() {
 }
 
 fn reference(anchor: Option<u64>) -> ReferenceSource {
-    ReferenceSource { uid: None, channels: ChannelMask(0), anchor_uid: anchor, anchor_label: String::new(), levels: None, bindings: vec![(HEIGHT, 0)], mode: 2 }
+    ReferenceSource {
+        uid: None,
+        channels: ChannelMask(0),
+        anchor_uid: anchor,
+        anchor_label: String::new(),
+        levels: None,
+        bindings: vec![(HEIGHT, 0)],
+        mode: 2,
+        alpha_matte: 0,
+    }
 }
 
 #[test]
@@ -273,6 +282,27 @@ fn anchors_inside_masks_are_recorded_and_read() {
         t.lock.is_none()
             && matches!(&t.mask.as_ref().unwrap().effects[0].kind, EffectKind::Fill { source: Source::Anchor { anchor, .. }, .. } if *anchor == anchor_id)
     );
+}
+
+#[test]
+fn an_alpha_matted_mask_reading_its_own_content_anchor_is_full_coverage() {
+    let matted = |anchor: u64| ReferenceSource { alpha_matte: 1, bindings: vec![(BASE, 0)], ..reference(Some(anchor)) };
+    // the logo layers of USV2_BadDragon: content, an anchor, and a mask reading that anchor alpha-matted
+    let mut logo = layer(1, "Logo", ProjectLayerKind::Paint, vec![fill(2, BASE, vec![uniform(BASE, [0.9; 3])], vec![])]);
+    logo.content.push(ProjectEffect::Anchor(EffectHeader { uid: Some(50), enabled: true, ..EffectHeader::default() }));
+    logo.mask = Some(ProjectMask { enabled: true, initial: MaskInitial::Black, effects: vec![fill(3, 0, vec![ProjectSource::Reference(matted(50))], vec![])] });
+    // a layer above reading the same anchor alpha-matted keeps the anchor, approximated
+    let mut top = layer(4, "Top", ProjectLayerKind::Fill, vec![fill(5, ROUGH, vec![uniform(ROUGH, [0.5; 3])], vec![])]);
+    top.mask = Some(ProjectMask { enabled: true, initial: MaskInitial::Black, effects: vec![fill(6, 0, vec![ProjectSource::Reference(matted(50))], vec![])] });
+    let stack = build(vec![logo, top]);
+    let ours = by_name(&stack, "Logo");
+    assert!(ours.lock.is_none(), "{:?}", ours.lock);
+    let m = ours.mask.as_ref().unwrap();
+    assert!(matches!(&m.effects[0].kind, EffectKind::Fill { source: Source::Uniform(v), .. } if *v == [1.0; 3]), "{:?}", m.effects[0].kind);
+    assert_eq!(stack.reports[&ours.id].fidelity, Fidelity::Approximated);
+    let t = by_name(&stack, "Top");
+    assert!(matches!(&t.mask.as_ref().unwrap().effects[0].kind, EffectKind::Fill { source: Source::Anchor { .. }, .. }));
+    assert_eq!(stack.reports[&t.id].fidelity, Fidelity::Approximated);
 }
 
 #[test]

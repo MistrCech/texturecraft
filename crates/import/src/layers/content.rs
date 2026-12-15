@@ -783,6 +783,9 @@ pub fn reference(anchors: &Anchors, r: &ReferenceSource, channel: Channel) -> Re
     if bit_of(read) == 0 {
         status.and(&Status::approximated("reference reads a channel TextureCraft has no counterpart for"));
     }
+    if r.alpha_matte != 0 {
+        status.and(&Status::approximated(format!("alpha-matted reference (alphaMatte {}) read as the anchor's channel", r.alpha_matte)));
+    }
     Ok(Some((Source::Anchor { anchor: info.id, channel: read, ramp: Vec::new() }, status)))
 }
 

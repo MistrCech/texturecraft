@@ -193,6 +193,19 @@ pub fn import(set: &ProjectTextureSet, input: &SetInput, first_id: u64) -> Impor
     stack
 }
 
+/// The uids of the anchors in a layer's content, nested effect groups too.
+pub fn content_anchor_uids(list: &[ProjectEffect]) -> BTreeSet<u64> {
+    let mut uids = BTreeSet::new();
+    for e in list {
+        match e {
+            ProjectEffect::Anchor(h) => uids.extend(h.uid),
+            ProjectEffect::Group(g) => uids.extend(content_anchor_uids(&g.effects)),
+            _ => {}
+        }
+    }
+    uids
+}
+
 /// Gives every anchor of the tree (content and masks, nested effect groups too) an effect id; anchors start exact.
 fn collect_anchors(layers: &[ProjectLayer], ids: &mut Ids, anchors: &mut Anchors) {
     fn effects(list: &[ProjectEffect], in_mask: bool, ids: &mut Ids, anchors: &mut Anchors) {
@@ -273,7 +286,7 @@ impl<'a> Builder<'a> {
         let mut flags = Vec::new();
         // Imported sets are classic (one UV tile).
         let (geometry_mask, geometry_status) = geometry::map(l.geometry.as_ref(), self.input.parts, &[]);
-        let mut mask = mask::MaskBuilder::new(self.input, self.anchors, &mut self.ids).at(&path).build(l.mask.as_ref());
+        let mut mask = mask::MaskBuilder::new(self.input, self.anchors, &mut self.ids).at(&path).owning(content_anchor_uids(&l.content)).build(l.mask.as_ref());
         self.out.jobs.append(&mut mask.jobs);
         self.out.fills.append(&mut mask.fills);
         for (anchor, status) in &mask.anchor_status {

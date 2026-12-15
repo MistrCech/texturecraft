@@ -11,6 +11,8 @@
 //! flat (approximated unless they pass through or blend normally at full strength). A group of nothing but polygon fills with its
 //! own blending is one paint effect of their picks.
 
+use std::collections::BTreeSet;
+
 use texturecraft_core::{BakedMap, BlendMode, ColorSelection, Effect, EffectKind, Mask, MaskBackground, Sampling, Source};
 use texturecraft_import_reader::blockers::{Blocker, BlockerKey, BlockerKind};
 use texturecraft_import_reader::model::{
@@ -42,6 +44,9 @@ pub struct MaskOutcome {
     pub anchor_status: Vec<(u64, Status)>,
 }
 
+/// What an alpha-matted mask read of the layer's own content anchor becomes.
+pub const OWN_ANCHOR_MATTE: &str = "mask reads the coverage of its own layer's content anchor (alphaMatte), taken as full coverage";
+
 pub struct MaskBuilder<'a, 'i> {
     input: &'a SetInput<'a>,
     anchors: &'a Anchors,
@@ -58,6 +63,8 @@ pub struct MaskBuilder<'a, 'i> {
     /// The layer's path, for the replay jobs' labels.
     path: String,
     anchor_status: Vec<(u64, Status)>,
+    /// The anchors in the layer's own content (uids): a mask cannot read them, it is evaluated before the content.
+    own_content: BTreeSet<u64>,
 }
 
 impl<'a, 'i> MaskBuilder<'a, 'i> {
@@ -80,7 +87,14 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
             fills: Vec::new(),
             path: String::new(),
             anchor_status: Vec::new(),
+            own_content: BTreeSet::new(),
         }
+    }
+
+    /// The anchors in the layer's own content ([`super::content_anchor_uids`]).
+    pub fn owning(mut self, own_content: BTreeSet<u64>) -> Self {
+        self.own_content = own_content;
+        self
     }
 
     /// The layer's path, for the replay jobs' labels.
@@ -473,6 +487,13 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
             ProjectSource::Reference(r) if is_dangling(r) => {
                 // changes nothing, as if hidden
                 self.placeholder(Some(&fill.header), "reference (no anchor)", "the reference reads no anchor", false, Status::Exact);
+            }
+            // An alpha-matted read of the layer's own content anchor (the logo masks of USV2_BadDragon): the original
+            // matches only as the anchor's coverage, which over a covered stack is full. TextureCraft evaluates the mask
+            // before the content, so the anchor would read its default grey: full coverage instead.
+            ProjectSource::Reference(r) if r.alpha_matte != 0 && r.anchor_uid.is_some_and(|u| self.own_content.contains(&u)) => {
+                self.note(counts, &Status::approximated(OWN_ANCHOR_MATTE));
+                self.push(Some(&fill.header), EffectKind::Fill { source: Source::Uniform([1.0; 3]), projection, sampling: Sampling::SAVED_BEFORE }, on);
             }
             ProjectSource::Reference(r) => match reference(self.anchors, r, texturecraft_core::Channel::Height) {
                 Ok(Some((source, status))) => {
