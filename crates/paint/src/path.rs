@@ -248,17 +248,19 @@ impl SpaceCurve {
         (*self.points.get(i + 1)? - *self.points.get(i)?).try_normalize()
     }
 
-    /// Walks the curve by its length: calls `spot(point, direction, size)` at the first point and then every distance
-    /// it returns further along, never past the end (no spot is forced onto it); at most `most` spots. A step that is
-    /// no positive number is taken as a tiny one.
-    pub fn walk(&self, most: usize, mut spot: impl FnMut(Vec3, Vec3, f32) -> f32) {
+    /// Walks the curve by its length: calls `spot(point, direction, normal, size)` at the first point and then every
+    /// distance it returns further along, never past the end (no spot is forced onto it); at most `most` spots. The
+    /// normal is the pieces' ends' blended between the samples. A step that is no positive number is taken as a tiny
+    /// one.
+    pub fn walk(&self, most: usize, mut spot: impl FnMut(Vec3, Vec3, Vec3, f32) -> f32) {
         let (Some(&first), Some(&size)) = (self.points.first(), self.sizes.first()) else { return };
+        let normal = |i: usize| self.normals.get(i).copied().unwrap_or(Vec3::Z);
         if most == 0 {
             return;
         }
         let heading = self.points.windows(2).find_map(|w| (w[1] - w[0]).try_normalize()).unwrap_or(Vec3::X);
         let step = |v: f32| if v > 1e-6 { v } else { 1e-6 };
-        let mut left = step(spot(first, heading, size));
+        let mut left = step(spot(first, heading, normal(0), size));
         let mut count = 1usize;
         for (i, w) in self.points.windows(2).enumerate() {
             let (a, b) = (w[0], w[1]);
@@ -272,7 +274,8 @@ impl SpaceCurve {
                     return;
                 }
                 count += 1;
-                left = step(spot(a + u * t, u, sa + (sb - sa) * (t / l)));
+                let n = normal(i).lerp(normal(i + 1), t / l).try_normalize().unwrap_or_else(|| normal(i));
+                left = step(spot(a + u * t, u, n, sa + (sb - sa) * (t / l)));
             }
             left -= l - t;
         }
@@ -446,8 +449,9 @@ mod tests {
         assert_eq!(c.points().len(), 2 * SPACE_SAMPLES + 1);
         // steps of 0.3: the first spot on the start, none forced on the end, sizes linear along each piece
         let mut spots = Vec::new();
-        c.walk(100, |p, u, size| {
+        c.walk(100, |p, u, n, size| {
             spots.push((p, u, size));
+            assert!(n.abs_diff_eq(Vec3::Z, 1e-6), "the pieces' normal: {n}");
             0.3
         });
         assert_eq!(spots.len(), 7);
@@ -455,7 +459,7 @@ mod tests {
         assert!(spots[3].0.abs_diff_eq(Vec3::new(0.9, 0.0, 0.0), 1e-4) && (spots[3].2 - 0.55).abs() < 1e-3);
         assert!(spots[4].0.abs_diff_eq(Vec3::new(1.0, 0.2, 0.0), 1e-4) && spots[4].1.abs_diff_eq(Vec3::Y, 1e-4));
         let mut n = 0;
-        c.walk(3, |_, _, _| {
+        c.walk(3, |_, _, _, _| {
             n += 1;
             0.0
         });
@@ -470,12 +474,12 @@ mod tests {
         // one anchor: one point; nothing: no walk
         let one = SpaceCurve::new(&[], Some((Vec3::ONE, Vec3::Z, 1.0)));
         let mut n = 0;
-        one.walk(10, |_, _, _| {
+        one.walk(10, |_, _, _, _| {
             n += 1;
             1.0
         });
         assert_eq!((n, one.length()), (1, 0.0));
-        SpaceCurve::new(&[], None).walk(10, |_, _, _| panic!("no point"));
+        SpaceCurve::new(&[], None).walk(10, |_, _, _, _| panic!("no point"));
         assert_eq!(SpaceCurve::new(&[], None).searcher(1.0).nearest(Vec3::ZERO), None);
     }
 }

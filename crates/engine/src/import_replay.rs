@@ -26,7 +26,9 @@
 //!   moves nothing; symmetry copies are not smudged.
 //! - **Path strokes** (curves on the mesh, no view): dabs walked along the stored cubic curve by its length in the
 //!   mesh's space, the first on the first anchor, each next `spacing × diameter` further, none forced onto the last
-//!   (measured to 0.02 texels on flat paths); each dab at the surface point nearest its place on the curve, the tip
+//!   (measured to 0.02 texels on flat paths); each dab where the curve's normal through its place meets the surface,
+//!   the nearer way, else at the surface point nearest that place (measured: a dab of a path passing 0.016 off a fold,
+//!   at the nearest point, sat 4 texels short and 3 % too large; the error of the project 34 % lower level), the tip
 //!   along the path (or its top towards the brush's up direction), jitter drawn from the path's seed as for strokes,
 //!   the anchors' size as the pen's pressure. Where the curve passes under or over a curved surface, its dabs shrink
 //!   with the depth ([`PATH_DEPTH`], fitted on a sphere). Laid after the step's strokes, each path on its own.
@@ -51,7 +53,7 @@ use rayon::prelude::*;
 use texturecraft_compose::{MaskGray, PixelStore};
 use texturecraft_core::{Channel, ChannelKind};
 use texturecraft_geom::glam::{Mat3, Mat4, Vec2, Vec3};
-use texturecraft_geom::{Bvh, Mesh, NO_TRI, OrbitCamera, SubMesh, UvGBuffer};
+use texturecraft_geom::{Bvh, Hit, Mesh, NO_TRI, OrbitCamera, SubMesh, UvGBuffer};
 use texturecraft_import::replay::{
     PaintMode, ReplayBrush, ReplayJob, ReplayPath, ReplayRibbon, ReplayScene, ReplaySource, ReplayStencil, ReplayStep, ReplayStroke, ReplayTarget,
     ReplayTexels, ReplayTip, ReplayedPixels, RibbonTiling as ReplayTiling, StencilImage, StrokeReplayer, StrokeSpace, TipAlignment,
@@ -954,7 +956,22 @@ fn path_curve(path: &ReplayPath) -> SpaceCurve {
 
 /// The surface point of the set nearest `p` within `reach`, with the surface's normal there.
 fn surface_near(set: &SetMesh, p: Vec3, reach: f32) -> Option<(Vec3, Vec3)> {
-    let hit = set.bvh.nearest(p, reach.max(1e-6), &|_| true)?;
+    surface_at(set, set.bvh.nearest(p, reach.max(1e-6), &|_| true)?)
+}
+
+/// Where the line through `p` along `normal` meets the set's surface within `reach`, the nearer way, with the surface's
+/// normal there. `None` where it meets none (or `p` lies on the surface).
+fn surface_along(set: &SetMesh, p: Vec3, normal: Vec3, reach: f32) -> Option<(Vec3, Vec3)> {
+    let normal = normal.try_normalize()?;
+    let hit = match (set.bvh.closest(p, normal, reach), set.bvh.closest(p, -normal, reach)) {
+        (Some(a), Some(b)) => if a.t <= b.t { a } else { b },
+        (a, b) => a.or(b)?,
+    };
+    surface_at(set, hit)
+}
+
+/// A hit's point on the set's surface and the surface's normal there.
+fn surface_at(set: &SetMesh, hit: Hit) -> Option<(Vec3, Vec3)> {
     let [a, b, c] = set.mesh.tri(hit.tri as usize)?;
     let w = 1.0 - hit.u - hit.v;
     let at = |v: &[Vec3]| Some(*v.get(a)? * w + *v.get(b)? * hit.u + *v.get(c)? * hit.v);
@@ -977,7 +994,7 @@ fn path_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, path: &ReplayPath) -
         Jittered { size: brush.size_jitter > 0.0, flow: brush.flow_jitter > 0.0, rotation: brush.rotation_jitter > 0.0, position: brush.position_jitter > 0.0 };
     let up = brush.up.map(Vec3::from_array);
     let mut out: Vec<Stamp> = Vec::new();
-    curve.walk(MAX_DABS, |p, heading, size| {
+    curve.walk(MAX_DABS, |p, heading, curve_normal, size| {
         let d = random.draw(jittered);
         let r = brush.radius * pressure_scale(brush.size_pressure.unwrap_or(1.0), size) * (1.0 - brush.size_jitter * (1.0 - d.size));
         let flow = brush.flow * pressure_scale(brush.flow_pressure.unwrap_or(1.0), size) * (1.0 - brush.flow_jitter * (1.0 - d.flow));
@@ -987,7 +1004,7 @@ fn path_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, path: &ReplayPath) -
         }
         let step = brush.spacing.max(0.01) * 2.0 * r;
         let reach = (PATH_REACH * r).max(PATH_REACH_TEXELS * set.world_per_texel);
-        let Some((on, n)) = surface_near(set, p, reach) else { return step };
+        let Some((on, n)) = surface_along(set, p, curve_normal, reach).or_else(|| surface_near(set, p, reach)) else { return step };
         // the path's frame: x along it on the tangent plane, y a quarter turn clockwise (right and down on a view)
         let along = (heading - n * heading.dot(n)).try_normalize().unwrap_or_else(|| n.any_orthonormal_vector());
         let (x0, y0) = (along, along.cross(n));

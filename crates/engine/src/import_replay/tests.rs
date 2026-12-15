@@ -490,6 +490,35 @@ fn path_dabs_follow_the_curve_by_its_length() {
 }
 
 #[test]
+fn a_path_off_the_surface_lays_its_dabs_along_the_curve_s_normal() {
+    let mesh = wall();
+    let set = wall_set(&mesh);
+    let mut b = brush(0.05);
+    b.spacing = 2.0;
+    let tip = Tip::of(&b).unwrap();
+    // a straight path 0.05 over the wall, its anchors' normals leaning towards +x: each dab lies where the normal
+    // meets the wall, 0.05 · 0.6 / 0.8 = 0.0375 short of the point under the curve
+    let mut path = line_path([-0.5, 0.0], [0.5, 0.0]);
+    for piece in &mut path.pieces {
+        for p in &mut piece.points {
+            p[2] = 0.05;
+        }
+        piece.normals = [[0.6, 0.0, 0.8]; 2];
+    }
+    let dabs = path_dabs(&set, &b, &tip, &path);
+    assert_eq!(dabs.len(), 5);
+    for (k, d) in dabs.iter().enumerate() {
+        let under = -0.5 + 0.2 * k as f32;
+        assert!((d.center.x - (under - 0.0375)).abs() < 1e-4 && d.center.z.abs() < 1e-5, "dab {k}: {}", d.center);
+    }
+    // a normal along the wall meets nothing: the nearest point
+    for piece in &mut path.pieces {
+        piece.normals = [[1.0, 0.0, 0.0]; 2];
+    }
+    assert!((path_dabs(&set, &b, &tip, &path)[1].center.x + 0.3).abs() < 1e-4);
+}
+
+#[test]
 fn replayed_dabs_reach_along_the_surface_and_live_painting_keeps_the_plane() {
     let mesh = wall();
     let set = wall_set(&mesh);
