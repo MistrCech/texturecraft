@@ -964,7 +964,13 @@ fn surface_near(set: &SetMesh, p: Vec3, reach: f32) -> Option<(Vec3, Vec3)> {
 fn surface_along(set: &SetMesh, p: Vec3, normal: Vec3, reach: f32) -> Option<(Vec3, Vec3)> {
     let normal = normal.try_normalize()?;
     let hit = match (set.bvh.closest(p, normal, reach), set.bvh.closest(p, -normal, reach)) {
-        (Some(a), Some(b)) => if a.t <= b.t { a } else { b },
+        (Some(a), Some(b)) => {
+            if a.t <= b.t {
+                a
+            } else {
+                b
+            }
+        }
         (a, b) => a.or(b)?,
     };
     surface_at(set, hit)
