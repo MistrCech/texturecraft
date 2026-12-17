@@ -1878,6 +1878,77 @@ mod procedural_tests {
         }
     }
 
+    /// An imported layer that holds a switched-off channel for its anchor: a folder switching the channel off, the layer
+    /// laying it Normal inside with an anchor, and a reader above. The anchor records the channel, the stack outside
+    /// does not show it, on the GPU as on the CPU.
+    #[test]
+    fn a_folder_switching_a_channel_off_keeps_it_in_the_anchor_inside_it() {
+        use texturecraft_compose::eval::{Composite, Inputs, composite_tiles};
+        use texturecraft_compose::tile_bytes;
+
+        let Ok(mut gpu) = Headless::new() else { return };
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, TILE, TILE));
+        let probe = gbuf.tri.iter().position(|&tri| tri == 0).unwrap();
+
+        let mut project = Project::new("Held channel", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+        let channels = project.texture_sets[0].channel_list();
+        let folder = project.alloc_id();
+        let mut group = Layer::new(folder, "Data", LayerKind::folder(), &channels);
+        for (channel, blend) in &mut group.channels {
+            blend.mode = if *channel == Channel::Roughness { BlendMode::Disable } else { BlendMode::Passthrough };
+        }
+        project.insert_layer(0, group, None, false).unwrap();
+        let anchor = project.alloc_id();
+        let sources = BTreeMap::from([(Channel::Roughness, Source::Uniform([0.9; 3])), (Channel::BaseColor, Source::Uniform([0.3; 3]))]);
+        let mut data =
+            Layer::new(project.alloc_id(), "Data", LayerKind::Fill(Fill { sources, ..Default::default() }), &[Channel::BaseColor, Channel::Roughness]);
+        data.content_effects.push(Effect::new(anchor, EffectKind::Anchor));
+        project.insert_layer(0, data, Some(folder), true).unwrap();
+        let sources = BTreeMap::from([(Channel::Metallic, Source::Anchor { anchor, channel: Channel::Roughness, ramp: Vec::new() })]);
+        let reader = Layer::new(project.alloc_id(), "Reader", LayerKind::Fill(Fill { sources, ..Default::default() }), &[Channel::Metallic]);
+        project.insert_layer(0, reader, None, false).unwrap();
+
+        let pixels = PixelStore::default();
+        let baked = BakedMaps::default();
+        let images = ImageStore::default();
+        let mut cpu = Composite::new(&channels, TILE);
+        composite_tiles(
+            &Inputs {
+                project: &project,
+                ts: 0,
+                mesh: &mesh,
+                gbuf: &gbuf,
+                pixels: &pixels,
+                baked: &baked,
+                images: &images,
+                graphs: texturecraft_compose::GraphStore::empty(),
+                block_scales: project.texture_sets[0].block_scales(),
+                preview: None,
+                bounds: mesh.bounds(),
+            },
+            &mut cpu,
+            &[(0, 0)],
+        );
+        let orm = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::Orm, 0, 0);
+        let cpu_texel = &orm[probe * 4..][..4];
+        assert!(cpu_texel[2].abs_diff(230) <= 2, "the reader's metallic is the held roughness: {cpu_texel:?}");
+        assert!(cpu_texel[1].abs_diff(230) > 20, "the roughness outside the folder is not the held one: {cpu_texel:?}");
+
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
+        let mut program = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
+        program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+        for kind in [DisplayKind::BaseColor, DisplayKind::Orm] {
+            let expected = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, kind, 0, 0);
+            let texture = gpu.renderer.display_textures()[0][kind as usize];
+            let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, texture).unwrap();
+            let (actual, expected) = (&actual[probe * 4..][..4], &expected[probe * 4..][..4]);
+            assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= 2), "{kind:?}: GPU {actual:?}, CPU {expected:?}");
+        }
+    }
+
     #[test]
     fn generator_global_blur_and_resolution_match_cpu_with_an_image_override() {
         use texturecraft_compose::{

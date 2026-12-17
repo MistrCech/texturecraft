@@ -17,7 +17,9 @@ pub mod projection;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use texturecraft_core::{Channel, ContentsOffset, Effect, EffectKind, Fidelity, Layer, LayerId, LayerKind, LayerReport, Lock, SafetyFlag, SafetyFlagKind};
+use texturecraft_core::{
+    BlendMode, Channel, ChannelBlend, ContentsOffset, Effect, EffectKind, Fidelity, Layer, LayerId, LayerKind, LayerReport, Lock, SafetyFlag, SafetyFlagKind,
+};
 use texturecraft_import_reader::blockers::Blocker;
 use texturecraft_import_reader::model::{LayerKind as ProjectLayerKind, MeshMapRef, ProjectEffect, ProjectLayer, ProjectTextureSet, UnhandledSetting};
 
@@ -192,7 +194,65 @@ pub fn import(set: &ProjectTextureSet, input: &SetInput, first_id: u64) -> Impor
     for s in set.unhandled.iter().filter(|s| s.may_change_pixels()) {
         stack.verdict.set_settings.and(&Status::approximated(s.reason()));
     }
+    hold_switched_off_anchor_channels(&mut stack);
     stack
+}
+
+/// A layer holding an anchor point that another layer reads keeps what it lays on the channels it switches off (blend
+/// Disable) in that anchor: in the original the anchor records them, while TextureCraft's anchor records the stack,
+/// which a switched-off channel does not reach. A fur setup paints its data into such a layer and fills above read it
+/// through the anchor (measured on one: roughness 112.6 -> 7.6 mean, in 8-bit steps, against the stored result).
+///
+/// Such a layer goes into a folder of its own, under the same name, that switches those channels off and passes the
+/// others through; inside it the layer lays them Normal, so its anchor records them over the stack below and the stack
+/// outside the folder stays as it was.
+fn hold_switched_off_anchor_channels(stack: &mut ImportedStack) {
+    let read = |stack: &ImportedStack, anchor: LayerId| {
+        stack.layers.iter().any(|l| {
+            let effects = l.content_effects.iter().chain(l.mask.iter().flat_map(|m| &m.effects));
+            effects.clone().any(|e| e.kind.reads(Some(anchor)))
+                || matches!(&l.kind, LayerKind::Fill(fill) if fill.sources.values().any(|s| s.reads_anchor(Some(anchor))))
+        })
+    };
+    let holders: Vec<LayerId> = stack
+        .layers
+        .iter()
+        .filter(|l| !l.is_group() && l.channels.values().any(|b| b.mode == BlendMode::Disable))
+        .filter(|l| l.content_effects.iter().any(|e| matches!(e.kind, EffectKind::Anchor) && read(stack, e.id)))
+        .map(|l| l.id)
+        .collect();
+    for id in holders {
+        let mut ids = Ids::new(stack.next_id);
+        let folder_id = ids.alloc();
+        stack.next_id = ids.next();
+        let Some(layer) = stack.layers.iter_mut().find(|l| l.id == id) else { continue };
+        let mut folder = Layer::new(
+            folder_id,
+            layer.name.clone(),
+            LayerKind::Group { children: vec![id], collapsed: false, contents: ContentsOffset::NONE, randomized: Vec::new() },
+            &[],
+        );
+        for (channel, blend) in &mut layer.channels {
+            let outside = if blend.mode == BlendMode::Disable {
+                blend.mode = BlendMode::Normal;
+                BlendMode::Disable
+            } else {
+                BlendMode::Passthrough
+            };
+            folder.channels.insert(*channel, ChannelBlend { mode: outside, opacity: 1.0 });
+        }
+        for children in stack.layers.iter_mut().filter_map(|l| match &mut l.kind {
+            LayerKind::Group { children, .. } => Some(children),
+            _ => None,
+        }) {
+            children.iter_mut().filter(|c| **c == id).for_each(|c| *c = folder_id);
+        }
+        stack.roots.iter_mut().filter(|c| **c == id).for_each(|c| *c = folder_id);
+        if let Some(report) = stack.reports.get(&id).cloned() {
+            stack.reports.insert(folder_id, LayerReport { flags: Vec::new(), ..report });
+        }
+        stack.layers.push(folder);
+    }
 }
 
 /// The uids of the anchors in a layer's content, nested effect groups too.

@@ -263,6 +263,43 @@ fn references_read_the_anchor_effect_by_its_id() {
 }
 
 #[test]
+fn a_read_anchor_keeps_the_channels_its_layer_switches_off_in_a_folder_of_its_own() {
+    // a fur setup's data layer: it lays roughness and base colour with roughness switched off, and a layer above reads
+    // its anchor
+    let data = || {
+        let mut l = layer(1, "Data", ProjectLayerKind::Fill, vec![fill(2, BASE | ROUGH, vec![uniform(BASE, [0.2; 3]), uniform(ROUGH, [0.9; 3])], vec![])]);
+        l.content.push(ProjectEffect::Anchor(EffectHeader { uid: Some(99), enabled: true, ..EffectHeader::default() }));
+        l.blending = vec![blend(ROUGH, 21, 1.0)];
+        l
+    };
+    let mut reader = layer(3, "Reader", ProjectLayerKind::Fill, vec![fill(4, ROUGH, vec![uniform(ROUGH, [1.0; 3])], vec![])]);
+    reader.mask = Some(ProjectMask {
+        enabled: true,
+        initial: MaskInitial::Black,
+        effects: vec![fill(5, 0, vec![ProjectSource::Reference(reference(Some(99)))], vec![])],
+    });
+    let stack = build(vec![data(), reader]);
+    let is_folder = |l: &texturecraft_core::Layer| l.is_group();
+    let folder = stack.layers.iter().find(|l| is_folder(l)).expect("a folder holds the data layer");
+    let inner = stack.layers.iter().find(|l| l.name == "Data" && !is_folder(l)).unwrap();
+    assert_eq!(folder.name, "Data");
+    assert_eq!(folder.children(), [inner.id]);
+    assert_eq!(stack.roots, vec![folder.id, by_name(&stack, "Reader").id], "the folder takes the layer's place");
+    assert_eq!(folder.blend(Channel::Roughness).unwrap().mode, BlendMode::Disable, "the stack outside stays without it");
+    assert_eq!(folder.blend(Channel::BaseColor).unwrap().mode, BlendMode::Passthrough);
+    assert!(folder.blend(Channel::Height).is_none());
+    assert_eq!(inner.blend(Channel::Roughness).unwrap().mode, BlendMode::Normal, "inside, the anchor records it");
+    assert_eq!(inner.blend(Channel::BaseColor).unwrap().mode, BlendMode::Normal);
+    assert_eq!(stack.reports[&folder.id].path, stack.reports[&inner.id].path);
+    assert!(stack.next_id > folder.id.0);
+
+    // nobody reads the anchor: the layer stays as it is
+    let stack = build(vec![data()]);
+    assert!(stack.layers.iter().all(|l| !l.is_group()));
+    assert_eq!(by_name(&stack, "Data").blend(Channel::Roughness).unwrap().mode, BlendMode::Disable);
+}
+
+#[test]
 fn anchors_inside_masks_are_recorded_and_read() {
     let mark = || ProjectEffect::Anchor(EffectHeader { uid: Some(42), enabled: true, ..EffectHeader::default() });
     let read = |uid: u64| fill(uid, 0, vec![ProjectSource::Reference(reference(Some(42)))], vec![]);
