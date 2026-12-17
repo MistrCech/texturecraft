@@ -13,9 +13,10 @@
 
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use texturecraft_compose::graphs::{RenderEnv, at_texel, graph_to_channel, sample};
 use texturecraft_compose::{Cooked, GraphStore, ImageRes};
-use texturecraft_core::{ChannelKind, GraphRef, lum};
+use texturecraft_core::{ChannelKind, GraphInput, GraphRef, lum};
 
 use super::ReplayJob;
 
@@ -85,20 +86,37 @@ fn image_value(image: &ImageRes, kind: ChannelKind, s: [f32; 4]) -> ([f32; 3], f
 
 /// Renders every graph source of `jobs` with `store` in `env` (the texture set's baked maps and images, the texture's
 /// side), in place: each becomes [`ReplaySource::Texels`], or [`ReplaySource::Failed`] with why it did not render.
+///
+/// Each distinct graph renders once, several at a time: a graph's pattern nodes render on one thread, minutes at a 4K
+/// texture's side, and a set's strokes can paint dozens of graphs (a fur project's 40 took 2 h 45 min one after
+/// another). A graph nesting another renders after them, alone: a render that holds a graph's slot while it waits for
+/// the store's memory budget can wait on a render nesting that graph.
 pub fn render(jobs: &mut [ReplayJob], store: &GraphStore, env: &RenderEnv) {
-    let cook = |source: &mut ReplaySource| {
-        let ReplaySource::Graph(graph) = source else { return };
-        *source = match store.cook(graph, env, &[]) {
-            Ok((_, cooked)) => ReplaySource::Texels(Arc::new(ReplayTexels::Graph { cooked, output: graph.output.clone(), alpha: graph.alpha_output.clone() })),
-            Err(why) => ReplaySource::Failed(format!("brush source \"{}\" did not render: {why}", graph.name)),
-        };
-    };
-    for step in jobs.iter_mut().flat_map(|j| j.steps.iter_mut()) {
-        for (_, source, _) in &mut step.sources {
-            cook(source);
+    let mut graphs: Vec<GraphRef> = Vec::new();
+    for source in jobs.iter().flat_map(|j| &j.steps).flat_map(|s| s.sources.iter().map(|(_, source, _)| source).chain(&s.mask_source)) {
+        if let ReplaySource::Graph(graph) = source
+            && !graphs.contains(&**graph)
+        {
+            graphs.push((**graph).clone());
         }
-        if let Some(source) = &mut step.mask_source {
-            cook(source);
+    }
+    let cook = |graph: &GraphRef| match store.cook(graph, env, &[]) {
+        Ok((_, cooked)) => ReplaySource::Texels(Arc::new(ReplayTexels::Graph { cooked, output: graph.output.clone(), alpha: graph.alpha_output.clone() })),
+        Err(why) => ReplaySource::Failed(format!("brush source \"{}\" did not render: {why}", graph.name)),
+    };
+    let nests = |graph: &GraphRef| graph.inputs.values().any(|input| matches!(input, GraphInput::Nested(_)));
+    let mut rendered: Vec<Option<ReplaySource>> = graphs.par_iter().map(|graph| (!nests(graph)).then(|| cook(graph))).collect();
+    for (graph, slot) in graphs.iter().zip(&mut rendered) {
+        if slot.is_none() {
+            *slot = Some(cook(graph));
+        }
+    }
+    for step in jobs.iter_mut().flat_map(|j| j.steps.iter_mut()) {
+        for source in step.sources.iter_mut().map(|(_, source, _)| source).chain(step.mask_source.as_mut()) {
+            let ReplaySource::Graph(graph) = source else { continue };
+            if let Some(done) = graphs.iter().position(|g| g == &**graph).and_then(|i| rendered.get(i).cloned().flatten()) {
+                *source = done;
+            }
         }
     }
 }
