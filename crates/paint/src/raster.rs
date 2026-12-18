@@ -2088,10 +2088,21 @@ impl UvStamp {
 
 /// Accumulate UV-space stamps into `canvas` (only texels covered by the texture set).
 pub fn rasterize_uv(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, shape: Shape, stamps: &[UvStamp]) {
+    lay_uv(canvas, gbuf, shape, stamps, true);
+}
+
+/// [`rasterize_uv`] over every texel a stamp reaches, on the UV islands or between them: a brush in the 2D view of
+/// an imported project paints the texture itself, so a filter that reads a painted mask finds the paint past the
+/// islands' borders.
+pub fn rasterize_uv_unclipped(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, shape: Shape, stamps: &[UvStamp]) {
+    lay_uv(canvas, gbuf, shape, stamps, false);
+}
+
+fn lay_uv(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, shape: Shape, stamps: &[UvStamp], islands_only: bool) {
     canvas.fit(gbuf);
     for s in stamps {
         let mut texels = std::mem::take(&mut canvas.texels);
-        let center = uv_texels(gbuf, shape, s, &mut texels);
+        let center = uv_texels(gbuf, shape, s, islands_only, &mut texels);
         canvas.texels = texels;
         if let Some(center) = center {
             canvas.add_stamp(center, s.source);
@@ -2102,12 +2113,13 @@ pub fn rasterize_uv(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, shape: Shape, s
 /// The texels one UV-space stamp reaches, `(x, y, alpha)`: what [`rasterize_uv`] lays for it, without laying it.
 pub fn footprint_uv(gbuf: &UvGBuffer, shape: Shape, stamp: &UvStamp) -> Vec<(u32, u32, f32)> {
     let mut texels = Vec::new();
-    uv_texels(gbuf, shape, stamp, &mut texels);
+    uv_texels(gbuf, shape, stamp, true, &mut texels);
     texels
 }
 
-/// Appends the texels `s` reaches to `texels`; its centre in texels, `None` for a stamp that is no stamp.
-fn uv_texels(gbuf: &UvGBuffer, shape: Shape, s: &UvStamp, texels: &mut Vec<(u32, u32, f32)>) -> Option<[f32; 2]> {
+/// Appends the texels `s` reaches to `texels` (on the texture set's islands only, when `islands_only`); its centre in
+/// texels, `None` for a stamp that is no stamp.
+fn uv_texels(gbuf: &UvGBuffer, shape: Shape, s: &UvStamp, islands_only: bool, texels: &mut Vec<(u32, u32, f32)>) -> Option<[f32; 2]> {
     let (w, h) = (gbuf.width, gbuf.height);
     if s.radius.is_nan() || s.radius <= 0.0 || !s.center.is_finite() {
         return None;
@@ -2121,7 +2133,7 @@ fn uv_texels(gbuf: &UvGBuffer, shape: Shape, s: &UvStamp, texels: &mut Vec<(u32,
     let shape = shape.at_radius(r);
     for y in y0..y1 {
         for x in x0..x1 {
-            if gbuf.tri.get((y * w + x) as usize).copied().unwrap_or(NO_TRI) == NO_TRI {
+            if islands_only && gbuf.tri.get((y * w + x) as usize).copied().unwrap_or(NO_TRI) == NO_TRI {
                 continue;
             }
             // Local frame with y up on screen (texel rows grow downward), as in the 3D view.

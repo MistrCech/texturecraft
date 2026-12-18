@@ -11,9 +11,13 @@
 //!   up looks straight up on the recorded view, roll included (measured: a logo stamped on a surface tilted across and
 //!   up the view sat 2° off with the view's up projected along the normal, the error of the project 18 % lower level).
 //! - **2D view**: dabs walked along the path in texels, spaced by the set's average density (measured), jittered from
-//!   the stroke's seed, laid by [`texturecraft_paint::rasterize_uv`].
-//! - **Symmetry**: copies of either view's dabs are the recorded matrix applied once more per copy, laid on the mesh
-//!   (2D-view dabs at the surface under their centre, [`texturecraft_paint::UvStamp::on_mesh`]).
+//!   the stroke's seed, laid on every texel they reach, between the islands too, by
+//!   [`texturecraft_paint::rasterize_uv_unclipped`] (measured: a blurred mask over a narrow island of Mayu Tora reaches
+//!   its full value at the island's border only with the paint past it).
+//! - **Symmetry**: copies of either view's dabs are the recorded matrix applied once more per copy. A 3D-view copy is
+//!   laid on the mesh; a 2D-view copy is a 2D-view dab again, at the UV of the surface its place on the mesh
+//!   ([`texturecraft_paint::UvStamp::on_mesh`]) moves to (measured: laid on the mesh, a copy in a narrow throat
+//!   reached the throat's far wall and whitened a mask the reference leaves dark).
 //! - **Dynamic alphas**: dab `k` lays stamp `k + start` of the cycle (`start` drawn from the seed where the alpha says).
 //! - **Stencil**: once a stroke's dabs are laid, its coverage is multiplied by the stencil where each texel lies on the
 //!   stroke's view ([`texturecraft_paint::ViewStencil`]).
@@ -51,7 +55,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 use texturecraft_compose::{MaskGray, PixelStore};
-use texturecraft_core::{Channel, ChannelKind, TextureSet, TileGrid};
+use texturecraft_core::{Channel, ChannelKind, TextureSet, TileGrid, udim_at};
 use texturecraft_geom::glam::{Mat3, Mat4, Vec2, Vec3};
 use texturecraft_geom::{Bvh, Hit, Mesh, NO_TRI, OrbitCamera, SubMesh, UvGBuffer};
 use texturecraft_import::replay::{
@@ -63,7 +67,7 @@ use texturecraft_paint::jitter::{Jittered, StrokeRandom, cycle_start};
 use texturecraft_paint::{
     Alignment, BrushAlpha, BrushSettings, ChannelTexels, CommitSource, Facing, PickCtx, RasterCtx, Reach, Ribbon, RibbonTiling, SeededJitter, Shape,
     SpaceCurve, SpacePiece, Staging, Stamp, Stroke, StrokeCanvas, UvStamp, ViewStencil, commit_layer, commit_layer_texels, commit_mask, commit_mask_texels,
-    footprint, footprint_uv, pressure_scale, rasterize, rasterize_ribbon_at, rasterize_uv, smudge_in_place,
+    footprint, footprint_uv, pressure_scale, rasterize, rasterize_ribbon_at, rasterize_uv_unclipped, smudge_in_place,
 };
 use texturecraft_texel::TileImage;
 
@@ -220,6 +224,15 @@ impl SetMesh {
     fn texels_per_uv(&self) -> f32 {
         match &self.atlas {
             Some((_, set)) => set.block_resolution() as f32,
+            None => self.width as f32,
+        }
+    }
+
+    /// Texels along one unit of UV in the UV tile holding `uv` (a place as the file records it, rows down): a smaller
+    /// tile's own side, not its atlas block's.
+    fn texels_per_uv_at(&self, uv: Vec2) -> f32 {
+        match &self.atlas {
+            Some((_, set)) => udim_at(uv.to_array()).map_or(1.0, |tile| set.tile_scale(tile)) * set.block_resolution() as f32,
             None => self.width as f32,
         }
     }
@@ -962,25 +975,54 @@ fn trail(points: &[(Vec2, f32)], length: f32) -> Vec<(Vec2, f32)> {
 /// A 2D-view stroke: dabs walked along the path in texels, each step `spacing × 2R` at the set's average density
 /// (measured; `R` the dab's radius after pressure and jitter), a fixed share of the texture while the path is off the
 /// islands. Every spot draws its jitter from the stroke's seed, on the islands or not (measured); a dab moved off them
-/// is not laid. Symmetry copies are laid on the mesh.
+/// is not laid, a dab on them paints past their borders too. Symmetry copies are 2D-view dabs where the dabs' places on
+/// the mesh move to ([`uv_copy`]).
 fn lay_uv_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) {
     let dabs = uv_dabs(set, brush, tip, stroke);
     let start = tip.start(stroke.seed);
     for (shape, group) in tip.by_stamp(&dabs, start, |d| d.seed) {
-        rasterize_uv(canvas, &set.gbuf, shape, &group);
+        rasterize_uv_unclipped(canvas, &set.gbuf, shape, &group);
     }
-    // symmetry: the copies of the dabs' places on the mesh
     let copies = symmetry(stroke);
     if !copies.is_empty() {
-        let on_mesh: Vec<Stamp> = dabs.iter().filter_map(|d| d.on_mesh(&set.mesh, &set.gbuf, set.world_per_texel * set.width as f32)).collect();
-        let copied: Vec<Stamp> = copies.iter().flat_map(|m| on_mesh.iter().filter_map(move |d| copied(d, m))).collect();
-        lay_dabs(set, brush, tip, start, set.center, &copied, canvas);
+        let on_mesh: Vec<(&UvStamp, Stamp)> =
+            dabs.iter().filter_map(|d| Some((d, d.on_mesh(&set.mesh, &set.gbuf, set.world_per_texel * set.width as f32)?))).collect();
+        let copied: Vec<UvStamp> = copies.iter().flat_map(|m| on_mesh.iter().filter_map(move |(d, on)| uv_copy(set, d, on, m))).collect();
+        for (shape, group) in tip.by_stamp(&copied, start, |d| d.seed) {
+            rasterize_uv_unclipped(canvas, &set.gbuf, shape, &group);
+        }
     }
+}
+
+/// A 2D-view dab's symmetry copy: dab `d` (at `on` on the mesh) as wide in texels at the UV of the surface nearest its
+/// place moved by `m`, its tip turned as the move turns the surface there (a mirror's flip of the tip image itself is
+/// not kept). `None` with no surface within the dab's reach of the moved place.
+fn uv_copy(set: &SetMesh, d: &UvStamp, on: &Stamp, m: &Mat4) -> Option<UvStamp> {
+    let moved = copied(on, m)?;
+    let hit = set.bvh.nearest(moved.center, on.radius.max(set.world_per_texel), &|_| true)?;
+    let [a, b, c] = set.mesh.tri(hit.tri as usize)?;
+    let (pa, pb, pc) = (set.mesh.positions.get(a)?, set.mesh.positions.get(b)?, set.mesh.positions.get(c)?);
+    let (ua, ub, uc) = (set.mesh.uvs.get(a)?, set.mesh.uvs.get(b)?, set.mesh.uvs.get(c)?);
+    let center = *ua * (1.0 - hit.u - hit.v) + *ub * hit.u + *uc * hit.v;
+    // the moved tip's direction in the triangle's UV: its tangent as `s·e1 + r·e2` over the triangle's edges
+    let (e1, e2) = (*pb - *pa, *pc - *pa);
+    let (g11, g12, g22) = (e1.dot(e1), e1.dot(e2), e2.dot(e2));
+    let det = g11 * g22 - g12 * g12;
+    let (t1, t2) = (moved.tangent.dot(e1), moved.tangent.dot(e2));
+    let along = ((*ub - *ua) * (g22 * t1 - g12 * t2) + (*uc - *ua) * (g11 * t2 - g12 * t1)) / det;
+    // in texels, rows down: the tip's up is against v
+    let (x, y) = (along.x * set.width as f32, -along.y * set.height as f32);
+    let angle = if x.is_finite() && y.is_finite() && (x != 0.0 || y != 0.0) { y.atan2(x).to_degrees() } else { d.angle };
+    center.is_finite().then_some(UvStamp { center, angle, ..*d })
 }
 
 /// A 2D-view stroke's dabs in order (see [`lay_uv_stroke`]), without symmetry copies.
 fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke) -> Vec<UvStamp> {
-    let (width, height, per_uv) = (set.width as f32, set.height as f32, set.texels_per_uv());
+    // a size on the texture, the lazy string and the step off the islands are lengths in UVs of the tile the stroke
+    // starts on (measured on Mayu Tora's second tile, half its block's side: the size by its throat's gradient, the
+    // string by its ears' stripes)
+    let per_uv = stroke.points.first().map_or(set.texels_per_uv(), |p| set.texels_per_uv_at(Vec2::from_array(p.position)));
+    let (width, height) = (set.width as f32, set.height as f32);
     let points: Vec<(Vec2, f32)> = stroke.points.iter().map(|p| (set.uv_texel(Vec2::new(p.position[0], p.position[1])), p.pressure)).collect();
     let points = trail(&points, stroke.lazy * per_uv);
     let (settings, _) = settings(brush, 0.0);

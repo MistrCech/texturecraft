@@ -246,6 +246,50 @@ fn a_2d_view_stroke_on_a_smaller_uv_tile_keeps_to_its_corner_of_the_block() {
 }
 
 #[test]
+fn lengths_on_a_smaller_uv_tile_are_shares_of_that_tile() {
+    let mut set = TextureSet::new("udim", 0, RES);
+    set.uv_tiles = vec![1001, 1002];
+    set.tile_resolutions.insert(1002, RES / 2);
+    let mesh = udim_wall(&set);
+    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), tiles: Some(&set) };
+    let lay = |points: &[[f32; 2]], lazy: f32| {
+        let mut s = stroke(StrokeSpace::Uv, points);
+        s.lazy = lazy;
+        let mut job = mask_job(vec![s]);
+        job.steps[0].brush.radius = 0.05;
+        job.steps[0].brush.size_space = SizeSpace::Texture;
+        BrushReplayer.replay(&scene, &[job]).remove(0)
+    };
+    let q = RES / 4;
+    // a size on the texture: 0.05 of the tile's 64 texels is 3.2, not 6.4 of the block's 128
+    let out = lay(&[[1.25, 0.5], [1.75, 0.5]], 0.0);
+    assert!(mask_at(&out, RES + q, q - 2).1 > 0.9);
+    assert_eq!(mask_at(&out, RES + q, q - 5).1, 0.0);
+    // the lazy string: 0.2 of the tile leaves the brush at u 1.55, 35 texels in, not at 1.35
+    let out = lay(&[[1.25, 0.5], [1.75, 0.5]], 0.2);
+    assert!(mask_at(&out, RES + 32, q).1 > 0.9);
+    assert_eq!(mask_at(&out, RES + 40, q).1, 0.0);
+}
+
+#[test]
+fn a_2d_view_dab_paints_past_the_islands_border() {
+    let mut set = TextureSet::new("udim", 0, RES);
+    set.uv_tiles = vec![1001, 1002];
+    set.tile_resolutions.insert(1002, RES / 2);
+    let mesh = udim_wall(&set);
+    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), tiles: Some(&set) };
+    // a dab 2 texels above the smaller tile's lower border, 3.2 texels wide
+    let mut job = mask_job(vec![stroke(StrokeSpace::Uv, &[[1.5, 62.0 / 64.0]])]);
+    job.steps[0].brush.radius = 0.05;
+    job.steps[0].brush.size_space = SizeSpace::Texture;
+    let out = BrushReplayer.replay(&scene, &[job]).remove(0);
+    let x = RES + RES / 4;
+    assert!(mask_at(&out, x, 62).1 > 0.9, "on the island");
+    assert!(mask_at(&out, x, 64).1 > 0.9, "past its border, where no triangle lies");
+    assert_eq!(mask_at(&out, x, 67).1, 0.0, "not past the dab");
+}
+
+#[test]
 fn content_paints_values_and_the_eraser_lowers_coverage() {
     let mesh = wall();
     let line = |y: f32| stroke(StrokeSpace::Uv, &[[0.2, y], [0.8, y]]);
@@ -407,6 +451,35 @@ fn jitter_is_drawn_from_the_stroke_seed() {
         assert_ne!(painted(space.clone(), 5, true), painted(space.clone(), 6, true), "another seed other dabs");
         assert_eq!(painted(space.clone(), 5, false), painted(space, 6, false), "without jitter the seed changes nothing");
     }
+}
+
+/// A quad of corners `corners` (counter-clockwise seen from +z) with texture coordinates `uvs`, facing +z.
+fn quad(m: &mut Mesh, corners: [Vec3; 4], uvs: [Vec2; 4]) {
+    let base = m.positions.len() as u32;
+    m.positions.extend(corners);
+    m.normals.extend([Vec3::Z; 4]);
+    m.tangents.extend([texturecraft_geom::glam::Vec4::new(1.0, 0.0, 0.0, 1.0); 4]);
+    m.uvs.extend(uvs);
+    m.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+#[test]
+fn a_2d_view_symmetry_copy_is_a_2d_view_dab_where_its_place_moves() {
+    // a 2 × 2 wall on the texture's left half, and a small patch 0.02 in front of its right half on the texture's right
+    let mut mesh = Mesh::default();
+    let (v, w) = (Vec3::new, Vec2::new);
+    quad(&mut mesh, [v(-1.0, 1.0, 0.0), v(-1.0, -1.0, 0.0), v(1.0, -1.0, 0.0), v(1.0, 1.0, 0.0)], [w(0.0, 0.0), w(0.0, 1.0), w(0.5, 1.0), w(0.5, 0.0)]);
+    quad(&mut mesh, [v(0.3, 0.2, 0.02), v(0.3, -0.2, 0.02), v(0.7, -0.2, 0.02), v(0.7, 0.2, 0.02)], [w(0.6, 0.4), w(0.6, 0.6), w(0.9, 0.6), w(0.9, 0.4)]);
+    mesh.submeshes.push(SubMesh { name: "walls".into(), material: 0, start: 0, count: mesh.indices.len() as u32 });
+    // a dab on the wall at x = -0.5, mirrored to x = 0.5: on the wall, the patch in front of it within the dab's 0.1
+    let mut s = stroke(StrokeSpace::Uv, &[[0.125, 0.5]]);
+    s.copies = 1;
+    s.copy_matrix = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)).to_cols_array();
+    let out = replay(&mesh, &[mask_job(vec![s])]);
+    let line = row(&out[0], RES / 2);
+    assert!(line[(RES / 8) as usize] > 0.95, "the dab itself");
+    assert!(line[(RES * 3 / 8) as usize] > 0.95, "its copy where the wall's mirrored place lies in the texture");
+    assert_eq!(line[(RES * 3 / 4) as usize], 0.0, "the patch near the copy on the mesh stays clean");
 }
 
 #[test]
