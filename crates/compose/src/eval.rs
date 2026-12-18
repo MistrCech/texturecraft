@@ -2449,8 +2449,8 @@ fn mask_anchors(m: &Mask) -> impl Iterator<Item = LayerId> + '_ {
 }
 
 /// Mask `mask` of layer `id` up to effect `index` at the texels of `region` outside the UV islands (those `padding`
-/// sends elsewhere), written into `given`: evaluated at the texel itself, so painted effects add nothing there, with the
-/// surface (position, normal, UV) of the nearest island texel for what fills and generators read.
+/// sends elsewhere), written into `given`: evaluated at the texel itself for what filters give there, with the surface
+/// (position, normal, UV) of the nearest island texel for what fills and generators read and that texel's paint.
 #[allow(clippy::too_many_arguments)]
 fn mask_outside(
     inp: &EvaluationInputs,
@@ -2471,10 +2471,16 @@ fn mask_outside(
         .par_iter()
         .flat_map_iter(|&(tx, ty)| {
             let mut out = Vec::new();
-            let mut plan = mask_plan(inp, id, mask, tx, ty, Some(below), place);
-            plan.effects.truncate(index);
-            plan.start = start;
-            let full = anchor_plan(inp, (id, place.instance), channels, tx, ty, Some(below));
+            let plans_for = |tx: u32, ty: u32| {
+                let mut plan = mask_plan(inp, id, mask, tx, ty, Some(below), place);
+                plan.effects.truncate(index);
+                plan.start = start;
+                let full = anchor_plan(inp, (id, place.instance), channels, tx, ty, Some(below));
+                (plan, full)
+            };
+            let (plan, full) = plans_for(tx, ty);
+            // the plans of the tiles holding the nearest island texels, where they lie in another tile
+            let mut others: HashMap<(u32, u32), _> = HashMap::new();
             for ly in 0..TILE {
                 for lx in 0..TILE {
                     let (x, y) = (tx * TILE + lx, ty * TILE + ly);
@@ -2488,12 +2494,20 @@ fn mask_outside(
                     }
                     let (sx, sy) = (rx0 + src % w, ry0 + src / w);
                     let surface = Texel::new(inp, sx, sy, 0, 0.0).coords();
-                    let mut texel = Texel::new(inp, x, y, (ly * TILE + lx) as usize, 0.0);
+                    // the paint of the nearest island texel: its tile's plan, at its place in that tile
+                    let (stx, sty) = (sx / TILE, sy / TILE);
+                    let (plan, full) = if (stx, sty) == (tx, ty) {
+                        (&plan, &full)
+                    } else {
+                        let e = others.entry((stx, sty)).or_insert_with(|| plans_for(stx, sty));
+                        (&e.0, &e.1)
+                    };
+                    let mut texel = Texel::new(inp, x, y, ((sy % TILE) * TILE + sx % TILE) as usize, 0.0);
                     texel.coords = Some(surface);
                     if !full.is_empty() {
-                        texel.anchors_below(&full, (id, place.instance));
+                        texel.anchors_below(full, (id, place.instance));
                     }
-                    out.push((i, texel.mask(&plan)));
+                    out.push((i, texel.mask(plan)));
                 }
             }
             out
@@ -2668,8 +2682,9 @@ fn graph_region(
     let padding = outside_padding(inp, &cover, (rx0, ry0, w, h));
     let given_orig = match job {
         // under the measured rules a mask outside the islands holds what its fills and graphs give there (read at the
-        // nearest island texel's surface), but no paint: strokes and polygon fills cover the islands only, so a filter
-        // finds the edge of a painted mask at the islands' borders
+        // nearest island texel's surface), and the nearest island texel's paint: a filter blurring a line painted
+        // along an island's border keeps it strongest at the border, as the reference does (measured on Mayu Tora's
+        // scleras, whose gradient is such a line blurred), not fading into an empty outside
         Job::Mask(mask) if !padding.is_empty() && inp.project.rules.blend.is_measured() => {
             let mut given = padded(&orig, comps, &padding);
             mask_outside(inp, channels, below, (id, place), mask, index, (rx0, ry0, w, h), start, &padding, &mut given);
@@ -7865,6 +7880,39 @@ mod tests {
         // next to the island's border the blur reads the island's value beyond it, not empty texels
         let r = out.value(Channel::Roughness, 30, 20)[0];
         assert!((r - 0.6).abs() < 2e-3, "{r}");
+    }
+
+    #[test]
+    fn a_mask_filter_reads_the_nearest_island_texels_paint_outside_the_islands() {
+        // the reference app's filter keeps a line painted along an island's border as strong at the border as inside
+        // it: outside the island it reads the border texel's paint, not empty texels
+        let mut graphs = GraphStore::default();
+        let blur = graphs.add_text("format 3\nsize 64\nnode 1 input idx=0\nnode 2 box_blur in=@1 intensity=8\noutput out 2\n");
+        let mut f = fixture();
+        f.project.rules = CompositeRules::measured(HeightNormal::Native);
+        // the plane's UVs squeezed into the left half: the right half of the texture is outside every island
+        f.mesh.uvs.iter_mut().for_each(|uv| uv.x *= 0.5);
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64);
+        let id = fill_layer(&mut f.project, [1.0; 3], 1.0);
+        let me = f.project.alloc_id();
+        let mut filter = GraphRef::new(blur, "blur");
+        filter.inputs.insert(0, GraphInput::Stack { channel: None });
+        let mut blurred = Effect::new(f.project.alloc_id(), EffectKind::Graph { graph: filter, projection: Projection::default() });
+        blurred.blend = BlendMode::Replace;
+        let mut mask = Mask::new(MaskBackground::Black);
+        mask.effects = vec![Effect::new(me, EffectKind::Paint), blurred];
+        f.project.layer_mut(id).unwrap().mask = Some(mask);
+        // a line along the island's right border, its last three texels
+        let img = f.pixels.masks.entry(me).or_insert_with(|| TileImage::new(64, 64, 2));
+        for y in 0..64 {
+            for x in 29..32 {
+                img.set(x, y, &[to_u16(1.0), to_u16(1.0)]);
+            }
+        }
+        let out = run_with(&f, &graphs);
+        let at = |x: u32| out.value(Channel::Roughness, x, 20)[0];
+        assert!(at(30) > 0.05 && at(30) < 0.95, "blurred: {}", at(30));
+        assert!(at(31) >= at(30) - 1e-3, "as strong at the border as inside: {} at the border, {} inside", at(31), at(30));
     }
 
     #[test]
