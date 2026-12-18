@@ -1026,9 +1026,12 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
     let points: Vec<(Vec2, f32)> = stroke.points.iter().map(|p| (set.uv_texel(Vec2::new(p.position[0], p.position[1])), p.pressure)).collect();
     let points = trail(&points, stroke.lazy * per_uv);
     let (settings, _) = settings(brush, 0.0);
+    // a size on the view: a share of the 2D view's height, taken as the tile's side, the file keeping no zoom of that
+    // view (measured on Mayu Tora's first tile: its erasers' straight lines cut the stripes' edges where the
+    // reference has them, about a texel off at 512 in the mesh's units)
     let radius = match brush.size_space {
-        SizeSpace::Texture => brush.radius * per_uv,
-        _ => brush.radius / set.world_per_texel,
+        SizeSpace::Texture | SizeSpace::Viewport => brush.radius * per_uv,
+        SizeSpace::Object => brush.radius / set.world_per_texel,
     };
     let on_surface = |p: Vec2| {
         let (x, y) = (p.x.floor(), p.y.floor());

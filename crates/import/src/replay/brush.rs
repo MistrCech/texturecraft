@@ -197,10 +197,13 @@ pub fn step(
     } else if !paths.is_empty() {
         notes.push(format!("{PATHS_APPROXIMATE}: {} paths{}", paths.len(), if stencil.is_some() { ", their stencil left out" } else { "" }));
     }
-    // a size on the view needs the view: 2D-view strokes and paths keep no 3D view to measure it on
-    let viewless = strokes.iter().filter(|s| matches!(s.space, StrokeSpace::Uv)).count() + paths.len();
-    if brush.size_space == SizeSpace::Viewport && viewless > 0 {
-        notes.push(format!("a brush size on the view read as the mesh's units for {viewless} strokes without a 3D view"));
+    // a size on the view needs the view: a 2D-view stroke keeps no zoom of its view, a path no view at all
+    let flat = strokes.iter().filter(|s| matches!(s.space, StrokeSpace::Uv)).count();
+    if brush.size_space == SizeSpace::Viewport && flat > 0 {
+        notes.push(format!("a brush size on the view read as a share of the UV tile for {flat} 2D-view strokes"));
+    }
+    if brush.size_space == SizeSpace::Viewport && !paths.is_empty() {
+        notes.push(format!("a brush size on the view read as the mesh's units for {} paths", paths.len()));
     }
     let painted = sources.iter().map(|(_, s, _)| s).chain(&mask_source);
     let (mut graph, mut image) = (false, false);

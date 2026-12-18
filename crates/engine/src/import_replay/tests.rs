@@ -202,6 +202,9 @@ fn a_brush_size_on_the_view_or_the_texture_is_measured_there() {
         assert!(cover(space.clone(), points, SizeSpace::Texture, c - 5) > 0.9, "{space:?}");
         assert_eq!(cover(space.clone(), points, SizeSpace::Texture, c - 8), 0.0, "{space:?}");
     }
+    // a 2D view's: a share of its height, taken as the tile's side (the file keeps no zoom of that view), 6.4 texels
+    assert!(cover(StrokeSpace::Uv, &uv, SizeSpace::Viewport, c - 5) > 0.9);
+    assert_eq!(cover(StrokeSpace::Uv, &uv, SizeSpace::Viewport, c - 8), 0.0);
 }
 
 /// Two walls side by side on UV tiles 1001 and 1002, their UVs in `set`'s atlas as the session's tiled mesh has them.

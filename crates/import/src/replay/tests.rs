@@ -120,7 +120,7 @@ fn the_brush_size_is_read_in_its_space() {
         (s.brush.size_space, s.notes.iter().filter(|n| n.contains("size")).count())
     };
     assert_eq!(space(&e), (SizeSpace::Object, 0));
-    // the view's: the 2D-view stroke has no 3D view to measure it on, and says so
+    // the view's: the 2D-view stroke keeps no zoom of its view, and says so
     e.brush.as_mut().unwrap().size_space = 0;
     assert_eq!(space(&e), (SizeSpace::Viewport, 1));
     e.strokes.truncate(1);
