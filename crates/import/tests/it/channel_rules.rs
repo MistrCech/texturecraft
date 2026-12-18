@@ -141,8 +141,8 @@ fn a_grey_channel_shows_the_mean_of_the_stored_components() {
     // (stored, shown) pairs from the fill: a grey channel exported the mean of the three stored values.
     let cases = [([0.372549, 0.627451, 0.435294], 0.478431), ([0.2, 0.8, 0.349020], 0.449673), ([0.823529, 0.176471, 0.662745], 0.554248)];
     for (stored, shown) in cases {
-        let v = uniform_value(Channel::Opacity, stored);
+        let v = uniform_value(Channel::Opacity, None, stored);
         assert!((v[0] - shown).abs() < 1e-5, "{v:?}");
     }
-    assert_eq!(uniform_value(Channel::BaseColor, [0.1, 0.2, 0.3]), [0.1, 0.2, 0.3]);
+    assert_eq!(uniform_value(Channel::BaseColor, None, [0.1, 0.2, 0.3]), [0.1, 0.2, 0.3]);
 }

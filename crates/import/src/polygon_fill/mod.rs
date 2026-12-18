@@ -111,7 +111,7 @@ impl FillJob {
             let v = match self.channel {
                 None => [run.color[0]; 3],
                 // content polygon fills paint base colour, a colour channel
-                Some(c) => crate::channels::uniform_value(c, run.color),
+                Some(c) => crate::channels::uniform_value(c, None, run.color),
             };
             let mut px: Vec<u16> = v.iter().take(comps).map(|x| to_u16(x.clamp(0.0, 1.0))).collect();
             px.push(u16::MAX);

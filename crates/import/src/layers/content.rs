@@ -619,7 +619,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
                     if projection::shapes_coverage(fill) {
                         status.and(&mapped.status);
                     }
-                    let v = crate::channels::uniform_value(c, u.color);
+                    let v = crate::channels::uniform_value(c, self.input.channels.format(c), u.color);
                     Some(Source::Uniform(v.map(|x| if x.is_finite() { x } else { 0.0 })))
                 }
                 ProjectSource::Bitmap(b) => {

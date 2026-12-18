@@ -173,11 +173,14 @@ pub fn uncovered_default(channel: Channel, shader_model: Option<u64>) -> [f32; 3
     }
 }
 
-/// The value a uniform source gives `channel`, from the three components the file stores: colours and directions as
-/// stored, single-valued channels the mean of the three (measured on every grey channel).
-pub fn uniform_value(channel: Channel, stored: [f32; 3]) -> [f32; 3] {
+/// The value a uniform source gives `channel` declared in `format`, from the three components the file stores:
+/// colours and directions as stored; a single-valued channel the set declares in a grey format the first component,
+/// as a one-value texture keeps the red of what is written to it (measured: a user channel in L8 shows 1 for
+/// (1, 0, 0) and 0 for (0, 1, 0)); other single-valued channels the mean of the three (measured on grey channels).
+pub fn uniform_value(channel: Channel, format: Option<ChannelFormat>, stored: [f32; 3]) -> [f32; 3] {
     match channel.components() {
         3 => stored,
+        _ if format.is_some_and(ChannelFormat::is_grey) => [stored[0]; 3],
         _ => [(stored[0] + stored[1] + stored[2]) / 3.0; 3],
     }
 }
@@ -205,6 +208,11 @@ impl SetChannels {
         if !self.has(channel) {
             self.declared.push(DeclaredChannel { channel, format });
         }
+    }
+
+    /// The format the set declares `channel` in.
+    pub fn format(&self, channel: Channel) -> Option<ChannelFormat> {
+        self.declared.iter().find(|d| d.channel == channel).map(|d| d.format)
     }
 
     pub fn declared(&self) -> &[DeclaredChannel] {
@@ -297,11 +305,17 @@ mod tests {
         assert_eq!(project_channel_default(Channel::SheenColor), Channel::SheenColor.default_value());
         assert_eq!(uncovered_default(Channel::BaseColor, Some(SHADER_MODEL_CURRENT)), [0.8; 3]);
         assert_eq!(uncovered_default(Channel::BaseColor, Some(2)), [0.5; 3]);
-        assert_eq!(uniform_value(Channel::Roughness, [0.2, 0.8, 0.5]), [0.5; 3]);
-        assert_eq!(uniform_value(Channel::BaseColor, [0.2, 0.8, 0.5]), [0.2, 0.8, 0.5]);
+        assert_eq!(uniform_value(Channel::Roughness, None, [0.2, 0.8, 0.5]), [0.5; 3]);
+        assert_eq!(uniform_value(Channel::BaseColor, Some(ChannelFormat::L8), [0.2, 0.8, 0.5]), [0.2, 0.8, 0.5]);
         // a user channel is grey: its uniform value is the mean of the three stored components, 0 where nothing covers it
-        let mean = uniform_value(Channel::User0, [0.894, 0.106, 0.698]);
+        let mean = uniform_value(Channel::User0, Some(ChannelFormat::Rgb8), [0.894, 0.106, 0.698]);
         assert!(mean.iter().all(|v| (v - (0.894 + 0.106 + 0.698) / 3.0).abs() < 1e-6), "{mean:?}");
+        // declared in a grey format, it keeps the first component
+        assert_eq!(uniform_value(Channel::User2, Some(ChannelFormat::L8), [1.0, 0.0, 0.0]), [1.0; 3]);
+        assert_eq!(uniform_value(Channel::User0, Some(ChannelFormat::L16F), [0.0, 1.0, 0.0]), [0.0; 3]);
+        s.declare(Channel::User2, ChannelFormat::L8);
+        assert_eq!(s.format(Channel::User2), Some(ChannelFormat::L8));
+        assert_eq!(s.format(Channel::User3), None);
         assert_eq!(uncovered_default(Channel::User7, Some(SHADER_MODEL_CURRENT)), [0.0; 3]);
         assert_eq!(uncovered_default(Channel::User7, None), [0.0; 3]);
     }
