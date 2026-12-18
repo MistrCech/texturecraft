@@ -1090,8 +1090,7 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
         }
         (y0 as u32..=y1 as u32).any(|y| {
             (x0 as u32..=x1 as u32).any(|x| {
-                (Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - p).length_squared() <= r * r
-                    && set.gbuf.tri.get(set.index(x, y)).is_some_and(|t| *t != NO_TRI)
+                (Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - p).length_squared() <= r * r && set.gbuf.tri.get(set.index(x, y)).is_some_and(|t| *t != NO_TRI)
             })
         })
     };

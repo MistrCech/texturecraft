@@ -877,7 +877,11 @@ fn graph_operation(
             Projection::Triplanar { .. } | Projection::Planar { .. } | Projection::Placed(_) => true,
             _ => false,
         };
-    let Some((binding, alpha_slot)) = inputs.graph_image(graph, output, alpha, owner, dynamic, prefilter)? else { return Ok(None) };
+    // a graph the compositor gives what it reads (the UV mask, each UV tile's baked maps) is read from its use's cook, as one
+    // reading the stack is
+    let tiles = inputs.tile_grid.map_or(1, |grid| grid.cols * grid.rows);
+    let from_use = dynamic || texturecraft_compose::eval::cooked_by_compositor(graph, projection, tiles);
+    let Some((binding, alpha_slot)) = inputs.graph_image(graph, output, alpha, owner, from_use, prefilter)? else { return Ok(None) };
     let mut op = Operation { ids: [0, IMAGE_SOURCE_OPCODE, binding, kind], ..Operation::zeroed() };
     op.procedural[1] = alpha_slot;
     op.ext[0] = u32::from(prefilter);

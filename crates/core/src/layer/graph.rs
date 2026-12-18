@@ -72,6 +72,9 @@ pub enum GraphInput {
     Image(String),
     /// Another graph's output ([`GraphRef::output`], else its first).
     Nested(Box<GraphRef>),
+    /// The texture set's UV mask: white on texels whose centres its triangles cover, black elsewhere; on a UV-tiled set
+    /// each UV tile's own where the graph is cooked tile by tile (what the reference app feeds its mask generators).
+    UvMask,
     /// The stack below the graph: the mask it is in, or a layer channel (`None`: the channel it runs on).
     Stack { channel: Option<Channel> },
     /// The coverage of what [`GraphInput::Stack`] with the same channel reads (grey; 0 where nothing is below).
@@ -215,6 +218,16 @@ impl GraphRef {
     /// cannot be evaluated and reads black).
     pub fn reads_stack(&self) -> bool {
         self.inputs.values().any(|i| matches!(i, GraphInput::Stack { .. } | GraphInput::StackAlpha { .. } | GraphInput::Anchor { .. }))
+    }
+
+    /// Whether the graph, or a graph nested in it, reads the texture set's UV mask ([`GraphInput::UvMask`]): the
+    /// compositor gives it, so its cook is the use's own.
+    pub fn reads_uv_mask(&self) -> bool {
+        self.inputs.values().any(|i| match i {
+            GraphInput::UvMask => true,
+            GraphInput::Nested(inner) => inner.reads_uv_mask(),
+            _ => false,
+        })
     }
 
     /// The anchor points the graph reads.

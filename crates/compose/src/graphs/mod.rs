@@ -442,7 +442,26 @@ impl RenderEnv<'_> {
     }
 }
 
-/// One UV tile of a UV-tiled set as a graph reading the stack is cooked for it (see [`GraphStore::cook_tiles_for`]): the
+/// The slot of a cook's `given` holding the texture set's UV mask ([`GraphInput::UvMask`]): every input reading it gets
+/// it, the graphs nested in the cooked one too (no input of a graph has this index). Without it, they read black.
+pub const UV_MASK_GIVEN: u32 = u32::MAX;
+
+/// `t` at `side` × `side` (nearest texel).
+fn at_side(t: &Tex, side: usize) -> Tex {
+    if (t.w, t.h) == (side, side) {
+        return t.clone();
+    }
+    let (w, h) = (t.w.max(1), t.h.max(1));
+    let px = (0..side * side)
+        .map(|i| {
+            let (x, y) = ((i % side) * w / side, (i / side) * h / side);
+            t.px.get(y * w + x).copied().unwrap_or([0.0, 0.0, 0.0, 1.0])
+        })
+        .collect();
+    Tex { w: side, h: side, px }
+}
+
+/// One UV tile of a UV-tiled set as a graph cooked tile by tile is cooked for it (see [`GraphStore::cook_tiles_for`]): the
 /// tile's top-left texel in the set's atlas, its side in texels, and what the graph is given there (`side` × `side`).
 pub struct TileCook {
     pub origin: (u32, u32),
@@ -940,6 +959,10 @@ impl GraphStore {
                     let fp = env.images.get(name).map_or(0, |img| self.fingerprint_image(img));
                     h.bytes(&fp.to_le_bytes());
                 }
+                // the mask itself is hashed with what the cook is given (`UV_MASK_GIVEN`)
+                GraphInput::UvMask => {
+                    h.str("uv-mask");
+                }
                 GraphInput::Nested(inner) => {
                     h.str("nested").str(inner.output.as_deref().unwrap_or(""));
                     if !self.digest(h, inner, env, depth + 1) {
@@ -1124,10 +1147,10 @@ impl GraphStore {
         }
     }
 
-    /// [`GraphStore::cook_for`] of a graph reading the stack of a UV-tiled set: each UV tile cooked alone at its own side,
-    /// as the reference app computes each tile as a texture of its own (a blur's width is a share of the tile, and nothing
-    /// crosses to the next tile), then laid where the tile sits in the set's atlas of `size` texels (0 between the
-    /// tiles). The use reads the laid cook, so the GPU and a saved project find it as any other use's.
+    /// [`GraphStore::cook_for`] of a graph reading the stack or the mesh of a UV-tiled set: each UV tile cooked alone at
+    /// its own side, as the reference app computes each tile as a texture of its own (a blur's width is a share of the
+    /// tile, and nothing crosses to the next tile), then laid where the tile sits in the set's atlas of `size` texels (0
+    /// between the tiles). The use reads the laid cook, so the GPU and a saved project find it as any other use's.
     pub fn cook_tiles_for(&self, use_: GraphUse, g: &GraphRef, env: &RenderEnv, size: (u32, u32), tiles: &[TileCook]) -> Option<Arc<Cooked>> {
         let mut parts = Vec::with_capacity(tiles.len());
         let mut h = StableHash::new();
@@ -1214,6 +1237,7 @@ impl GraphStore {
                 *slot = Some(t);
             }
         };
+        let uv_mask = given.iter().find(|(k, _)| *k == UV_MASK_GIVEN).map(|(_, t)| t);
         for (k, input) in g.inputs.iter().filter(|(k, _)| needed(k)) {
             match input {
                 GraphInput::Baked(m) => put(*k, baked_tex(env.baked, *m, side, pool.as_deref())),
@@ -1223,8 +1247,14 @@ impl GraphStore {
                         put(*k, Tex::from_fn(side, side, |u, v| img.sample(u, v)));
                     }
                 }
+                GraphInput::UvMask => {
+                    if let Some(mask) = uv_mask {
+                        put(*k, at_side(mask, side));
+                    }
+                }
                 GraphInput::Nested(inner) if depth < MAX_GRAPH_NESTING && !inner.reads_stack() => {
-                    let (_, cooked) = self.cook_at(inner, env, &[], depth + 1)?;
+                    let mask: Vec<(u32, Tex)> = uv_mask.filter(|_| inner.reads_uv_mask()).map(|t| (UV_MASK_GIVEN, t.clone())).into_iter().collect();
+                    let (_, cooked) = self.cook_at(inner, env, &mask, depth + 1)?;
                     let out = cooked.output(inner.output.as_deref()).ok_or_else(|| format!("graph {} has no output {:?}", inner.name, inner.output))?;
                     put(*k, Tex::from_fn(side, side, |u, v| sample(out, u, v)));
                 }
@@ -1232,7 +1262,7 @@ impl GraphStore {
                 GraphInput::Nested(_) | GraphInput::Stack { .. } | GraphInput::StackAlpha { .. } | GraphInput::Anchor { .. } => {}
             }
         }
-        for (k, t) in given.iter().filter(|(k, _)| needed(k)) {
+        for (k, t) in given.iter().filter(|(k, _)| *k != UV_MASK_GIVEN && needed(k)) {
             put(*k, t.clone());
         }
         // the render's nodes as they finish, for the store's progress (nothing computed depends on it)

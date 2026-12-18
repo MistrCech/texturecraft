@@ -1494,4 +1494,78 @@ mod tests {
             assert!(gpu.abs_diff(*cpu) <= 2, "sample {index}: GPU {gpu}, CPU {cpu}");
         }
     }
+
+    /// A fill graph reading the mesh of a UV tile set (a baked map here) is cooked tile by tile on the CPU too: the GPU
+    /// reads the tiles' cooks laid in the atlas, the same as the CPU.
+    #[test]
+    fn a_fill_graph_reading_the_mesh_reads_each_uv_tiles_own_cook() {
+        use texturecraft_compose::GraphStore;
+        use texturecraft_compose::eval::prepare_texture_set_graphs;
+        use texturecraft_core::{AoMixing, GraphInput, GraphRef};
+
+        let Some(mut gpu) = headless() else { return };
+        let channels = [Channel::BaseColor];
+        let (mut project, mesh) = atlas(true, &channels);
+        // white on the left half of the image the graph is cooked on, black on the right
+        let mut graphs = GraphStore::default();
+        let halves = graphs.add_text(concat!(
+            "format 3\nsize 16\nnode 9 input idx=0\nsubgraph c\nmeta kind \"function\"\n",
+            "node 2 f_pos\nnode 3 f_swizzle a=@2 mask=\"x\"\nnode 4 f_float v=0.5\n",
+            "node 5 f_lt a=@3 b=@4\nnode 1 f_out in=@5\nend\nnode 1 pixel_processor fn=\"c\"\noutput out 1\n"
+        ));
+        let mut graph = GraphRef::new(halves, "halves");
+        graph.inputs.insert(0, GraphInput::Baked(texturecraft_core::BakedMap::Curvature));
+        let fill = Fill { sources: BTreeMap::from([(Channel::BaseColor, Source::Graph(Box::new(graph)))]), ..Default::default() };
+        let id = project.alloc_id();
+        project.insert_layer(0, Layer::new(id, "Graph fill", LayerKind::Fill(fill), &channels), None, false).unwrap();
+
+        let set = &project.texture_sets[0];
+        let (width, height) = set.size();
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, width, height));
+        let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
+        let inputs = Inputs {
+            project: &project,
+            ts: 0,
+            mesh: &mesh,
+            gbuf: &gbuf,
+            pixels: &pixels,
+            baked: &baked,
+            block_scales: set.block_scales(),
+            preview: None,
+            images: &images,
+            graphs: &graphs,
+            bounds: mesh.bounds(),
+        };
+        prepare_texture_set_graphs(&inputs);
+        let mut program = CompositeProgram::try_compile_inputs(&inputs, None).unwrap();
+        program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((width, height), 0)], 1);
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+        let tiles: Vec<(u32, u32)> = (0..height / TILE).flat_map(|ty| (0..width / TILE).map(move |tx| (tx, ty))).collect();
+        let mut cpu = Composite { block_scales: set.block_scales(), ..Composite::with_size(&channels, width, height) };
+        composite_tiles(&inputs, &mut cpu, &tiles);
+
+        // the half tile 1002: white on the left half of its own square, not of its block
+        let (bx, by) = set.tile_grid().unwrap().block(1002).unwrap();
+        let (x0, y0, half) = (bx * BLOCK, by * BLOCK, BLOCK / 4);
+        assert_eq!(set.tile_resolution(1002), 2 * half);
+        for (x, white) in [(x0 + half / 4, true), (x0 + half + half / 2, false)] {
+            let value = cpu.value(Channel::BaseColor, x, y0 + half)[0];
+            assert!((value - f32::from(white)).abs() < 1e-3, "CPU at ({x}, {}): {value}", y0 + half);
+        }
+
+        let mut expected = vec![0; (width * height * 4) as usize];
+        for &(tx, ty) in &tiles {
+            let tile = tile_bytes(&cpu, &baked, AoMixing::Multiply, DisplayKind::BaseColor, tx, ty);
+            for (y, row) in tile.as_chunks::<{ TILE as usize * 4 }>().0.iter().enumerate() {
+                let start = ((ty * TILE + y as u32) * width + tx * TILE) as usize * 4;
+                expected[start..start + row.len()].copy_from_slice(row);
+            }
+        }
+        let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize]).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (index, (gpu, cpu)) in actual.iter().zip(&expected).enumerate() {
+            assert!(gpu.abs_diff(*cpu) <= 2, "sample {index}: GPU {gpu}, CPU {cpu}");
+        }
+    }
 }

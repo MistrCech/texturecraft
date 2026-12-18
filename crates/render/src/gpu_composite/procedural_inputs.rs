@@ -105,6 +105,9 @@ impl<'a> ProceduralInputs<'a> {
         }
     }
 
+    /// The bindings of `graph`'s `output` (and `alpha`) as `owner`'s use reads it: with `dynamic`, the cook the use
+    /// notes (a graph reading the stack, or one the compositor gives its inputs, cooked by the CPU's preparation), else
+    /// the graph's own cook.
     pub(super) fn graph_image(
         &mut self,
         graph: &GraphRef,
