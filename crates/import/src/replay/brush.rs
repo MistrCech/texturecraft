@@ -43,8 +43,8 @@ use texturecraft_import_reader::model::{
 
 use super::source::{ReplaySource, ReplayTexels};
 use super::{
-    PaintMode, PathPiece, ReplayBrush, ReplayPath, ReplayRibbon, ReplayStencil, ReplayStep, ReplayStroke, ReplayTip, RibbonTiling, StrokePoint, StrokeSpace,
-    TipAlignment, pressure_at, tip,
+    PaintMode, PathPiece, ReplayBrush, ReplayPath, ReplayRibbon, ReplayStencil, ReplayStep, ReplayStroke, ReplayTip, RibbonTiling, SizeSpace, StrokePoint,
+    StrokeSpace, TipAlignment, pressure_at, tip,
 };
 use crate::channels::SetChannels;
 use crate::resources::ProjectImages;
@@ -197,6 +197,11 @@ pub fn step(
     } else if !paths.is_empty() {
         notes.push(format!("{PATHS_APPROXIMATE}: {} paths{}", paths.len(), if stencil.is_some() { ", their stencil left out" } else { "" }));
     }
+    // a size on the view needs the view: 2D-view strokes and paths keep no 3D view to measure it on
+    let viewless = strokes.iter().filter(|s| matches!(s.space, StrokeSpace::Uv)).count() + paths.len();
+    if brush.size_space == SizeSpace::Viewport && viewless > 0 {
+        notes.push(format!("a brush size on the view read as the mesh's units for {viewless} strokes without a 3D view"));
+    }
     let painted = sources.iter().map(|(_, s, _)| s).chain(&mask_source);
     let (mut graph, mut image) = (false, false);
     for s in painted {
@@ -316,12 +321,21 @@ pub(crate) fn map_brush(effect: &PaintEffect, tip: super::ReplayTip, notes: &mut
     if (e.aspect_ratio - 1.0).abs() > 1e-3 && e.aspect_ratio.is_finite() {
         notes.push(format!("tip aspect ratio {} left out", e.aspect_ratio));
     }
-    if b.size_space != 1 {
-        notes.push(format!("brush size space {} read as the mesh's units", b.size_space));
-    }
+    // the readings of 0 and 2 are measured on one project: its erasers of space 0 cut as wide as a share of their view,
+    // not as their size in the mesh's units (the other way round matched worse there)
+    let size_space = match b.size_space {
+        1 => SizeSpace::Object,
+        0 => SizeSpace::Viewport,
+        2 => SizeSpace::Texture,
+        n => {
+            notes.push(format!("brush size space {n} read as the mesh's units"));
+            SizeSpace::Object
+        }
+    };
     let minimum = |p: &texturecraft_import_reader::model::PressureResponse| p.enabled.then(|| finite(p.minimum, 0.0, 1.0, 0.0));
     ReplayBrush {
         radius: finite(b.size, 0.0, 1e3, 0.1) * SIZE_TO_RADIUS,
+        size_space,
         spacing: finite(e.spacing, 0.0, 100.0, 0.2),
         flow: finite(b.flow, 0.0, 1.0, 1.0),
         size_pressure: minimum(&e.pressure_size),

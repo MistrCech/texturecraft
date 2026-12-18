@@ -5,8 +5,10 @@
 //! ```text
 //! strokes/<id>.bin
 //!   "TCSR"  u32 LE record version (texturecraft_core::strokes::STROKE_RECORD_VERSION)
-//!   version 2: the image keys (postcard: a list of strings, one per image of StrokeRecord::images, in its order),
-//!              then the record in postcard's layout with every image's values left empty
+//!   version 3: the image keys (postcard: a list of strings, one per image of StrokeRecord::images, in its order),
+//!              then the record in postcard's layout with every image's values left empty,
+//!              then each step's brush size space (postcard: a list of StrokeSizeSpace, one per step, in order)
+//!   version 2: as version 3 without the size spaces (every brush's size in the mesh's units)
 //!   version 1: the record in postcard's layout, its images inside it
 //!   (postcard: serde field order; floats keep their bits; a graph source as its JSON text)
 //! stroke_images/<key>.bin
@@ -20,7 +22,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use texturecraft_core::strokes::{STROKE_RECORD_VERSION, STROKE_RECORD_VERSION_INLINE, StrokeRecord, UnreadableStrokes};
+use texturecraft_core::strokes::{
+    STROKE_RECORD_VERSION, STROKE_RECORD_VERSION_INLINE, STROKE_RECORD_VERSION_MESH_SIZES, StrokeRecord, StrokeSizeSpace, UnreadableStrokes,
+};
 use texturecraft_core::{LayerId, StableHash, StoredStrokes};
 
 const MAGIC: &[u8; 4] = b"TCSR";
@@ -132,7 +136,9 @@ pub fn encode(record: &StrokeRecord, table: &mut ImageTable) -> Result<Vec<u8>, 
     let mut out = MAGIC.to_vec();
     out.extend_from_slice(&STROKE_RECORD_VERSION.to_le_bytes());
     let out = postcard::to_extend(&keys, out).map_err(|e| format!("stroke record: {e}"))?;
-    postcard::to_extend(&bare, out).map_err(|e| format!("stroke record: {e}"))
+    let out = postcard::to_extend(&bare, out).map_err(|e| format!("stroke record: {e}"))?;
+    let spaces: Vec<StrokeSizeSpace> = record.steps.iter().map(|s| s.brush.size_space).collect();
+    postcard::to_extend(&spaces, out).map_err(|e| format!("stroke record: {e}"))
 }
 
 /// The entry bytes of `record` in the older layout (version 1), its images inside it.
@@ -151,8 +157,8 @@ pub fn entry_bytes(stored: &StoredStrokes, table: &mut ImageTable) -> Result<Arc
     }
 }
 
-/// Reads an entry, its images taken from `images` (version 2); the error says why it is not a record this build reads.
-/// Images of a version 1 record that are already in `images` are shared with it; the others are added.
+/// Reads an entry, its images taken from `images` (versions 2 and 3); the error says why it is not a record this build
+/// reads. Images of a version 1 record that are already in `images` are shared with it; the others are added.
 pub fn decode(bytes: &[u8], images: &mut HashMap<String, Arc<[f32]>>) -> Result<StrokeRecord, String> {
     let (head, body) = bytes.split_at_checked(HEADER).ok_or("not a stroke record (cut short)")?;
     let (magic, version) = head.split_at(MAGIC.len());
@@ -161,9 +167,22 @@ pub fn decode(bytes: &[u8], images: &mut HashMap<String, Arc<[f32]>>) -> Result<
     }
     let version = u32::from_le_bytes(version.try_into().map_err(|_| "not a stroke record (cut short)")?);
     match version {
-        STROKE_RECORD_VERSION => {
+        STROKE_RECORD_VERSION | STROKE_RECORD_VERSION_MESH_SIZES => {
             let (keys, body) = postcard::take_from_bytes::<Vec<String>>(body).map_err(|e| format!("damaged stroke record: {e}"))?;
-            let mut record = take_record(body)?;
+            let mut record = match version {
+                STROKE_RECORD_VERSION => {
+                    let (mut record, rest) = postcard::take_from_bytes::<StrokeRecord>(body).map_err(|e| format!("damaged stroke record: {e}"))?;
+                    let spaces = take_all::<Vec<StrokeSizeSpace>>(rest)?;
+                    if spaces.len() != record.steps.len() {
+                        return Err(format!("stroke record has {} size spaces for {} steps", spaces.len(), record.steps.len()));
+                    }
+                    for (step, space) in record.steps.iter_mut().zip(spaces) {
+                        step.brush.size_space = space;
+                    }
+                    record
+                }
+                _ => take_all(body)?,
+            };
             let mut slots = record.images_mut();
             if slots.len() != keys.len() {
                 return Err(format!("stroke record names {} images for {}", keys.len(), slots.len()));
@@ -175,23 +194,24 @@ pub fn decode(bytes: &[u8], images: &mut HashMap<String, Arc<[f32]>>) -> Result<
             Ok(record)
         }
         STROKE_RECORD_VERSION_INLINE => {
-            let mut record = take_record(body)?;
+            let mut record: StrokeRecord = take_all(body)?;
             for slot in record.images_mut() {
                 let key = image_key(slot);
                 *slot = Arc::clone(images.entry(key).or_insert_with(|| Arc::clone(slot)));
             }
             Ok(record)
         }
-        _ => Err(format!("stroke record version {version}; this build reads versions {STROKE_RECORD_VERSION_INLINE} and {STROKE_RECORD_VERSION}")),
+        _ => Err(format!("stroke record version {version}; this build reads versions {STROKE_RECORD_VERSION_INLINE} to {STROKE_RECORD_VERSION}")),
     }
 }
 
-fn take_record(body: &[u8]) -> Result<StrokeRecord, String> {
-    let (record, rest) = postcard::take_from_bytes::<StrokeRecord>(body).map_err(|e| format!("damaged stroke record: {e}"))?;
+/// The last part of a record, which must end the entry.
+fn take_all<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, String> {
+    let (value, rest) = postcard::take_from_bytes::<T>(body).map_err(|e| format!("damaged stroke record: {e}"))?;
     if !rest.is_empty() {
         return Err(format!("{} bytes after the stroke record", rest.len()));
     }
-    Ok(record)
+    Ok(value)
 }
 
 /// An entry as stored: the record, or its bytes with why they could not be read.

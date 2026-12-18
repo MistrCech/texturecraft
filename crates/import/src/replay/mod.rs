@@ -46,6 +46,19 @@ pub enum PaintMode {
     Smudge,
 }
 
+/// What a brush's size is measured in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SizeSpace {
+    /// The mesh's units: the radius as it is.
+    #[default]
+    Object,
+    /// The view: the radius is a share of the view's height (a diameter of 1 spans it), so the dab on the surface grows
+    /// with its distance from the eye.
+    Viewport,
+    /// The texture: the radius is in UV units.
+    Texture,
+}
+
 /// How a tip that is not round lies on the surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TipAlignment {
@@ -70,8 +83,10 @@ pub enum ReplayTip {
 /// The brush of a step in neutral quantities.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayBrush {
-    /// Dab radius in the mesh's units (the file's brush size is a diameter there; measured).
+    /// Dab radius in the mesh's units (the file's brush size is a diameter there; measured), or in the view's or the
+    /// texture's (`size_space`).
     pub radius: f32,
+    pub size_space: SizeSpace,
     /// Distance between dabs as a share of the diameter.
     pub spacing: f32,
     pub flow: f32,

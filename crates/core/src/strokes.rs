@@ -19,10 +19,14 @@ use serde::{Deserialize, Serialize};
 use crate::{Channel, GraphRef};
 
 /// Version of the record layout written by this build: its tip and stencil images are kept once per project, apart
-/// from the records, which name them ([`StrokeRecord::images`]). Version 1 held every image inside the record and is
-/// still read ([`STROKE_RECORD_VERSION_INLINE`]). Records of other versions stay [`StoredStrokes::Unreadable`].
-pub const STROKE_RECORD_VERSION: u32 = 2;
-/// The older record layout, every image inside the record.
+/// from the records, which name them ([`StrokeRecord::images`]), and each step's brush size space follows the record
+/// ([`StrokeBrush::size_space`]). Version 2 had no size spaces (every brush's size in the mesh's units) and version 1
+/// also held every image inside the record; both are still read ([`STROKE_RECORD_VERSION_MESH_SIZES`],
+/// [`STROKE_RECORD_VERSION_INLINE`]). Records of other versions stay [`StoredStrokes::Unreadable`].
+pub const STROKE_RECORD_VERSION: u32 = 3;
+/// The older record layout without size spaces, its images apart.
+pub const STROKE_RECORD_VERSION_MESH_SIZES: u32 = 2;
+/// The oldest record layout, without size spaces, every image inside the record.
 pub const STROKE_RECORD_VERSION_INLINE: u32 = 1;
 
 /// A stroke record as it sits in a document: read, or kept as the bytes that could not be read.
@@ -202,11 +206,27 @@ pub enum StrokeSource {
     NotKept(String),
 }
 
+/// What a brush's size is measured in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StrokeSizeSpace {
+    /// The mesh's units.
+    #[default]
+    Object,
+    /// A share of the view's height: the dab on the surface grows with its distance from the eye.
+    Viewport,
+    /// UV units.
+    Texture,
+}
+
 /// The brush of a step in neutral quantities.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrokeBrush {
-    /// Dab radius in the mesh's units.
+    /// Dab radius in the mesh's units, or in the view's or the texture's (`size_space`).
     pub radius: f32,
+    /// Kept after the record in the project file (version 3), not in its layout: a record of version 2 reads as it is,
+    /// every size in the mesh's units.
+    #[serde(skip)]
+    pub size_space: StrokeSizeSpace,
     /// Distance between dabs as a share of the diameter.
     pub spacing: f32,
     pub flow: f32,

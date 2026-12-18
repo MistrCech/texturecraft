@@ -4,7 +4,7 @@
 //! and the stroke's own dabs are not laid (measured: a mirrored stroke does not mirror its particles).
 
 use texturecraft_geom::glam::{Vec2, Vec3};
-use texturecraft_import::replay::{ReplayBrush, ReplayParticles, ReplayStroke, ReplayTip, StrokeSpace};
+use texturecraft_import::replay::{ReplayBrush, ReplayParticles, ReplayStroke, ReplayTip, SizeSpace, StrokeSpace};
 use texturecraft_paint::particles::{ParticleDab, ParticleStroke, ParticleSurface, Physics, SurfacePoint, simulate};
 use texturecraft_paint::{Facing, PickCtx, RasterCtx, Stamp, StrokeCanvas, pick, rasterize};
 
@@ -59,6 +59,7 @@ fn physics(p: &ReplayParticles) -> Physics {
 fn path_brush(brush: &ReplayBrush) -> ReplayBrush {
     ReplayBrush {
         radius: PATH_STEP,
+        size_space: SizeSpace::Object,
         spacing: 0.5,
         flow: 1.0,
         size_pressure: None,
@@ -119,7 +120,7 @@ pub(super) fn lay(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, particles: &Rep
     let samples = (set.texels_per_uv() / EDGE_RESOLUTION).max(1.0);
     let surface = ParticleSurface { mesh: &set.mesh, bvh: &set.bvh, texel: set.world_per_texel, gap: EDGE_SAMPLES * samples * set.world_per_texel };
     let particle_stroke = ParticleStroke { points: &points, path: &path, path_step: PATH_STEP, seed: stroke.seed, view };
-    let dab = ParticleDab { radius: brush.radius, flow: brush.flow, flow_jitter: brush.flow_jitter, hardness: tip.hardness };
+    let dab = ParticleDab { radius: set.mesh_radius(brush), flow: brush.flow, flow_jitter: brush.flow_jitter, hardness: tip.hardness };
     let ctx = RasterCtx { facing: Facing::Any, ..raster_ctx(set, brush, set.center, tip.shape()) };
     let mut batch = Vec::with_capacity(BATCH);
     simulate(&surface, &physics(particles), &particle_stroke, &dab, |d| {
@@ -194,6 +195,7 @@ mod tests {
     fn step(space: StrokeSpace, particles: Option<ReplayParticles>) -> ReplayStep {
         let brush = ReplayBrush {
             radius: 0.03,
+            size_space: SizeSpace::Object,
             spacing: 0.1,
             flow: 1.0,
             size_pressure: None,

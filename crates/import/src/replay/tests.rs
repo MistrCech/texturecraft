@@ -113,6 +113,25 @@ fn the_brush_maps_with_the_measured_rules() {
 }
 
 #[test]
+fn the_brush_size_is_read_in_its_space() {
+    let mut e = effect(PaintTool::Brush);
+    let space = |e: &PaintEffect| {
+        let s = of(e, StepTarget::Content).unwrap();
+        (s.brush.size_space, s.notes.iter().filter(|n| n.contains("size")).count())
+    };
+    assert_eq!(space(&e), (SizeSpace::Object, 0));
+    // the view's: the 2D-view stroke has no 3D view to measure it on, and says so
+    e.brush.as_mut().unwrap().size_space = 0;
+    assert_eq!(space(&e), (SizeSpace::Viewport, 1));
+    e.strokes.truncate(1);
+    assert_eq!(space(&e), (SizeSpace::Viewport, 0));
+    e.brush.as_mut().unwrap().size_space = 2;
+    assert_eq!(space(&e), (SizeSpace::Texture, 0));
+    e.brush.as_mut().unwrap().size_space = 7;
+    assert_eq!(space(&e), (SizeSpace::Object, 1));
+}
+
+#[test]
 fn masks_paint_a_grey_and_erasers_lower_coverage_or_paint_black() {
     let mut e = effect(PaintTool::Brush);
     e.colors = vec![uniform(0, [0.8; 3], 0.5)];

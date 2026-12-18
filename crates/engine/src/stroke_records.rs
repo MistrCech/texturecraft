@@ -45,8 +45,8 @@ mod tests {
     use texturecraft_geom::{Mesh, primitives};
     use texturecraft_import::Imported;
     use texturecraft_import::replay::{
-        PaintMode, PathPiece, ReplayBrush, ReplayJob, ReplayParticles, ReplayPath, ReplayStep, ReplayStroke, ReplayTarget, ReplayTip, StrokePoint, StrokeSpace,
-        TipAlignment,
+        PaintMode, PathPiece, ReplayBrush, ReplayJob, ReplayParticles, ReplayPath, ReplayStep, ReplayStroke, ReplayTarget, ReplayTip, SizeSpace, StrokePoint,
+        StrokeSpace, TipAlignment,
     };
 
     use super::*;
@@ -66,6 +66,7 @@ mod tests {
     fn step(mode: PaintMode, strokes: Vec<ReplayStroke>, paths: Vec<ReplayPath>) -> ReplayStep {
         let brush = ReplayBrush {
             radius: 0.1,
+            size_space: SizeSpace::Object,
             spacing: 0.1,
             flow: 1.0,
             size_pressure: Some(0.2),

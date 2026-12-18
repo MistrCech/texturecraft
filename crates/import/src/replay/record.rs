@@ -12,13 +12,13 @@
 use texturecraft_core::LayerId;
 use texturecraft_core::strokes::{
     PathPiece as RecordedPiece, PathStroke, RecordedStroke, RibbonTiling as RecordedTiling, StencilValues, StrokeBrush, StrokeMode, StrokeParticles,
-    StrokePoint as RecordedPoint, StrokeRecord, StrokeRibbon, StrokeSource, StrokeSpace as RecordedSpace, StrokeStencil, StrokeStep, StrokeTarget, StrokeTip,
-    StrokeTipAlignment,
+    StrokePoint as RecordedPoint, StrokeRecord, StrokeRibbon, StrokeSizeSpace, StrokeSource, StrokeSpace as RecordedSpace, StrokeStencil, StrokeStep,
+    StrokeTarget, StrokeTip, StrokeTipAlignment,
 };
 
 use super::{
     PaintMode, PathPiece, ReplayBrush, ReplayJob, ReplayParticles, ReplayPath, ReplayRibbon, ReplaySource, ReplayStencil, ReplayStep, ReplayStroke,
-    ReplayTarget, ReplayTexels, ReplayTip, RibbonTiling, StencilImage, StrokePoint, StrokeSpace, TipAlignment,
+    ReplayTarget, ReplayTexels, ReplayTip, RibbonTiling, SizeSpace, StencilImage, StrokePoint, StrokeSpace, TipAlignment,
 };
 
 /// What a record says of a brush image it does not keep.
@@ -190,6 +190,11 @@ fn replay_source(s: &StrokeSource) -> ReplaySource {
 fn brush(b: &ReplayBrush) -> StrokeBrush {
     StrokeBrush {
         radius: b.radius,
+        size_space: match b.size_space {
+            SizeSpace::Object => StrokeSizeSpace::Object,
+            SizeSpace::Viewport => StrokeSizeSpace::Viewport,
+            SizeSpace::Texture => StrokeSizeSpace::Texture,
+        },
         spacing: b.spacing,
         flow: b.flow,
         size_pressure: b.size_pressure,
@@ -218,6 +223,11 @@ fn brush(b: &ReplayBrush) -> StrokeBrush {
 fn replay_brush(b: &StrokeBrush) -> ReplayBrush {
     ReplayBrush {
         radius: b.radius,
+        size_space: match b.size_space {
+            StrokeSizeSpace::Object => SizeSpace::Object,
+            StrokeSizeSpace::Viewport => SizeSpace::Viewport,
+            StrokeSizeSpace::Texture => SizeSpace::Texture,
+        },
         spacing: b.spacing,
         flow: b.flow,
         size_pressure: b.size_pressure,
@@ -335,6 +345,7 @@ mod tests {
         let image = ReplayTip::Image { width: 2, height: 1, values: Arc::from(vec![0.5, 1.0]) };
         ReplayBrush {
             radius: 0.04,
+            size_space: SizeSpace::Object,
             spacing: 0.2,
             flow: 0.9,
             size_pressure: Some(0.05),
@@ -430,6 +441,8 @@ mod tests {
             let mut erase = step(PaintMode::Erase);
             erase.ribbon = Some(ReplayRibbon { tiling: RibbonTiling::Whole, ..erase.ribbon.unwrap() });
             erase.brush.alignment = TipAlignment::Camera;
+            smudge.brush.size_space = SizeSpace::Viewport;
+            erase.brush.size_space = SizeSpace::Texture;
             let original = ReplayJob { target, label: "Layer / effect".into(), steps: vec![step(PaintMode::Paint), smudge, erase], laid: Vec::new() };
             assert_eq!(job(id, &record(&original)), original);
         }

@@ -51,6 +51,7 @@ fn stroke(space: StrokeSpace, points: &[[f32; 2]]) -> ReplayStroke {
 fn brush(radius: f32) -> ReplayBrush {
     ReplayBrush {
         radius,
+        size_space: SizeSpace::Object,
         spacing: 0.1,
         flow: 1.0,
         size_pressure: None,
@@ -176,6 +177,31 @@ fn a_2d_view_stroke_walks_the_texture() {
     assert!(mask_at(&out[0], c, c).1 > 0.95 && mask_at(&out[0], 40, c).1 > 0.95);
     assert_eq!(mask_at(&out[0], c, c - 20).1, 0.0, "a radius of 0.1 on a 2 wide wall is 6.4 texels");
     assert_eq!(mask_at(&out[0], 10, c).1, 0.0);
+}
+
+#[test]
+fn a_brush_size_on_the_view_or_the_texture_is_measured_there() {
+    let mesh = wall();
+    let c = RES / 2;
+    let cover = |space: StrokeSpace, points: &[[f32; 2]], size_space: SizeSpace, y: u32| {
+        let mut job = mask_job(vec![stroke(space, points)]);
+        job.steps[0].brush.radius = 0.05;
+        job.steps[0].brush.size_space = size_space;
+        mask_at(&replay(&mesh, &[job])[0], c, y).1
+    };
+    let (view, across) = (camera(Vec3::Y), [[-0.1, 0.0], [0.1, 0.0]]);
+    // the mesh's units: 0.05 on a 2 wide wall of 128 texels is 3.2 texels
+    assert_eq!(cover(view.clone(), &across, SizeSpace::Object, c - 5), 0.0);
+    // the view: 0.05 of the 3.64 high view (40° at 5 away) is 0.18, 11.6 texels
+    assert!(cover(view.clone(), &across, SizeSpace::Viewport, c - 9) > 0.9);
+    assert_eq!(cover(view.clone(), &across, SizeSpace::Viewport, c - 14), 0.0);
+    // the texture: 0.05 of the texture's side is 6.4 texels, in either view
+    let uv = [[0.45, 0.5], [0.55, 0.5]];
+    assert_eq!(cover(StrokeSpace::Uv, &uv, SizeSpace::Object, c - 5), 0.0);
+    for (space, points) in [(StrokeSpace::Uv, &uv), (view, &across)] {
+        assert!(cover(space.clone(), points, SizeSpace::Texture, c - 5) > 0.9, "{space:?}");
+        assert_eq!(cover(space.clone(), points, SizeSpace::Texture, c - 8), 0.0, "{space:?}");
+    }
 }
 
 /// Two walls side by side on UV tiles 1001 and 1002, their UVs in `set`'s atlas as the session's tiled mesh has them.

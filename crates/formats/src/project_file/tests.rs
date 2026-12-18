@@ -1388,6 +1388,7 @@ fn sample_record(seed: u32) -> texturecraft_core::StrokeRecord {
     let tip = StrokeTip::Image { width: 2, height: 1, values: Arc::from(vec![0.25, f32::NAN]) };
     let brush = StrokeBrush {
         radius: 0.05,
+        size_space: StrokeSizeSpace::Object,
         spacing: 0.1,
         flow: 0.8,
         size_pressure: Some(0.2),
@@ -1496,7 +1497,9 @@ fn stroke_records_round_trip_bit_for_bit() {
     let native_strokes = br#"{"version":2,"targets":[]}"#;
     s.pf.stroke_replay = Some(StrokeReplayData::loaded(native_strokes.to_vec()));
     let mask = mask_effect(&s.pf);
-    let record = sample_record(7);
+    let mut record = sample_record(7);
+    record.steps[0].brush.size_space = texturecraft_core::strokes::StrokeSizeSpace::Viewport;
+    record.steps[1].brush.size_space = texturecraft_core::strokes::StrokeSizeSpace::Texture;
     s.pf.strokes.insert(s.paint, record.clone().into());
     let mut on_mask = sample_record(9);
     on_mask.target = texturecraft_core::strokes::StrokeTarget::Mask;
@@ -1512,6 +1515,7 @@ fn stroke_records_round_trip_bit_for_bit() {
     // floats keep their bits (NaN, -0.0), so the encodings agree too
     let read = back.strokes.get(&s.paint).and_then(StoredStrokes::record).unwrap();
     assert_eq!(encode(read), encode(&record));
+    assert_eq!(read.steps.iter().map(|s| s.brush.size_space).collect::<Vec<_>>(), record.steps.iter().map(|s| s.brush.size_space).collect::<Vec<_>>());
     assert_eq!(back.strokes.len(), 2);
     // read back, the records share one copy of each image
     let other = back.strokes.get(&mask).and_then(StoredStrokes::record).unwrap();
@@ -1553,11 +1557,11 @@ fn unreadable_stroke_records_are_kept_as_their_bytes() {
     let s = sample();
     let good = strokes::encode_inline(&sample_record(1)).unwrap();
     let mut newer = good.clone();
-    newer[4] = 3;
+    newer[4] = 4;
     let mut trailing = good.clone();
     trailing.push(0);
     for (bytes, why) in [
-        (newer, "version 3"),
+        (newer, "version 4"),
         (encode(&sample_record(1)), "missing"),
         (trailing, "after the stroke record"),
         (b"TCSR".to_vec(), "cut short"),
@@ -1607,6 +1611,32 @@ fn damaged_stroke_records_never_panic() {
     assert!(strokes::decode_image(key, &bytes[..bytes.len() - 1]).is_err());
     assert!(strokes::decode_image(&"0".repeat(32), &bytes).is_err());
     assert!(strokes::decode_image(key, b"TCSI").is_err());
+}
+
+#[test]
+fn stroke_records_without_size_spaces_are_read_in_the_meshs_units() {
+    use texturecraft_core::strokes::StrokeSizeSpace;
+    let mut record = sample_record(1);
+    record.steps[0].brush.size_space = StrokeSizeSpace::Viewport;
+    let mut table = strokes::ImageTable::default();
+    let now = strokes::encode(&record, &mut table).unwrap();
+    let images: std::collections::HashMap<String, Arc<[f32]>> = table.by_key.into_iter().collect();
+    let decode = |b: &[u8]| strokes::decode(b, &mut images.clone());
+    let read = decode(&now).unwrap();
+    assert_eq!(read.steps.iter().map(|s| s.brush.size_space).collect::<Vec<_>>(), [StrokeSizeSpace::Viewport, StrokeSizeSpace::Object]);
+    // version 2: the same without the size spaces at the end (a list of two one-byte values)
+    let mut older = now[..now.len() - 3].to_vec();
+    older[4] = 2;
+    let read = decode(&older).unwrap();
+    assert!(read.steps.iter().all(|s| s.brush.size_space == StrokeSizeSpace::Object));
+    record.steps[0].brush.size_space = StrokeSizeSpace::Object;
+    // (NaN tips: compared by their encodings)
+    assert_eq!(encode(&read), encode(&record));
+    // a version 3 record whose size spaces do not match its steps is not read
+    let mut short = now[..now.len() - 1].to_vec();
+    let at = short.len() - 2;
+    short[at] = 1;
+    assert!(decode(&short).unwrap_err().contains("size spaces"));
 }
 
 #[test]

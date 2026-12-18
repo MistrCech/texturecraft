@@ -56,7 +56,7 @@ use texturecraft_geom::glam::{Mat3, Mat4, Vec2, Vec3};
 use texturecraft_geom::{Bvh, Hit, Mesh, NO_TRI, OrbitCamera, SubMesh, UvGBuffer};
 use texturecraft_import::replay::{
     PaintMode, ReplayBrush, ReplayJob, ReplayPath, ReplayRibbon, ReplayScene, ReplaySource, ReplayStencil, ReplayStep, ReplayStroke, ReplayTarget,
-    ReplayTexels, ReplayTip, ReplayedPixels, RibbonTiling as ReplayTiling, StencilImage, StrokeReplayer, StrokeSpace, TipAlignment,
+    ReplayTexels, ReplayTip, ReplayedPixels, RibbonTiling as ReplayTiling, SizeSpace, StencilImage, StrokeReplayer, StrokeSpace, TipAlignment,
 };
 use texturecraft_paint::alphas::AlphaImage;
 use texturecraft_paint::jitter::{Jittered, StrokeRandom, cycle_start};
@@ -221,6 +221,15 @@ impl SetMesh {
         match &self.atlas {
             Some((_, set)) => set.block_resolution() as f32,
             None => self.width as f32,
+        }
+    }
+
+    /// A brush's radius in the mesh's units: a size on the texture through the set's average density. A size on the
+    /// view as it is: only a 3D view's stroke knows its view (see [`mesh_dabs`]).
+    fn mesh_radius(&self, brush: &ReplayBrush) -> f32 {
+        match brush.size_space {
+            SizeSpace::Texture => brush.radius * self.texels_per_uv() * self.world_per_texel,
+            SizeSpace::Object | SizeSpace::Viewport => brush.radius,
         }
     }
 
@@ -782,6 +791,11 @@ impl ViewCamera {
         Some(ViewCamera { orbit, viewport: Vec2::new(VIEWPORT_HEIGHT * aspect, VIEWPORT_HEIGHT), aspect, roll, shift })
     }
 
+    /// The height the view spans, in the mesh's units, at the orbit camera's distance.
+    fn view_height(&self) -> f32 {
+        2.0 * self.orbit.distance * (self.orbit.fov.to_radians() * 0.5).tan()
+    }
+
     /// The recorded view's right: the orbit camera's turned by the roll.
     fn right(&self) -> Vec3 {
         let forward = self.orbit.forward();
@@ -861,8 +875,17 @@ fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStrok
     let (mut settings, size_scale) = settings(brush, stroke.lazy * VIEWPORT_HEIGHT);
     settings.hardness = tip.hardness;
     settings.alpha = tip.alpha;
+    // a size on the view: a share of the view's height where the dab lies, which grows with its distance from the eye
+    // in a perspective view
+    let radius = match brush.size_space {
+        SizeSpace::Viewport => {
+            settings.screen_space = !camera.orbit.ortho;
+            brush.radius * camera.view_height()
+        }
+        _ => set.mesh_radius(brush),
+    };
     let mut pen = Stroke::new(&settings, &set.mesh).seeded(seeded(brush, stroke)).level_with(camera.right());
-    pen.radius = brush.radius * size_scale;
+    pen.radius = radius * size_scale;
     let ctx = PickCtx { mesh: &set.mesh, bvh: &set.bvh, camera: &camera.orbit, viewport: camera.viewport };
     let copies = if copies { symmetry(stroke) } else { Vec::new() };
     let mut laid = 0usize;
@@ -961,7 +984,10 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
     let points: Vec<(Vec2, f32)> = stroke.points.iter().map(|p| (set.uv_texel(Vec2::new(p.position[0], p.position[1])), p.pressure)).collect();
     let points = trail(&points, stroke.lazy * per_uv);
     let (settings, _) = settings(brush, 0.0);
-    let radius = brush.radius / set.world_per_texel;
+    let radius = match brush.size_space {
+        SizeSpace::Texture => brush.radius * per_uv,
+        _ => brush.radius / set.world_per_texel,
+    };
     let on_surface = |p: Vec2| {
         let (x, y) = (p.x.floor(), p.y.floor());
         x >= 0.0 && y >= 0.0 && x < width && y < height && set.gbuf.tri.get(set.index(x as u32, y as u32)).is_some_and(|t| *t != NO_TRI)
@@ -1090,7 +1116,7 @@ fn path_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, path: &ReplayPath) -
     let mut out: Vec<Stamp> = Vec::new();
     curve.walk(MAX_DABS, |p, heading, curve_normal, size| {
         let d = random.draw(jittered);
-        let r = brush.radius * pressure_scale(brush.size_pressure.unwrap_or(1.0), size) * (1.0 - brush.size_jitter * (1.0 - d.size));
+        let r = set.mesh_radius(brush) * pressure_scale(brush.size_pressure.unwrap_or(1.0), size) * (1.0 - brush.size_jitter * (1.0 - d.size));
         let flow = brush.flow * pressure_scale(brush.flow_pressure.unwrap_or(1.0), size) * (1.0 - brush.flow_jitter * (1.0 - d.flow));
         if !(r > 0.0 && r.is_finite()) {
             // a dab of no size lays nothing and ends the walk

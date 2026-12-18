@@ -172,7 +172,7 @@ fn add(_: &mut Session, _: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use texturecraft_import::library::Origin;
-    use texturecraft_import::replay::{ReplayBrush, ReplayTip, TipAlignment};
+    use texturecraft_import::replay::{ReplayBrush, ReplayTip, SizeSpace, TipAlignment};
 
     #[test]
     fn only_brushes_have_a_place() {
@@ -191,6 +191,7 @@ mod tests {
     fn a_brush_is_written_as_a_preset_beside_the_users_and_never_over_one() {
         let brush = ReplayBrush {
             radius: 0.1,
+            size_space: SizeSpace::Object,
             spacing: 0.15,
             flow: 0.5,
             size_pressure: None,
