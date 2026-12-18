@@ -1018,12 +1018,24 @@ fn uv_copy(set: &SetMesh, d: &UvStamp, on: &Stamp, m: &Mat4) -> Option<UvStamp> 
 
 /// A 2D-view stroke's dabs in order (see [`lay_uv_stroke`]), without symmetry copies.
 fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke) -> Vec<UvStamp> {
-    // a size on the texture, the lazy string and the step off the islands are lengths in UVs of the tile the stroke
-    // starts on (measured on Mayu Tora's second tile, half its block's side: the size by its throat's gradient, the
-    // string by its ears' stripes)
+    // a size on the texture, the lazy string and the step off the islands are lengths in UVs (measured on Mayu Tora's
+    // second tile, half its block's side: the size by its throat's gradient, the string by its ears' stripes)
     let per_uv = stroke.points.first().map_or(set.texels_per_uv(), |p| set.texels_per_uv_at(Vec2::from_array(p.position)));
     let (width, height) = (set.width as f32, set.height as f32);
-    let points: Vec<(Vec2, f32)> = stroke.points.iter().map(|p| (set.uv_texel(Vec2::new(p.position[0], p.position[1])), p.pressure)).collect();
+    // the path is walked in the 2D view, where every UV tile is one unit whatever its texels, at the texels of the
+    // tile the stroke starts on; a dab is laid in the texels of the tile it lands on. A stroke crossing into a tile of
+    // another size goes on straight there, at that tile's size (measured on Mayu Tora: the irises' gradients, drawn
+    // as lines from the first tile across the half-sized second). A set without tiles walks its texels.
+    let walk = |uv: Vec2| if set.atlas.is_some() { uv * per_uv } else { set.uv_texel(uv) };
+    let laid = |at: Vec2, r: f32| {
+        if set.atlas.is_some() {
+            let uv = at / per_uv;
+            (set.uv_texel(uv), r * set.texels_per_uv_at(uv) / per_uv)
+        } else {
+            (at, r)
+        }
+    };
+    let points: Vec<(Vec2, f32)> = stroke.points.iter().map(|p| (walk(Vec2::from_array(p.position)), p.pressure)).collect();
     let points = trail(&points, stroke.lazy * per_uv);
     let (settings, _) = settings(brush, 0.0);
     // a size on the view: a share of the 2D view's height, taken as the tile's side, the file keeping no zoom of that
@@ -1033,7 +1045,8 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
         SizeSpace::Texture | SizeSpace::Viewport => brush.radius * per_uv,
         SizeSpace::Object => brush.radius / set.world_per_texel,
     };
-    let on_surface = |p: Vec2| {
+    let on_surface = |at: Vec2| {
+        let p = laid(at, 0.0).0;
         let (x, y) = (p.x.floor(), p.y.floor());
         x >= 0.0 && y >= 0.0 && x < width && y < height && set.gbuf.tri.get(set.index(x as u32, y as u32)).is_some_and(|t| *t != NO_TRI)
     };
@@ -1062,6 +1075,7 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
         let follow = if settings.follow_path { (-heading.y).atan2(heading.x).to_degrees() - 90.0 } else { 0.0 };
         let angle = settings.angle - turn.to_degrees() + follow;
         if on_surface(center) {
+            let (center, r) = laid(center, r);
             dabs.push(UvStamp {
                 center: center / Vec2::new(width, height),
                 radius: r / width,

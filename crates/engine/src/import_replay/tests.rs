@@ -275,6 +275,27 @@ fn lengths_on_a_smaller_uv_tile_are_shares_of_that_tile() {
 }
 
 #[test]
+fn a_2d_view_stroke_crossing_into_a_smaller_uv_tile_goes_on_straight_at_its_size() {
+    let mut set = TextureSet::new("udim", 0, RES);
+    set.uv_tiles = vec![1001, 1002];
+    set.tile_resolutions.insert(1002, RES / 2);
+    let mesh = udim_wall(&set);
+    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), tiles: Some(&set) };
+    let mut job = mask_job(vec![stroke(StrokeSpace::Uv, &[[0.75, 0.5], [1.75, 0.5]])]);
+    job.steps[0].brush.radius = 0.05;
+    job.steps[0].brush.size_space = SizeSpace::Texture;
+    let out = BrushReplayer.replay(&scene, &[job]).remove(0);
+    let (c, q) = (RES / 2, RES / 4);
+    // on the first tile: its middle row, 0.05 of its 128 texels is 6.4
+    assert!(mask_at(&out, 3 * RES / 4 + 8, c - 5).1 > 0.9);
+    // on the second: its middle row, a quarter into the block, not a line slanting there from the first tile's middle
+    assert!(mask_at(&out, RES + q, q - 2).1 > 0.9, "on the line");
+    // 0.05 of its 64 texels is 3.2
+    assert_eq!(mask_at(&out, RES + q, q - 5).1, 0.0, "the second tile's size");
+    assert_eq!(mask_at(&out, RES + q, q + 5).1, 0.0, "the second tile's size");
+}
+
+#[test]
 fn a_2d_view_dab_paints_past_the_islands_border() {
     let mut set = TextureSet::new("udim", 0, RES);
     set.uv_tiles = vec![1001, 1002];
