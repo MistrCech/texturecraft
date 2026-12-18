@@ -49,6 +49,37 @@ const MIN_DOUBLE_AREA: f32 = 1e-12;
 /// How far outside a triangle (as a share of its double area) a texel center may sit and still count as covered, so shared edges leave no gaps
 const EDGE_TOLERANCE: f32 = 1e-6;
 
+/// Calls `texel` with every texel of a `width × height` texture whose center triangle `triangle` of `mesh` covers in UV
+/// space, by the rule [`UvGBuffer`] rasterizes with, whichever triangle the G-buffer keeps there: where UVs overlap, each
+/// of the overlapping triangles covers the texel
+pub fn triangle_texels(mesh: &Mesh, triangle: usize, width: u32, height: u32, mut texel: impl FnMut(u32, u32)) {
+    let size = Vec2::new(width as f32, height as f32);
+    let Some([a, b, c]) = mesh.tri(triangle).and_then(|[i, j, k]| Some([*mesh.uvs.get(i)?, *mesh.uvs.get(j)?, *mesh.uvs.get(k)?])) else {
+        return;
+    };
+    if ![a, b, c].iter().all(|uv| uv.is_finite()) {
+        return;
+    }
+    let [a, b, c] = [a, b, c].map(|uv| uv * size);
+    let double_area = edge(a, b, c);
+    if double_area.abs() < MIN_DOUBLE_AREA {
+        return;
+    }
+    let (tolerance, sign) = (EDGE_TOLERANCE * double_area.abs(), double_area.signum());
+    let left = a.x.min(b.x).min(c.x).floor().max(0.0) as u32;
+    let right = (a.x.max(b.x).max(c.x).ceil().min(size.x) as u32).min(width);
+    let top = a.y.min(b.y).min(c.y).floor().max(0.0) as u32;
+    let bottom = (a.y.max(b.y).max(c.y).ceil().min(size.y) as u32).min(height);
+    for y in top..bottom {
+        for x in left..right {
+            let center = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+            if [edge(b, c, center), edge(c, a, center), edge(a, b, center)].iter().all(|w| w * sign >= -tolerance) {
+                texel(x, y);
+            }
+        }
+    }
+}
+
 fn filled_vec<T: Clone>(value: T, count: usize) -> Result<Vec<T>, std::collections::TryReserveError> {
     let mut values = Vec::new();
     values.try_reserve_exact(count)?;
@@ -278,6 +309,33 @@ mod tests {
         let g = UvGBuffer::new(&m, 0, 16, 16);
         assert!(g.overlaps > 0);
         assert!(g.covered_count() > 0);
+    }
+
+    #[test]
+    fn triangle_texels_follow_the_g_buffer_rule_and_include_hidden_overlaps() {
+        // Every texel the G-buffer gives a triangle is one of that triangle's texels, and together they cover the same
+        let grid = primitives::plane(1.0, 8);
+        let g = UvGBuffer::new(&grid, 0, 64, 64);
+        let mut union = vec![false; 64 * 64];
+        for t in grid.triangles_of(0) {
+            let mut mine = vec![false; 64 * 64];
+            triangle_texels(&grid, t, 64, 64, |x, y| mine[(y * 64 + x) as usize] = true);
+            for (i, owner) in g.tri.iter().enumerate() {
+                assert!(*owner != t as u32 || mine[i], "triangle {t} texel {i}");
+            }
+            union.iter_mut().zip(&mine).for_each(|(u, m)| *u |= m);
+        }
+        assert_eq!(union, g.coverage_mask());
+
+        // Two triangles on the same UVs: the G-buffer keeps one, each covers all of it
+        let uv = vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)];
+        let m = Mesh::from_parts(vec![Vec3::ZERO, Vec3::X, Vec3::Y], None, uv, vec![0, 1, 2, 0, 1, 2], "m").unwrap();
+        let g = UvGBuffer::new(&m, 0, 16, 16);
+        for t in 0..2 {
+            let mut n = 0;
+            triangle_texels(&m, t, 16, 16, |_, _| n += 1);
+            assert_eq!(n, g.covered_count(), "triangle {t}");
+        }
     }
 
     #[test]

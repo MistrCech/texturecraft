@@ -2,7 +2,7 @@
 //! rectangle) as pixels of a paint effect, as TextureCraft's own polygon fill tool leaves them. The file stores the
 //! hits, not the triangles: [`pick`] resolves each on the set's mesh ([`geometry::SetGeometry`]); [`runs`] collects the
 //! value each hit writes and the triangles it covers, in order (later hits paint over earlier ones); [`FillJob::paint`]
-//! lays them into the effect's pixels at full coverage on every texel whose triangle (from the UV G-buffer) was picked.
+//! lays them into the effect's pixels at full coverage on every texel a picked triangle covers in UV space.
 
 pub mod geometry;
 pub mod pick;
@@ -10,7 +10,7 @@ pub mod pick;
 use std::collections::BTreeSet;
 
 use texturecraft_core::{Channel, LayerId};
-use texturecraft_geom::{NO_TRI, UvGBuffer};
+use texturecraft_geom::{Mesh, triangle_texels};
 use texturecraft_import_reader::blockers::Blocker;
 use texturecraft_import_reader::model::{PolygonFillEffect, StrokeView};
 use texturecraft_texel::{TileImage, to_u16};
@@ -96,38 +96,30 @@ pub struct FillJob {
 }
 
 impl FillJob {
-    /// The effect's pixels (value, coverage; premultiplied) at the G-buffer's size: every texel whose triangle a run
-    /// picked gets the run's value at full coverage, later runs over earlier ones. A mask takes the grey (the colour's
-    /// first component), a content channel the colour as stored (a one-value channel its mean). `None` when nothing
-    /// is covered.
-    pub fn paint(&self, gbuf: &UvGBuffer) -> Option<TileImage> {
+    /// The effect's pixels (value, coverage; premultiplied) at `width` x `height`: every texel a picked triangle of
+    /// material `material` covers in UV space gets its run's value at full coverage, later runs over earlier ones. Where
+    /// UVs overlap, a picked triangle paints its texels whichever triangle lies over it (a G-buffer keeps one triangle per
+    /// texel, and layered shells with the same UVs would lose their picks). A mask takes the grey (the colour's first
+    /// component), a content channel the colour as stored (a one-value channel its mean). `None` when nothing is covered.
+    pub fn paint(&self, mesh: &Mesh, material: usize, width: u32, height: u32) -> Option<TileImage> {
         let comps = self.channel.map_or(1, Channel::components);
-        let mut image = TileImage::new(gbuf.width, gbuf.height, comps + 1);
-        let w = gbuf.width.max(1) as usize;
+        let (width, height) = (width.max(1), height.max(1));
+        let mut image = TileImage::new(width, height, comps + 1);
+        let slot: Vec<std::ops::Range<u32>> = mesh.submeshes.iter().filter(|s| s.material == material).map(|s| s.start / 3..(s.start + s.count) / 3).collect();
         let mut any = false;
-        // the last run picking a triangle decides its value
-        let mut value: std::collections::HashMap<u32, [f32; 3]> = std::collections::HashMap::new();
         for run in &self.runs {
             let v = match self.channel {
                 None => [run.color[0]; 3],
+                // content polygon fills paint base colour, a colour channel
                 Some(c) => crate::channels::uniform_value(c, run.color),
             };
-            for t in &run.triangles {
-                value.insert(*t, v.map(|x| x.clamp(0.0, 1.0)));
-            }
-        }
-        if value.is_empty() {
-            return None;
-        }
-        for (i, t) in gbuf.tri.iter().enumerate() {
-            if *t == NO_TRI {
-                continue;
-            }
-            if let Some(v) = value.get(t) {
-                let mut px: Vec<u16> = v.iter().take(comps).map(|x| to_u16(*x)).collect();
-                px.push(u16::MAX);
-                image.set((i % w) as u32, (i / w) as u32, &px);
-                any = true;
+            let mut px: Vec<u16> = v.iter().take(comps).map(|x| to_u16(x.clamp(0.0, 1.0))).collect();
+            px.push(u16::MAX);
+            for t in run.triangles.iter().filter(|t| slot.iter().any(|r| r.contains(t))) {
+                triangle_texels(mesh, *t as usize, width, height, |x, y| {
+                    image.set(x, y, &px);
+                    any = true;
+                });
             }
         }
         any.then_some(image)
@@ -184,13 +176,28 @@ mod tests {
         assert_eq!(r.runs.len(), 2);
         assert_eq!(r.runs[0].triangles, BTreeSet::from([0, 1]));
         assert_eq!(r.runs[1].triangles, BTreeSet::from([0]));
-        let gbuf = UvGBuffer::new(&m, 0, 16, 16);
         let job = FillJob { effect: LayerId(5), channel: None, runs: r.runs, label: String::new(), over_strokes: false };
-        let img = job.paint(&gbuf).unwrap();
+        let img = job.paint(&m, 0, 16, 16).unwrap();
         // texel rows run top → bottom like glTF v: the file's lower right (u 0.9, V 0.1) is texel (14, 14)
         let at = |x: u32, y: u32| img.get(x, y).iter().take(2).map(|v| from_u16(*v)).collect::<Vec<_>>();
         assert_eq!(at(14, 14), [0.0, 1.0]);
         assert_eq!(at(1, 1), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_picked_triangle_under_another_on_the_same_uvs_still_paints() {
+        // a second shell on the same UVs (the quad twice): a UV G-buffer keeps one triangle per texel, the later one
+        let mut m = mesh();
+        m.indices = vec![0, 1, 2, 0, 2, 3, 0, 1, 2, 0, 2, 3];
+        m.submeshes[0].count = 12;
+        let only_first = FillRun { color: [1.0; 3], triangles: BTreeSet::from([0, 1]) };
+        let job = FillJob { effect: LayerId(5), channel: None, runs: vec![only_first], label: String::new(), over_strokes: false };
+        let img = job.paint(&m, 0, 8, 8).unwrap();
+        for (x, y) in [(0, 0), (7, 7), (3, 5)] {
+            assert_eq!(from_u16(img.get(x, y)[1]), 1.0, "({x},{y})");
+        }
+        // a triangle of another material paints nothing
+        assert!(job.paint(&m, 1, 8, 8).is_none());
     }
 
     #[test]
@@ -205,7 +212,7 @@ mod tests {
         let r = runs(Some(&g), &fill(vec![click([2.0, 2.0], 1.0, HitGranularity::Mesh)]));
         assert!(r.picks_nothing());
         let job = FillJob { effect: LayerId(1), channel: None, runs: r.runs, label: String::new(), over_strokes: false };
-        assert!(job.paint(&UvGBuffer::new(&m, 0, 8, 8)).is_none());
+        assert!(job.paint(&m, 0, 8, 8).is_none());
         // an unknown granularity is not computable
         assert!(!runs(Some(&g), &fill(vec![click([0.5, 0.5], 1.0, HitGranularity::Other(7))])).status.is_computable());
     }

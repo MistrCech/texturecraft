@@ -747,8 +747,7 @@ fn mask_polygon_fills_become_paint_effects_with_their_picks() {
     assert_eq!(stack.fills.len(), 1, "the fill picking nothing paints nothing");
     assert_eq!((stack.fills[0].effect, stack.fills[0].runs[0].triangles.iter().copied().collect::<Vec<_>>()), (m.effects[0].id, vec![0]));
     // the pixels: the picked triangle white at full coverage
-    let gbuf = texturecraft_geom::UvGBuffer::new(&mesh, 0, 16, 16);
-    let img = stack.fills[0].paint(&gbuf).unwrap();
+    let img = stack.fills[0].paint(&mesh, 0, 16, 16).unwrap();
     assert_eq!(img.get(14, 14)[..2], [u16::MAX, u16::MAX]);
     assert_eq!(img.get(1, 1)[..2], [0, 0]);
     // a group of polygon fills with its own blending is one paint effect with the group's blend
@@ -779,8 +778,7 @@ fn content_polygon_fills_paint_base_colour_on_their_picks() {
     assert!(matches!(l.content_effects[0].kind, EffectKind::Paint) && !l.is_locked(), "{l:?}");
     assert_eq!(stack.fills.len(), 1);
     assert_eq!((stack.fills[0].effect, stack.fills[0].channel), (l.content_effects[0].id, Some(Channel::BaseColor)));
-    let gbuf = texturecraft_geom::UvGBuffer::new(&mesh, 0, 16, 16);
-    let img = stack.fills[0].paint(&gbuf).unwrap();
+    let img = stack.fills[0].paint(&mesh, 0, 16, 16).unwrap();
     assert_eq!(img.get(14, 14)[..4], [u16::MAX, 0, 0, u16::MAX], "red at full coverage on the picked triangle");
     assert_eq!(img.get(1, 1)[..4], [0, 0, 0, 0], "nothing on the other triangle");
     // a fill picking nothing writes nothing (no pixels, no lock)

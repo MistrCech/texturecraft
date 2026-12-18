@@ -14,7 +14,7 @@ use texturecraft_core::{
     BlendMode, Channel, ChannelBlend, CompositeRules, Fidelity, Fill, HeightNormal, ImportReport, Layer, LayerId, LayerKind, LayerReport, LayerRole, Lock,
     LockReason, MAX_RESOLUTION, MIN_RESOLUTION, NormalFormat, Project, Source, StoredStrokes, TextureSet, import_report::original_result_layer,
 };
-use texturecraft_geom::{Mesh, UvGBuffer};
+use texturecraft_geom::Mesh;
 use texturecraft_import_reader::decode::assbin::{AssbinGeometry, AssbinScene, Normalization};
 use texturecraft_import_reader::decode::document::{MaterialRecord, NormalMapSyscoord};
 use texturecraft_import_reader::model::baking::{BAKING_INI, ProjectBakeSettings};
@@ -1066,14 +1066,13 @@ fn add_correction(
     report.add(item(correction::CORRECTION_NAME), Fidelity::Baked, text);
 }
 
-/// Lays the stack's polygon fills into their paint effects' pixels, over the set's UV G-buffer at `size` (`mesh` with
-/// the set's texture coordinates). Fills laid over replayed strokes wait for them (see [`lay_fills_over_strokes`]).
+/// Lays the stack's polygon fills into their paint effects' pixels at `size` (`mesh` with the set's texture
+/// coordinates). Fills laid over replayed strokes wait for them (see [`lay_fills_over_strokes`]).
 fn lay_polygon_fills(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, size: (u32, u32), pixels: &mut PixelStore) -> Result<(), ImportError> {
-    let gbuf = UvGBuffer::try_new(mesh, slot, size.0, size.1).map_err(|error| ImportError::Invalid(error.to_string()))?;
     let (over, now): (Vec<FillJob>, Vec<FillJob>) = std::mem::take(&mut stack.fills).into_iter().partition(|j| j.over_strokes);
     stack.fills = over;
     for job in now {
-        if let Some(image) = job.paint(&gbuf) {
+        if let Some(image) = job.paint(mesh, slot, size.0, size.1) {
             match job.channel {
                 None => pixels.masks.insert(job.effect, image),
                 Some(c) => pixels.layers.insert((job.effect, c), image),
@@ -1087,9 +1086,8 @@ fn lay_polygon_fills(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, size: 
 /// Lays the polygon fills that sit above replayed strokes in a mask group over the strokes' pixels: a picked texel takes
 /// the fill's value at full coverage, as a fill above strokes in one group paints over them.
 fn lay_fills_over_strokes(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, size: (u32, u32), pixels: &mut PixelStore) -> Result<(), ImportError> {
-    let gbuf = UvGBuffer::try_new(mesh, slot, size.0, size.1).map_err(|error| ImportError::Invalid(error.to_string()))?;
     for job in std::mem::take(&mut stack.fills) {
-        let Some(top) = job.paint(&gbuf) else { continue };
+        let Some(top) = job.paint(mesh, slot, size.0, size.1) else { continue };
         let below = match job.channel {
             None => pixels.masks.get_mut(&job.effect),
             Some(c) => pixels.layers.get_mut(&(job.effect, c)),
