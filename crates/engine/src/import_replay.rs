@@ -1001,11 +1001,11 @@ fn trail(points: &[(Vec2, f32)], length: f32) -> Vec<(Vec2, f32)> {
     out
 }
 
-/// A 2D-view stroke: dabs walked along the path in texels, each step `spacing × 2R` at the set's average density
-/// (measured; `R` the dab's radius after pressure and jitter), a fixed share of the texture while the path is off the
-/// islands. Every spot draws its jitter from the stroke's seed, on the islands or not (measured); a dab moved off them
-/// is not laid, a dab on them paints past their borders too. Symmetry copies are 2D-view dabs where the dabs' places on
-/// the mesh move to ([`uv_copy`]).
+/// A 2D-view stroke: dabs walked along the path in the view's UVs at the texels of the tile it starts on, each step
+/// `spacing × 2R` (measured; `R` the dab's radius after pressure and jitter), a fixed share of the texture while the
+/// path is off the islands. Every spot draws its jitter from the stroke's seed, on the islands or not (measured); a
+/// dab off them is laid when it reaches one, and any dab paints past their borders too. Symmetry copies are 2D-view
+/// dabs where the dabs' places on the mesh move to ([`uv_copy`]).
 fn lay_uv_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) {
     let dabs = uv_dabs(set, brush, tip, stroke);
     let start = tip.start(stroke.seed);
@@ -1079,6 +1079,22 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
         let (x, y) = (p.x.floor(), p.y.floor());
         x >= 0.0 && y >= 0.0 && x < width && y < height && set.gbuf.tri.get(set.index(x as u32, y as u32)).is_some_and(|t| *t != NO_TRI)
     };
+    // a dab whose centre is off the islands is laid when it reaches one (measured on Mayu Tora: the discs beside its
+    // irises take their dark tops from a line drawn just above them, between the islands)
+    let reaches = |at: Vec2, r: f32| {
+        let (p, r) = laid(at, r);
+        let (x0, x1) = ((p.x - r).floor().max(0.0), (p.x + r).ceil().min(width - 1.0));
+        let (y0, y1) = ((p.y - r).floor().max(0.0), (p.y + r).ceil().min(height - 1.0));
+        if !(x0 <= x1 && y0 <= y1) {
+            return false;
+        }
+        (y0 as u32..=y1 as u32).any(|y| {
+            (x0 as u32..=x1 as u32).any(|x| {
+                (Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - p).length_squared() <= r * r
+                    && set.gbuf.tri.get(set.index(x, y)).is_some_and(|t| *t != NO_TRI)
+            })
+        })
+    };
     let mut random = StrokeRandom::new(seeded(brush, stroke));
     let jittered =
         Jittered { size: brush.size_jitter > 0.0, flow: brush.flow_jitter > 0.0, rotation: brush.rotation_jitter > 0.0, position: brush.position_jitter > 0.0 };
@@ -1103,7 +1119,7 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
         let turn = brush.rotation_jitter * (1.0 - 2.0 * d.rotation);
         let follow = if settings.follow_path { (-heading.y).atan2(heading.x).to_degrees() - 90.0 } else { 0.0 };
         let angle = settings.angle - turn.to_degrees() + follow;
-        if on_surface(center) {
+        if on_surface(center) || reaches(center, r) {
             let (center, r) = laid(center, r);
             dabs.push(UvStamp {
                 center: center / Vec2::new(width, height),

@@ -338,6 +338,22 @@ fn a_2d_view_dab_paints_past_the_islands_border() {
 }
 
 #[test]
+fn a_2d_view_dab_off_the_islands_is_laid_where_it_reaches_one() {
+    // the wall on the texture's upper half (rows 0..64); a line 3.8 texels below it, 6.4 texels wide
+    let mut mesh = wall();
+    mesh.map_material_uvs(0, |uv| Vec2::new(uv.x, uv.y * 0.5));
+    let below = 67.8 / RES as f32;
+    let mut job = mask_job(vec![stroke(StrokeSpace::Uv, &[[0.3, below], [0.7, below]])]);
+    job.steps[0].brush.radius = 0.05;
+    job.steps[0].brush.size_space = SizeSpace::Texture;
+    let out = replay(&mesh, &[job]).remove(0);
+    let c = RES / 2;
+    assert!(mask_at(&out, c, 63).1 > 0.9, "the island's edge under the dabs");
+    assert!(mask_at(&out, c, 70).1 > 0.9, "past it, where no triangle lies");
+    assert_eq!(mask_at(&out, c, 60).1, 0.0, "not past the dabs");
+}
+
+#[test]
 fn content_paints_values_and_the_eraser_lowers_coverage() {
     let mesh = wall();
     let line = |y: f32| stroke(StrokeSpace::Uv, &[[0.2, y], [0.8, y]]);
