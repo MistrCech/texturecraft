@@ -368,7 +368,9 @@ impl<'a> Builder<'a> {
         let mut layer = Layer::new(id, l.name.clone(), LayerKind::Paint, &[]);
         layer.visible = l.visible;
         match &l.kind {
-            ProjectLayerKind::Group(children) => {
+            // A folder with no layers in it composites nothing but its own content effects, over nothing, as a layer
+            // with those effects does: it is mapped as one.
+            ProjectLayerKind::Group(children) if !(children.is_empty() && !l.content.is_empty()) => {
                 let mut inner = Context { visible, path: path.clone(), channels: BTreeMap::new(), settings: settings.clone() };
                 for c in self.input.channels.all() {
                     let blend = self.blend(l, c);
@@ -383,13 +385,10 @@ impl<'a> Builder<'a> {
                     }
                     inner.channels.insert(c, status.filter(|_| blend.contributes()));
                 }
-                // Effects on a folder itself (rare): kept as placeholders, not computed.
-                let folder_fx = content::ContentMapper::new(self.input, self.anchors, &mut self.ids).folder_effects(&l.content);
-                for (_, s) in &folder_fx.1 {
-                    note.and(s);
+                let mut kids: Vec<LayerId> = children.iter().map(|c| self.layer(c, &inner)).collect();
+                if !l.content.is_empty() {
+                    kids.push(self.folder_effects_layer(l, &inner));
                 }
-                layer.content_effects = folder_fx.0;
-                let kids: Vec<LayerId> = children.iter().map(|c| self.layer(c, &inner)).collect();
                 layer.kind = LayerKind::Group { children: kids, collapsed: false, contents: ContentsOffset::NONE, randomized: Vec::new() };
             }
             kind => {
@@ -452,6 +451,35 @@ impl<'a> Builder<'a> {
         };
         self.out.reports.insert(id, LayerReport { role: texturecraft_core::LayerRole::Imported, fidelity, path, flags });
         self.out.layers.push(layer);
+        id
+    }
+
+    /// A layer for the top of folder `l` holding the effects on it, which work on what the folder's layers composite: `l`'s
+    /// content mapped as an empty folder's, blending every channel it writes `Passthrough`, so that it starts from what
+    /// is below it in the folder (in a pass-through folder, the stack below the folder too, as the folder's layers do).
+    /// Not a layer of the original: not counted.
+    fn folder_effects_layer(&mut self, l: &ProjectLayer, inner: &Context) -> LayerId {
+        let effects = ProjectLayer {
+            uid: None,
+            name: format!("{} (folder effects)", l.name),
+            kind: ProjectLayerKind::Group(Vec::new()),
+            visible: true,
+            blending: Vec::new(),
+            mask: None,
+            geometry: None,
+            content: l.content.clone(),
+            unhandled: Vec::new(),
+        };
+        let id = self.layer(&effects, inner);
+        self.out.verdict.layer_count -= 1;
+        if let Some(done) = self.input.layers_done {
+            done.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(layer) = self.out.layers.iter_mut().rev().find(|x| x.id == id) {
+            for blend in layer.channels.values_mut() {
+                blend.mode = BlendMode::Passthrough;
+            }
+        }
         id
     }
 

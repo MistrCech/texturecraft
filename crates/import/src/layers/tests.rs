@@ -179,6 +179,37 @@ fn folders_keep_children_order_paths_and_visibility() {
 }
 
 #[test]
+fn an_empty_folder_with_content_effects_is_a_layer_with_those_effects() {
+    let fx = vec![fill(2, BASE, vec![uniform(BASE, [0.2, 0.4, 0.6])], vec![]), filter(3, BASE, "warp")];
+    let mut folder = layer(1, "Override", ProjectLayerKind::Group(vec![]), fx);
+    folder.blending = vec![blend(BASE, 2, 0.5)];
+    let stack = build(vec![folder]);
+    let l = by_name(&stack, "Override");
+    assert!(!l.is_group() && matches!(l.kind, LayerKind::Paint), "{:?}", l.kind);
+    let EffectKind::Material(f) = &l.content_effects[0].kind else { panic!("the fill first: {:?}", l.content_effects) };
+    assert_eq!(f.sources.get(&Channel::BaseColor), Some(&Source::Uniform([0.2, 0.4, 0.6])));
+    assert_eq!(l.content_effects.len(), 2, "the fill, then the filter");
+    let folder_fx = |e: &texturecraft_core::Effect| matches!(&e.kind, EffectKind::Placeholder { label, .. } if label.starts_with("folder effect"));
+    assert!(!l.content_effects.iter().any(folder_fx), "mapped as a layer's effects are: {:?}", l.content_effects);
+    assert_eq!(l.blend(Channel::BaseColor).unwrap().opacity, 0.5);
+}
+
+#[test]
+fn a_folders_effects_go_into_a_pass_through_layer_on_top_inside_it() {
+    let kid = layer(5, "Kid", ProjectLayerKind::Fill, vec![fill(6, BASE, vec![uniform(BASE, [0.1; 3])], vec![])]);
+    let fx = vec![filter(2, BASE, "color_correct"), ProjectEffect::Anchor(header(3, u64::MAX, vec![]))];
+    let stack = build(vec![layer(1, "Folder", ProjectLayerKind::Group(vec![kid]), fx)]);
+    let f = by_name(&stack, "Folder");
+    assert!(f.is_group() && f.content_effects.is_empty() && !f.is_locked(), "{f:?}");
+    let top = by_name(&stack, "Folder (folder effects)");
+    assert_eq!(f.children(), [by_name(&stack, "Kid").id, top.id], "on top of the folder's layers");
+    assert!(top.content_effects.iter().any(|e| matches!(e.kind, EffectKind::Anchor)), "{:?}", top.content_effects);
+    assert!(!top.channels.is_empty() && top.channels.values().all(|b| b.mode == BlendMode::Passthrough), "{:?}", top.channels);
+    assert_eq!(stack.reports[&top.id].path, "Folder / Folder (folder effects)");
+    assert_eq!(stack.verdict.layer_count, 2, "the original's layers only");
+}
+
+#[test]
 fn a_procedural_fill_is_a_locked_placeholder_keyed_by_its_graph() {
     let l =
         layer(1, "Rust", ProjectLayerKind::Fill, vec![fill(2, BASE | ROUGH, vec![procedural(BASE | ROUGH, "rust_fine"), uniform(HEIGHT, [0.0; 3])], vec![])]);

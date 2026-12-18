@@ -274,21 +274,6 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
         }
     }
 
-    /// Effects on a folder (rare): kept as placeholders, not computed; with the status of every channel they write.
-    pub fn folder_effects(mut self, content: &[ProjectEffect]) -> (Vec<Effect>, Vec<(Channel, Status)>) {
-        let mut statuses = Vec::new();
-        for e in content {
-            let channels = self.channels_of(e.header());
-            let label = format!("folder effect ({})", e.kind());
-            let status = Status::not_computable(Blocker::feature("folder-effects", "effects on a folder"));
-            self.placeholder(&label, "effects on folders are not computed yet", e.is_enabled());
-            if e.is_enabled() {
-                statuses.extend(channels.into_iter().map(|c| (c, status.clone())));
-            }
-        }
-        (self.effects, statuses)
-    }
-
     fn note(&mut self, channel: Channel, status: &Status) {
         self.written.entry(channel).or_default().and(status);
     }
