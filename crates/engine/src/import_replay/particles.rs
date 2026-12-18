@@ -247,7 +247,7 @@ mod tests {
     /// The covered texels of a mask job of `step`: (count, mean row, mean column).
     fn covered(step: ReplayStep) -> (usize, f32, f32) {
         let mesh = wall();
-        let job = ReplayJob { target: ReplayTarget::Mask(LayerId(7)), label: "test".into(), steps: vec![step] };
+        let job = ReplayJob { target: ReplayTarget::Mask(LayerId(7)), label: "test".into(), steps: vec![step], laid: Vec::new() };
         let out = BrushReplayer.replay(&ReplayScene::square(&mesh, 0, RES), &[job]);
         let Some(Ok(ReplayedPixels::Mask(img))) = out.first() else { panic!("a mask: {out:?}") };
         let (mut n, mut row, mut column) = (0, 0.0, 0.0);

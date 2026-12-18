@@ -717,15 +717,17 @@ fn a_mask_group_of_strokes_with_polygon_fills_above_them_is_one_paint_effect() {
     assert_eq!((m.effects[0].kind.clone(), m.effects[0].blend), (EffectKind::Paint, BlendMode::Subtract));
     assert_eq!(stack.jobs.len(), 1);
     assert_eq!(stack.fills.len(), 1);
-    assert!(stack.fills[0].over_strokes && stack.fills[0].effect == m.effects[0].id);
+    assert!(stack.fills[0].before_step == Some(1) && stack.fills[0].effect == m.effects[0].id, "over the one step: {:?}", stack.fills);
     // strokes above a polygon fill: still one paint effect with the group's blending (laid flat, a subtracting group
-    // would add its strokes and picks), the picks laid over the strokes
-    let stack = build(mask_group(4, ProjectBlendMode::Subtract, 1.0, vec![polygon_fill(6, 1.0, [0.9, 0.1], vec![]), brush()]));
+    // would add its strokes and picks), the picks laid before the strokes, fills in a row together
+    let fill = |uid| polygon_fill(uid, 1.0, [0.9, 0.1], vec![]);
+    let stack = build(mask_group(4, ProjectBlendMode::Subtract, 1.0, vec![fill(6), fill(7), brush(), fill(8)]));
     let m = by_name(&stack, "Masked").mask.as_ref().unwrap();
     assert_eq!(m.effects.len(), 1, "{:?}", m.effects);
     assert_eq!((m.effects[0].kind.clone(), m.effects[0].blend), (EffectKind::Paint, BlendMode::Subtract));
-    assert!(stack.fills.len() == 1 && stack.fills[0].over_strokes);
-    assert!(!stack.verdict.all_exact(), "the reversed order is reported as an approximation: {:?}", stack.verdict);
+    let places: Vec<(Option<usize>, usize)> = stack.fills.iter().map(|f| (f.before_step, f.runs.len())).collect();
+    assert_eq!(places, [(Some(0), 2), (Some(1), 1)]);
+    assert_eq!(stack.jobs[0].steps.len(), 1);
 }
 
 #[test]

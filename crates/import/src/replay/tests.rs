@@ -630,7 +630,12 @@ fn particle_speeds_in_the_imported_files_units_shrink_by_its_radius() {
     };
     e.brush = Some(ProjectBrush { emitter: StampEmitter::Physics(physics), ..ProjectBrush::default() });
     let s = of(&e, StepTarget::Content).unwrap();
-    let job = |s: &ReplayStep| ReplayJob { target: ReplayTarget::Mask(texturecraft_core::LayerId(1)), label: String::new(), steps: vec![s.clone()] };
+    let job = |s: &ReplayStep| ReplayJob {
+        target: ReplayTarget::Mask(texturecraft_core::LayerId(1)),
+        label: String::new(),
+        steps: vec![s.clone()],
+        laid: Vec::new(),
+    };
     let mut jobs = vec![job(&s)];
     particles::in_file_units(&mut jobs, Some(1730.0));
     let p = jobs[0].steps[0].particles.unwrap();

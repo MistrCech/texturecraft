@@ -376,7 +376,8 @@ fn through(set: &SetMesh, stroke: &ReplayStroke, stencil: &ViewStencil, canvas: 
 fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) -> Result<ReplayedPixels, String> {
     let mut pixels = PixelStore::default();
     let id = job.target.id();
-    for step in &job.steps {
+    for (k, step) in job.steps.iter().enumerate() {
+        lay_images(&mut pixels, set, job, k)?;
         let tip = Tip::of(&step.brush)?;
         if step.mode == PaintMode::Smudge {
             smudge_step(set, step, &tip, job.target, &mut pixels, stop)?;
@@ -448,6 +449,7 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
             }
         }
     }
+    lay_images(&mut pixels, set, job, job.steps.len())?;
     Ok(match job.target {
         ReplayTarget::Content(_) => {
             let mut images: Vec<(Channel, TileImage)> =
@@ -457,6 +459,39 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
         }
         ReplayTarget::Mask(_) => ReplayedPixels::Mask(pixels.masks.remove(&id).unwrap_or_else(|| TileImage::new(set.width, set.height, 2))),
     })
+}
+
+/// Lays `job`'s images due before step `k` (`k` the step count: those over every step) over the mask pixels its earlier
+/// steps painted: premultiplied grey and coverage, each over what lies below as a stroke lays its coverage.
+fn lay_images(pixels: &mut PixelStore, set: &SetMesh, job: &ReplayJob, k: usize) -> Result<(), String> {
+    let last = k == job.steps.len();
+    for (_, image) in job.laid.iter().filter(|(at, _)| *at == k || (last && *at > k)) {
+        let ReplayTarget::Mask(id) = job.target else {
+            return Err("pixels laid among the strokes of a content target".into());
+        };
+        let (w, h) = set.size();
+        if (image.width(), image.height(), image.comps()) != (w, h, 2) {
+            return Err(format!("pixels laid among the strokes are {}x{}x{}, not {w}x{h}x2", image.width(), image.height(), image.comps()));
+        }
+        let below = pixels.masks.entry(id).or_insert_with(|| TileImage::new(w, h, 2));
+        let side = texturecraft_texel::TILE;
+        for (tx, ty) in image.allocated().collect::<Vec<_>>() {
+            for y in ty * side..((ty + 1) * side).min(h) {
+                for x in tx * side..((tx + 1) * side).min(w) {
+                    let top = image.get(x, y);
+                    let cover = u32::from(top[1]);
+                    if cover == 0 {
+                        continue;
+                    }
+                    let under = below.get(x, y);
+                    let keep = |v: u16| (u32::from(v) * (65535 - cover) + 32767) / 65535;
+                    let grey = (u32::from(top[0]) + keep(under[0])).min(65535) as u16;
+                    below.set(x, y, &[grey, (cover + keep(under[1])).min(65535) as u16]);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A step's images and graphs, ready to sample: per channel with its opacity (content), or the mask's grey.

@@ -173,6 +173,7 @@ mod tests {
                 target: ReplayTarget::Content(paint),
                 label: "Paint".into(),
                 steps: vec![step(PaintMode::Paint, strokes(), vec![path()]), step(PaintMode::Erase, strokes()[1..].to_vec(), vec![])],
+                laid: Vec::new(),
             },
             ReplayJob {
                 target: ReplayTarget::Mask(effect),
@@ -181,6 +182,7 @@ mod tests {
                     step(PaintMode::Paint, strokes(), vec![]),
                     ReplayStep { particles: Some(particles()), ..step(PaintMode::Paint, strokes(), vec![]) },
                 ],
+                laid: Vec::new(),
             },
         ];
         let scene = ReplayScene::square(&mesh, 0, RES);

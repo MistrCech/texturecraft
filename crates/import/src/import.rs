@@ -29,7 +29,6 @@ use crate::graph_library::GraphLibrary;
 use crate::image::Rgba;
 use crate::layers::{self, ImportedStack, SetInput};
 use crate::options::ImportOptions;
-use crate::polygon_fill::FillJob;
 use crate::polygon_fill::geometry::SetGeometry;
 use crate::progress::{WATCH_PERIOD, share, watching};
 use crate::replay::{ReplayJob, ReplayScene, ReplayTarget, ReplayedPixels, StrokeReplayer};
@@ -885,11 +884,6 @@ fn build_set(
         // a replayer stopped by the flag fails its remaining jobs: they are not reported as failures
         ctx.hooks.check()?;
     }
-    if let Some(stack) = stack.as_mut().filter(|_| !only)
-        && !stack.fills.is_empty()
-    {
-        lay_fills_over_strokes(stack, set_mesh, ctx.source.slot, size, &mut out.pixels)?;
-    }
     if let Some(stack) = &stack {
         insert_stack(project, ts, stack, report);
     }
@@ -1066,49 +1060,19 @@ fn add_correction(
     report.add(item(correction::CORRECTION_NAME), Fidelity::Baked, text);
 }
 
-/// Lays the stack's polygon fills into their paint effects' pixels at `size` (`mesh` with the set's texture
-/// coordinates). Fills laid over replayed strokes wait for them (see [`lay_fills_over_strokes`]).
+/// Lays the stack's polygon fills at `size` (`mesh` with the set's texture coordinates): into their paint effects'
+/// pixels, or (a mask group's fills among its strokes) into the group's replay job at their place among its steps.
 fn lay_polygon_fills(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, size: (u32, u32), pixels: &mut PixelStore) -> Result<(), ImportError> {
-    let (over, now): (Vec<FillJob>, Vec<FillJob>) = std::mem::take(&mut stack.fills).into_iter().partition(|j| j.over_strokes);
-    stack.fills = over;
-    for job in now {
-        if let Some(image) = job.paint(mesh, slot, size.0, size.1) {
-            match job.channel {
-                None => pixels.masks.insert(job.effect, image),
-                Some(c) => pixels.layers.insert((job.effect, c), image),
-            };
-        }
-    }
-
-    Ok(())
-}
-
-/// Lays the polygon fills that sit above replayed strokes in a mask group over the strokes' pixels: a picked texel takes
-/// the fill's value at full coverage, as a fill above strokes in one group paints over them.
-fn lay_fills_over_strokes(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, size: (u32, u32), pixels: &mut PixelStore) -> Result<(), ImportError> {
     for job in std::mem::take(&mut stack.fills) {
-        let Some(top) = job.paint(mesh, slot, size.0, size.1) else { continue };
-        let below = match job.channel {
-            None => pixels.masks.get_mut(&job.effect),
-            Some(c) => pixels.layers.get_mut(&(job.effect, c)),
-        };
-        let Some(below) = below.filter(|b| (b.width(), b.height(), b.comps()) == (top.width(), top.height(), top.comps())) else {
-            match job.channel {
-                None => pixels.masks.insert(job.effect, top),
-                Some(c) => pixels.layers.insert((job.effect, c), top),
-            };
-            continue;
-        };
-        let alpha = top.comps().saturating_sub(1);
-        for (tx, ty) in top.allocated().collect::<Vec<_>>() {
-            let side = texturecraft_texel::TILE;
-            for y in ty * side..((ty + 1) * side).min(top.height()) {
-                for x in tx * side..((tx + 1) * side).min(top.width()) {
-                    let px = top.get(x, y);
-                    if px.get(alpha).copied().unwrap_or(0) > 0 {
-                        below.set(x, y, px.get(..top.comps()).unwrap_or_default());
-                    }
-                }
+        let Some(image) = job.paint(mesh, slot, size.0, size.1) else { continue };
+        let group = job.before_step.and_then(|at| stack.jobs.iter_mut().find(|j| j.target == ReplayTarget::Mask(job.effect)).map(|j| (at, j)));
+        match (group, job.channel) {
+            (Some((at, group)), None) => group.laid.push((at, image)),
+            (_, None) => {
+                pixels.masks.insert(job.effect, image);
+            }
+            (_, Some(c)) => {
+                pixels.layers.insert((job.effect, c), image);
             }
         }
     }
@@ -1417,12 +1381,11 @@ pub(crate) fn resample_to(image: &Rgba, width: u32, height: u32) -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::polygon_fill::FillRun;
+    use crate::polygon_fill::{FillJob, FillRun};
     use texturecraft_core::LayerId;
-    use texturecraft_texel::TileImage;
 
     #[test]
-    fn polygon_fills_above_strokes_paint_over_the_strokes_pixels() {
+    fn a_mask_groups_polygon_fills_go_into_its_replay_job_at_their_place() {
         use glam::{Vec2, Vec3};
         let mesh = Mesh {
             positions: vec![Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y],
@@ -1433,24 +1396,21 @@ mod tests {
             materials: vec!["m".into()],
             ..Mesh::default()
         };
-        // the strokes' pixels: grey 0.5 everywhere; the fill picks triangle 0 at 0
-        let effect = LayerId(7);
-        let mut strokes = TileImage::new(16, 16, 2);
-        for y in 0..16 {
-            for x in 0..16 {
-                strokes.set(x, y, &[u16::MAX / 2, u16::MAX]);
-            }
-        }
+        // a mask group's job and a fill before its second step; a fill of a plain paint effect keeps its own pixels
+        let (group, own) = (LayerId(7), LayerId(8));
+        let job = ReplayJob { target: ReplayTarget::Mask(group), label: String::new(), steps: Vec::new(), laid: Vec::new() };
+        let run = || FillRun { color: [0.0; 3], triangles: [0u32].into_iter().collect() };
+        let fill = |effect, before_step| FillJob { effect, channel: None, runs: vec![run()], label: String::new(), before_step };
+        let mut stack = ImportedStack { fills: vec![fill(group, Some(1)), fill(own, None)], jobs: vec![job], ..ImportedStack::default() };
         let mut pixels = PixelStore::default();
-        pixels.masks.insert(effect, strokes);
-        let run = FillRun { color: [0.0; 3], triangles: [0u32].into_iter().collect() };
-        let job = FillJob { effect, channel: None, runs: vec![run], label: String::new(), over_strokes: true };
-        let mut stack = ImportedStack { fills: vec![job], ..ImportedStack::default() };
-        lay_fills_over_strokes(&mut stack, &mesh, 0, (16, 16), &mut pixels).unwrap();
-        let img = pixels.masks.get(&effect).unwrap();
-        // picked: the fill's value; elsewhere the strokes stay
-        assert_eq!(img.get(14, 14)[..2], [0, u16::MAX]);
-        assert_eq!(img.get(1, 1)[..2], [u16::MAX / 2, u16::MAX]);
+        lay_polygon_fills(&mut stack, &mesh, 0, (16, 16), &mut pixels).unwrap();
+        let laid = &stack.jobs[0].laid;
+        assert_eq!(laid.len(), 1);
+        assert_eq!(laid[0].0, 1);
+        // picked: the fill's value at full coverage; elsewhere nothing
+        assert_eq!(laid[0].1.get(14, 14)[..2], [0, u16::MAX]);
+        assert_eq!(laid[0].1.get(1, 1)[..2], [0, 0]);
+        assert!(!pixels.masks.contains_key(&group) && pixels.masks.contains_key(&own));
         assert!(stack.fills.is_empty());
     }
 }

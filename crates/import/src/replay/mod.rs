@@ -299,6 +299,10 @@ pub struct ReplayJob {
     /// What the job stands for, for the report (the layer's path and the effect).
     pub label: String,
     pub steps: Vec<ReplayStep>,
+    /// Pixels laid into a mask target among its steps, in order: `(k, image)` lies over what the steps before step `k`
+    /// painted and under step `k` and the steps after it (`k` the step count: over them all). A mask group's polygon
+    /// fills at their place among its strokes, as premultiplied grey and coverage. Stroke records leave them out.
+    pub laid: Vec<(usize, TileImage)>,
 }
 
 impl ReplayJob {

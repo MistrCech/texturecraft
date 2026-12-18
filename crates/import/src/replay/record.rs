@@ -39,7 +39,7 @@ pub fn job(id: LayerId, record: &StrokeRecord) -> ReplayJob {
         StrokeTarget::Content => ReplayTarget::Content(id),
         StrokeTarget::Mask => ReplayTarget::Mask(id),
     };
-    ReplayJob { target, label: record.label.clone(), steps: record.steps.iter().map(replay_step).collect() }
+    ReplayJob { target, label: record.label.clone(), steps: record.steps.iter().map(replay_step).collect(), laid: Vec::new() }
 }
 
 fn step(s: &ReplayStep) -> StrokeStep {
@@ -430,7 +430,7 @@ mod tests {
             let mut erase = step(PaintMode::Erase);
             erase.ribbon = Some(ReplayRibbon { tiling: RibbonTiling::Whole, ..erase.ribbon.unwrap() });
             erase.brush.alignment = TipAlignment::Camera;
-            let original = ReplayJob { target, label: "Layer / effect".into(), steps: vec![step(PaintMode::Paint), smudge, erase] };
+            let original = ReplayJob { target, label: "Layer / effect".into(), steps: vec![step(PaintMode::Paint), smudge, erase], laid: Vec::new() };
             assert_eq!(job(id, &record(&original)), original);
         }
     }
@@ -438,7 +438,7 @@ mod tests {
     #[test]
     fn a_record_shares_its_tips_with_the_job() {
         let s = step(PaintMode::Paint);
-        let r = record(&ReplayJob { target: ReplayTarget::Content(LayerId(1)), label: String::new(), steps: vec![s.clone()] });
+        let r = record(&ReplayJob { target: ReplayTarget::Content(LayerId(1)), label: String::new(), steps: vec![s.clone()], laid: Vec::new() });
         let (ReplayTip::Image { values, .. }, Some(kept)) = (&s.brush.tip, r.steps[0].brush.tip.values()) else { panic!("an image tip") };
         assert!(Arc::ptr_eq(values, kept));
     }
@@ -450,7 +450,7 @@ mod tests {
         let image = ImageRes::new(1, 1, vec![[1.0; 4]], false);
         s.sources.push((Channel::Metallic, ReplaySource::Texels(Arc::new(ReplayTexels::Image(Arc::new(image)))), 1.0));
         s.sources.push((Channel::Height, ReplaySource::Failed("did not render".into()), 1.0));
-        let original = ReplayJob { target: ReplayTarget::Content(LayerId(1)), label: String::new(), steps: vec![s] };
+        let original = ReplayJob { target: ReplayTarget::Content(LayerId(1)), label: String::new(), steps: vec![s], laid: Vec::new() };
         let back = job(LayerId(1), &record(&original));
         let step = &back.steps[0];
         assert!(step.notes.is_empty());

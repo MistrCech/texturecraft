@@ -202,7 +202,12 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
                         Ok(step) => {
                             self.push(header, EffectKind::Paint, on);
                             let id = self.effects.last().map_or(texturecraft_core::LayerId(0), |e| e.id);
-                            let job = ReplayJob { target: ReplayTarget::Mask(id), label: format!("{} / painted mask", self.path), steps: vec![step] };
+                            let job = ReplayJob {
+                                target: ReplayTarget::Mask(id),
+                                label: format!("{} / painted mask", self.path),
+                                steps: vec![step],
+                                laid: Vec::new(),
+                            };
                             self.note(on, &replay_status(&job));
                             self.jobs.push(job);
                             return;
@@ -283,63 +288,57 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
         if !self.input.replay {
             return false;
         }
-        // strokes, then (above them all) polygon fills laid over the replayed strokes. Strokes above a polygon fill are
-        // laid under it too (approximated): laying the group flat instead would lose its blending, which matters more
-        // (a subtracting group laid flat adds what it should take away)
-        let mut paints = Vec::new();
-        let mut polygons = Vec::new();
-        let mut strokes_above_fills = false;
+        // strokes and polygon fills in their order: each fill's picks are laid into the replay between the strokes before
+        // it and those after it (an eraser after a fill lowers the fill's coverage too)
+        let mut steps = Vec::new();
+        // the picks laid before step `k`, consecutive fills together
+        let mut fills: Vec<(usize, Vec<FillRun>)> = Vec::new();
+        let mut status = Status::Exact;
         for e in g.effects.iter().filter(|e| e.is_enabled()) {
             match e {
+                ProjectEffect::Paint(p) if p.stroke_count() == 0 => {}
                 ProjectEffect::Paint(p) => {
-                    strokes_above_fills |= !polygons.is_empty() && p.stroke_count() > 0;
-                    paints.push(p);
+                    let sources = self.sources();
+                    let Ok(mut step) = crate::replay::step(p, StepTarget::Mask, self.input.channels, self.input.images, self.input.graphs, Some(&sources))
+                    else {
+                        return false;
+                    };
+                    if p.tool == PaintTool::Eraser {
+                        step.mode = PaintMode::Erase;
+                    }
+                    let own = ResolvedBlend::of_mask(&p.header.blending);
+                    let plain = p.header.blending.is_empty() || (matches!(own.mode(), BlendMode::Normal | BlendMode::Passthrough) && own.opacity >= 1.0);
+                    if !plain {
+                        status.and(&Status::approximated(format!(
+                            "paint effect with its own blend ({:?} {}) inside a mask group laid over normally",
+                            own.mode(),
+                            own.opacity
+                        )));
+                    }
+                    steps.push(step);
                 }
-                ProjectEffect::PolygonFill(p) => polygons.push(p),
+                ProjectEffect::PolygonFill(p) => {
+                    let runs = polygon_fill::runs(self.input.geometry, p);
+                    if !runs.status.is_computable() {
+                        return false;
+                    }
+                    status.and(&runs.status);
+                    let own = ResolvedBlend::of_mask(&p.header.blending);
+                    let plain = p.header.blending.is_empty() || (matches!(own.mode(), BlendMode::Normal | BlendMode::Passthrough) && own.opacity >= 1.0);
+                    if !plain {
+                        status.and(&Status::approximated(format!(
+                            "polygon fill with its own blend ({:?} {}) inside a mask group laid over normally",
+                            own.mode(),
+                            own.opacity
+                        )));
+                    }
+                    match fills.last_mut() {
+                        Some((at, picks)) if *at == steps.len() => picks.extend(runs.runs),
+                        _ => fills.push((steps.len(), runs.runs)),
+                    }
+                }
                 _ => return false,
             }
-        }
-        let mut steps = Vec::new();
-        let mut status = Status::Exact;
-        if strokes_above_fills {
-            status.and(&Status::approximated("mask group: strokes above a polygon fill laid under it (the group's polygon fills lie over all its strokes)"));
-        }
-        for p in paints.into_iter().filter(|p| p.stroke_count() > 0) {
-            let Ok(mut step) = crate::replay::step(p, StepTarget::Mask, self.input.channels, self.input.images, self.input.graphs, Some(&self.sources()))
-            else {
-                return false;
-            };
-            if p.tool == PaintTool::Eraser {
-                step.mode = PaintMode::Erase;
-            }
-            let own = ResolvedBlend::of_mask(&p.header.blending);
-            let plain = p.header.blending.is_empty() || (matches!(own.mode(), BlendMode::Normal | BlendMode::Passthrough) && own.opacity >= 1.0);
-            if !plain {
-                status.and(&Status::approximated(format!(
-                    "paint effect with its own blend ({:?} {}) inside a mask group laid over normally",
-                    own.mode(),
-                    own.opacity
-                )));
-            }
-            steps.push(step);
-        }
-        let mut picks = Vec::new();
-        for p in polygons {
-            let runs = polygon_fill::runs(self.input.geometry, p);
-            if !runs.status.is_computable() {
-                return false;
-            }
-            status.and(&runs.status);
-            let own = ResolvedBlend::of_mask(&p.header.blending);
-            let plain = p.header.blending.is_empty() || (matches!(own.mode(), BlendMode::Normal | BlendMode::Passthrough) && own.opacity >= 1.0);
-            if !plain {
-                status.and(&Status::approximated(format!(
-                    "polygon fill with its own blend ({:?} {}) inside a mask group laid over normally",
-                    own.mode(),
-                    own.opacity
-                )));
-            }
-            picks.extend(runs.runs);
         }
         if steps.is_empty() {
             // a group without strokes changes nothing (one of polygon fills alone is laid by `polygon_fill_group`)
@@ -347,13 +346,13 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
         }
         self.push(Some(&g.header), EffectKind::Paint, on);
         let id = self.effects.last().map_or(texturecraft_core::LayerId(0), |e| e.id);
-        let job = ReplayJob { target: ReplayTarget::Mask(id), label: format!("{} / painted mask group", self.path), steps };
+        let job = ReplayJob { target: ReplayTarget::Mask(id), label: format!("{} / painted mask group", self.path), steps, laid: Vec::new() };
         status.and(&replay_status(&job));
         self.note(on, &status);
         self.jobs.push(job);
-        if picks.iter().any(|r| !r.triangles.is_empty()) {
+        for (at, picks) in fills.into_iter().filter(|(_, picks)| picks.iter().any(|r| !r.triangles.is_empty())) {
             let label = format!("{} / polygon fills of a painted mask group", self.path);
-            self.fills.push(FillJob { effect: id, channel: None, runs: picks, label, over_strokes: true });
+            self.fills.push(FillJob { effect: id, channel: None, runs: picks, label, before_step: Some(at) });
         }
         true
     }
@@ -423,7 +422,7 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
     /// Lays `runs` into the paint effect just pushed.
     fn fill_job(&mut self, runs: Vec<FillRun>, what: &str) {
         let id = self.effects.last().map_or(texturecraft_core::LayerId(0), |e| e.id);
-        self.fills.push(FillJob { effect: id, channel: None, runs, label: format!("{} / {what}", self.path), over_strokes: false });
+        self.fills.push(FillJob { effect: id, channel: None, runs, label: format!("{} / {what}", self.path), before_step: None });
     }
 
     /// TextureCraft selects within a per-component tolerance on the baked map the selection's bitmap names (the ID map

@@ -213,7 +213,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
             }
         }
         let steps: Vec<ReplayStep> = steps.into_iter().map(|(s, _)| s).collect();
-        let job = ReplayJob { target, label: format!("{} / {what}", self.path), steps };
+        let job = ReplayJob { target, label: format!("{} / {what}", self.path), steps, laid: Vec::new() };
         status.and(&replay_status(&job));
         for c in channels {
             self.note(c, &status);
@@ -256,7 +256,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
         if on {
             self.add_job(ReplayTarget::Content(id), "paint effect", vec![(step, status)]);
         } else {
-            let job = ReplayJob { target: ReplayTarget::Content(id), label: format!("{} / paint effect", self.path), steps: vec![step] };
+            let job = ReplayJob { target: ReplayTarget::Content(id), label: format!("{} / paint effect", self.path), steps: vec![step], laid: Vec::new() };
             self.jobs.push(job);
         }
         Ok(())
@@ -521,7 +521,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
                 channel: Some(Channel::BaseColor),
                 runs: runs.runs,
                 label: format!("{} / polygon fill", self.path),
-                over_strokes: false,
+                before_step: None,
             });
         }
     }
