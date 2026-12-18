@@ -148,10 +148,11 @@ impl StoredChannel {
         (self.image.image.width, self.image.image.height)
     }
 
-    /// The stored result at `size` square, as the import resamples it for a set of that resolution.
-    pub fn resampled(&mut self, size: u32) {
-        if self.size() != (size, size) {
-            self.image.image = crate::import::resample(&self.image.image, size);
+    /// The stored result at `width` x `height`, as the import resamples it for a set of that size (square, or an atlas
+    /// of UV tiles).
+    pub fn resampled(&mut self, width: u32, height: u32) {
+        if self.size() != (width, height) {
+            self.image.image = crate::import::resample_to(&self.image.image, width, height);
         }
     }
 
@@ -199,11 +200,15 @@ mod tests {
     #[test]
     fn resampling_follows_the_set_size() {
         let mut s = stored(false, [0.5, 0.5, 0.5, 1.0], Channel::Roughness);
-        s.resampled(4);
+        s.resampled(4, 4);
         assert_eq!(s.size(), (4, 4));
-        s.resampled(2);
+        s.resampled(2, 2);
         assert_eq!(s.size(), (2, 2));
         assert!((s.final_look(1, 1)[0] - 0.5).abs() < 1e-6);
+        // an atlas of two UV tiles side by side
+        s.resampled(4, 2);
+        assert_eq!(s.size(), (4, 2));
+        assert!((s.final_look(3, 1)[0] - 0.5).abs() < 1e-6);
     }
 
     #[test]

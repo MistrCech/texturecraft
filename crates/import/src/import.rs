@@ -1386,13 +1386,18 @@ pub(crate) fn recorded_resolution(record: &MaterialRecord) -> Option<u32> {
 
 /// `image` at `size` square: box-averaged when smaller (coverage-weighted), nearest when larger.
 pub(crate) fn resample(image: &Rgba, size: u32) -> Rgba {
+    resample_to(image, size, size)
+}
+
+/// [`resample`] to `width` x `height` (an atlas of UV tiles).
+pub(crate) fn resample_to(image: &Rgba, width: u32, height: u32) -> Rgba {
     let (sw, sh) = (image.width.max(1) as usize, image.height.max(1) as usize);
-    let n = size.max(1) as usize;
-    let mut px = vec![[0.0f32; 4]; n * n];
+    let (n, m) = (width.max(1) as usize, height.max(1) as usize);
+    let mut px = vec![[0.0f32; 4]; n * m];
     for (i, p) in px.iter_mut().enumerate() {
         let (x, y) = (i % n, i / n);
         let (x0, x1) = (x * sw / n, ((x + 1) * sw / n).max(x * sw / n + 1).min(sw));
-        let (y0, y1) = (y * sh / n, ((y + 1) * sh / n).max(y * sh / n + 1).min(sh));
+        let (y0, y1) = (y * sh / m, ((y + 1) * sh / m).max(y * sh / m + 1).min(sh));
         let (mut acc, mut cov, mut count) = ([0.0f32; 3], 0.0f32, 0.0f32);
         for sy in y0..y1 {
             for sx in x0..x1 {
@@ -1408,7 +1413,7 @@ pub(crate) fn resample(image: &Rgba, size: u32) -> Rgba {
             *p = [acc[0] / cov, acc[1] / cov, acc[2] / cov, cov / count.max(1.0)];
         }
     }
-    Rgba { width: size, height: size, px }
+    Rgba { width: n as u32, height: m as u32, px }
 }
 
 #[cfg(test)]

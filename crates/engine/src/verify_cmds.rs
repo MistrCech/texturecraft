@@ -155,13 +155,9 @@ impl Session {
             }
             let (sw, sh) = sc.size();
             if (sw, sh) != (w, h) {
-                if w != h {
-                    out.push(ChannelReport::not_compared(id, format!("stored result {sw}x{sh}, texture set {w}x{h} (not square); not compared")));
-                    continue;
-                }
                 // as the import resamples it for a set of a capped resolution
                 out.stored_size = Some([sw, sh]);
-                sc.resampled(w);
+                sc.resampled(w, h);
             }
             let n = sc.channel.components();
             let mut tally = Tally::default();
