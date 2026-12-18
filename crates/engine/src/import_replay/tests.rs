@@ -207,6 +207,30 @@ fn a_brush_size_on_the_view_or_the_texture_is_measured_there() {
     assert_eq!(cover(StrokeSpace::Uv, &uv, SizeSpace::Viewport, c - 8), 0.0);
 }
 
+#[test]
+fn a_3d_view_strokes_size_on_the_texture_is_taken_at_the_density_where_it_starts() {
+    // the wall on the texture's middle half, and a part out of the view ten times its size on a corner of a fifth: the
+    // set's average density is nine times coarser than the wall's
+    let mut mesh = wall();
+    mesh.map_material_uvs(0, |uv| uv * 0.5 + Vec2::splat(0.25));
+    let mut far = wall();
+    for p in &mut far.positions {
+        *p = *p * 10.0 + Vec3::new(100.0, 0.0, 0.0);
+    }
+    far.map_material_uvs(0, |uv| uv * 0.2);
+    mesh.append(&far);
+    mesh.submeshes.iter_mut().for_each(|s| s.material = 0);
+    mesh.materials.truncate(1);
+    let mut job = mask_job(vec![stroke(camera(Vec3::Y), &[[-0.1, 0.0], [0.1, 0.0]])]);
+    job.steps[0].brush.radius = 0.05;
+    job.steps[0].brush.size_space = SizeSpace::Texture;
+    let out = replay(&mesh, &[job]);
+    // 0.05 of the texture's side is 6.4 texels, on the wall as anywhere
+    let c = RES / 2;
+    assert!(mask_at(&out[0], c, c - 5).1 > 0.9);
+    assert_eq!(mask_at(&out[0], c, c - 8).1, 0.0);
+}
+
 /// Two walls side by side on UV tiles 1001 and 1002, their UVs in `set`'s atlas as the session's tiled mesh has them.
 fn udim_wall(set: &TextureSet) -> Mesh {
     let mut m = primitives::udim_plane();

@@ -9,11 +9,12 @@
 //!   [`texturecraft_paint::Stroke`] (picking, lazy mouse, spacing along the surface, jitter drawn from the stroke's seed
 //!   as the file's app draws it), picking only the set's own triangles; a dab with no direction to follow turned so its
 //!   up looks straight up on the recorded view, roll included (measured: a logo stamped on a surface tilted across and
-//!   up the view sat 2° off with the view's up projected along the normal, the error of the project 18 % lower level).
-//! - **2D view**: dabs walked along the path in texels, spaced by the set's average density (measured), jittered from
-//!   the stroke's seed, laid on every texel they reach, between the islands too, by
-//!   [`texturecraft_paint::rasterize_uv_unclipped`] (measured: a blurred mask over a narrow island of Mayu Tora reaches
-//!   its full value at the island's border only with the paint past it).
+//!   up the view sat 2° off with the view's up projected along the normal, the error of the project 18 % lower level);
+//!   a size on the texture in the UVs of the tile where the stroke starts, at the density of the triangle there.
+//! - **2D view**: dabs walked along the path in the view's UVs, at the texels of the tile the stroke starts on, each
+//!   laid in the texels of the tile it lands on at that tile's size, jittered from the stroke's seed, laid on every
+//!   texel they reach, between the islands too, by [`texturecraft_paint::rasterize_uv_unclipped`] (measured: a blurred
+//!   mask over a narrow island of Mayu Tora reaches its full value at the island's border only with the paint past it).
 //! - **Symmetry**: copies of either view's dabs are the recorded matrix applied once more per copy. A 3D-view copy is
 //!   laid on the mesh; a 2D-view copy is a 2D-view dab again, at the UV of the surface its place on the mesh
 //!   ([`texturecraft_paint::UvStamp::on_mesh`]) moves to (measured: laid on the mesh, a copy in a narrow throat
@@ -237,8 +238,27 @@ impl SetMesh {
         }
     }
 
-    /// A brush's radius in the mesh's units: a size on the texture through the set's average density. A size on the
-    /// view as it is: only a 3D view's stroke knows its view (see [`mesh_dabs`]).
+    /// The mesh's units along one unit of UV of its tile at a surface point: the density of the triangle hit there, or
+    /// None on a triangle without area.
+    fn world_per_uv_at(&self, hit: &texturecraft_paint::SurfaceHit) -> Option<f32> {
+        let [a, b, c] = self.mesh.tri(hit.tri as usize)?;
+        let (pa, pb, pc) = (self.mesh.positions.get(a)?, self.mesh.positions.get(b)?, self.mesh.positions.get(c)?);
+        let (ua, ub, uc) = (self.mesh.uvs.get(a)?, self.mesh.uvs.get(b)?, self.mesh.uvs.get(c)?);
+        let (world, uv) = ((*pb - *pa).cross(*pc - *pa).length(), (*ub - *ua).perp_dot(*uc - *ua).abs());
+        if !(world > 0.0 && uv > 0.0) {
+            return None;
+        }
+        let per_texel = (world / (uv * self.width as f32 * self.height as f32)).sqrt();
+        let place = match &self.atlas {
+            Some((grid, set)) => Vec2::from(set.from_atlas(grid, hit.uv.to_array())),
+            None => hit.uv,
+        };
+        Some(per_texel * self.texels_per_uv_at(place)).filter(|r| r.is_finite())
+    }
+
+    /// A brush's radius in the mesh's units: a size on the texture through the set's average density (a 3D-view stroke
+    /// takes the density where it starts, see [`mesh_dabs`]). A size on the view as it is: only a 3D view's stroke knows
+    /// its view.
     fn mesh_radius(&self, brush: &ReplayBrush) -> f32 {
         match brush.size_space {
             SizeSpace::Texture => brush.radius * self.texels_per_uv() * self.world_per_texel,
@@ -890,16 +910,25 @@ fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStrok
     settings.alpha = tip.alpha;
     // a size on the view: a share of the view's height where the dab lies, which grows with its distance from the eye
     // in a perspective view
+    let ctx = PickCtx { mesh: &set.mesh, bvh: &set.bvh, camera: &camera.orbit, viewport: camera.viewport };
     let radius = match brush.size_space {
         SizeSpace::Viewport => {
             settings.screen_space = !camera.orbit.ortho;
             brush.radius * camera.view_height()
         }
+        // a size on the texture: UVs of the tile, at the density of the triangle where the stroke starts (measured on
+        // Mayu Tora's irises, whose triangles hold far more UV than the set's average: at its density their gradients'
+        // strokes ran some three texels (at 512) too wide)
+        SizeSpace::Texture => stroke
+            .points
+            .iter()
+            .find_map(|p| texturecraft_paint::pick(&ctx, camera.screen(p.position)))
+            .and_then(|hit| set.world_per_uv_at(&hit))
+            .map_or_else(|| set.mesh_radius(brush), |w| brush.radius * w),
         _ => set.mesh_radius(brush),
     };
     let mut pen = Stroke::new(&settings, &set.mesh).seeded(seeded(brush, stroke)).level_with(camera.right());
     pen.radius = radius * size_scale;
-    let ctx = PickCtx { mesh: &set.mesh, bvh: &set.bvh, camera: &camera.orbit, viewport: camera.viewport };
     let copies = if copies { symmetry(stroke) } else { Vec::new() };
     let mut laid = 0usize;
     for points in stroke.points.chunks(POINTS_PER_BATCH) {
