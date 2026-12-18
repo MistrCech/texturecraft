@@ -442,6 +442,34 @@ impl RenderEnv<'_> {
     }
 }
 
+/// One UV tile of a UV-tiled set as a graph reading the stack is cooked for it (see [`GraphStore::cook_tiles_for`]): the
+/// tile's top-left texel in the set's atlas, its side in texels, and what the graph is given there (`side` × `side`).
+pub struct TileCook {
+    pub origin: (u32, u32),
+    pub side: u32,
+    pub given: Vec<(u32, Tex)>,
+}
+
+/// The cooks of a set's UV tiles laid where the tiles sit in its atlas of `size` texels; 0 between them.
+fn laid(parts: &[(&TileCook, Arc<Cooked>)], size: (u32, u32)) -> Cooked {
+    let mut outputs: BTreeMap<String, TileImage> = BTreeMap::new();
+    let mut linear = BTreeSet::new();
+    for (tile, cooked) in parts {
+        linear.extend(cooked.linear.iter().cloned());
+        for (name, image) in &cooked.outputs {
+            let out = outputs.entry(name.clone()).or_insert_with(|| TileImage::new(size.0, size.1, image.comps()));
+            let rendered = (image.width(), image.height()) == (tile.side, tile.side);
+            for y in 0..tile.side {
+                for x in 0..tile.side {
+                    let v = if rendered { image.get(x, y) } else { at_texel(image, x, y, (tile.side, tile.side)).map(to_u16) };
+                    out.set(tile.origin.0 + x, tile.origin.1 + y, &v[..out.comps()]);
+                }
+            }
+        }
+    }
+    Cooked::new(outputs, linear)
+}
+
 /// What went wrong with one use, for `project.inspect` and the import report.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct UseProblem {
@@ -1092,16 +1120,46 @@ impl GraphStore {
                 self.note_use(use_, &key, g);
                 Some(cooked)
             }
-            Err(reason) => {
-                let last = self.use_cook_key(&use_).and_then(|k| self.cooked(&k));
-                let problem = UseProblem { graph: g.name.clone(), stale: last.is_some(), reason };
-                let mut problems = lock(&self.cooks.problems);
-                if problems.get(&use_) != Some(&problem) {
-                    problems.insert(use_, problem);
+            Err(reason) => self.use_failed(use_, g, reason),
+        }
+    }
+
+    /// [`GraphStore::cook_for`] of a graph reading the stack of a UV-tiled set: each UV tile cooked alone at its own side,
+    /// as the reference app computes each tile as a texture of its own (a blur's width is a share of the tile, and nothing
+    /// crosses to the next tile), then laid where the tile sits in the set's atlas of `size` texels (0 between the
+    /// tiles). The use reads the laid cook, so the GPU and a saved project find it as any other use's.
+    pub fn cook_tiles_for(&self, use_: GraphUse, g: &GraphRef, env: &RenderEnv, size: (u32, u32), tiles: &[TileCook]) -> Option<Arc<Cooked>> {
+        let mut parts = Vec::with_capacity(tiles.len());
+        let mut h = StableHash::new();
+        h.str("tiled cook").u64(u64::from(size.0)).u64(u64::from(size.1));
+        for tile in tiles {
+            match self.cook(g, &RenderEnv { side: tile.side as usize, ..*env }, &tile.given) {
+                Ok((key, cooked)) => {
+                    h.u64(u64::from(tile.origin.0)).u64(u64::from(tile.origin.1)).u64(u64::from(tile.side)).str(&key);
+                    parts.push((tile, cooked));
                 }
-                last
+                Err(reason) => return self.use_failed(use_, g, reason),
             }
         }
+        let key = h.key();
+        match self.cooks.cooks.get_or_fill_own_pool(&key, || Ok(Arc::new(laid(&parts, size)))) {
+            Ok(cooked) => {
+                self.note_use(use_, &key, g);
+                Some(cooked)
+            }
+            Err(reason) => self.use_failed(use_, g, reason),
+        }
+    }
+
+    /// A use whose cook failed for `reason`: noted as its problem; the cook it read last, if any, flagged stale.
+    fn use_failed(&self, use_: GraphUse, g: &GraphRef, reason: String) -> Option<Arc<Cooked>> {
+        let last = self.use_cook_key(&use_).and_then(|k| self.cooked(&k));
+        let problem = UseProblem { graph: g.name.clone(), stale: last.is_some(), reason };
+        let mut problems = lock(&self.cooks.problems);
+        if problems.get(&use_) != Some(&problem) {
+            problems.insert(use_, problem);
+        }
+        last
     }
 
     /// Renders `g` (see the module docs).

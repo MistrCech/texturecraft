@@ -38,7 +38,7 @@ use crate::fill_depth::FillDepth;
 use crate::fill_place::FillPlace;
 use crate::flatten_folder_error::FlattenFolderError;
 use crate::generator_maps::GeneratorMaps;
-use crate::graphs::{self, Cooked, GraphStore, GraphUse, RenderEnv};
+use crate::graphs::{self, Cooked, GraphStore, GraphUse, RenderEnv, TileCook};
 use crate::held_fields::HeldFields;
 use crate::mask_gray::MaskGray;
 use crate::micro_detail::AnchorHeights;
@@ -2581,6 +2581,58 @@ impl Cover {
 /// the cooks), and its output laid over the stack with the effect's blending. Content comes back premultiplied (see
 /// [`stack_region`]). A graph that could not be rendered leaves the stack as it is.
 #[allow(clippy::too_many_arguments)]
+/// The texel squares `(x0, y0, side)` of a UV-tiled set's tiles in its atlas, when it has more than one and region
+/// `(x0, y0, w, h)` holds them all: a graph reading the stack is cooked tile by tile there (see [`GraphStore::cook_tiles_for`]).
+fn uv_tiles_in(inp: &EvaluationInputs, (rx0, ry0, w, h): (u32, u32, u32, u32)) -> Option<Vec<(u32, u32, u32)>> {
+    let set = inp.project.texture_set(inp.ts).ok()?;
+    let grid = set.tile_grid()?;
+    if grid.cols * grid.rows < 2 {
+        return None;
+    }
+    let [block, _] = inp.block_size();
+    let mut tiles = Vec::new();
+    for &tile in &set.uv_tiles {
+        let Some((bx, by)) = grid.block(tile) else { continue };
+        let side = ((block as f32 * set.tile_scale(tile)).round() as u32).clamp(1, block);
+        let (x0, y0) = (bx * block, by * block);
+        if x0 < rx0 || y0 < ry0 || x0 + side > rx0 + w || y0 + side > ry0 + h {
+            return None;
+        }
+        tiles.push((x0, y0, side));
+    }
+    (!tiles.is_empty()).then_some(tiles)
+}
+
+/// What a graph reading the stack is given on UV tile `(x0, y0, side)`: its square of the region's images (`given`, read
+/// from region corner `(rx0, ry0)`, `w` texels across), and the baked maps it reads under that tile (they are kept for
+/// the whole set).
+fn tile_cook(inp: &EvaluationInputs, graph: &GraphRef, given: &[(u32, Tex)], (rx0, ry0, w): (u32, u32, u32), (x0, y0, side): (u32, u32, u32)) -> TileCook {
+    let (dx, dy, s, w) = ((x0 - rx0) as usize, (y0 - ry0) as usize, side as usize, w as usize);
+    let mut cropped: Vec<(u32, Tex)> = given
+        .iter()
+        .map(|(k, image)| {
+            let px = (0..s * s).map(|i| image.px.get((dy + i / s) * w + dx + i % s).copied().unwrap_or([0.0; 4])).collect();
+            (*k, Tex { w: s, h: s, px })
+        })
+        .collect();
+    let size = (inp.gbuf.width, inp.gbuf.height);
+    for (k, input) in &graph.inputs {
+        let GraphInput::Baked(map) = input else { continue };
+        let [r, g, b] = map.neutral();
+        let normal = *map == BakedMap::Normal;
+        let px = (0..s * s)
+            .map(|i| {
+                let (x, y) = (x0 + (i % s) as u32, y0 + (i / s) as u32);
+                let v = inp.baked.sample_working(*map, x, y, size, &inp.block_scales).unwrap_or([r, g, b]);
+                // normal maps with green pointing down, as the graph's own normals
+                [v[0], if normal { 1.0 - v[1] } else { v[1] }, v[2], 1.0]
+            })
+            .collect();
+        cropped.push((*k, Tex { w: s, h: s, px }));
+    }
+    TileCook { origin: (x0, y0), side, given: cropped }
+}
+
 fn graph_region(
     inp: &EvaluationInputs,
     channels: &[Channel],
@@ -2712,16 +2764,27 @@ fn graph_region(
             }
             _ => continue,
         };
-        given.push((*k, to_side(image)));
+        given.push((*k, image));
     }
     let use_ = GraphUse { set: inp.ts, id: effect.id, channel: own };
     if let Some(emit) = &trace {
         (emit.line)(format!("Stack inputs ready for graph {:?} ({})", graphs::trace_name(&graph.name), own.map_or("mask", Channel::label)));
     }
-    let cooked = inp.graphs.cook_for(use_.clone(), graph, &env, &given);
+    let size = (inp.gbuf.width, inp.gbuf.height);
+    let cooked = match uv_tiles_in(inp, (rx0, ry0, w, h)) {
+        // a UV-tiled set: each tile cooked alone, on its share of the stack
+        Some(tiles) => {
+            let tiles: Vec<TileCook> = tiles.into_iter().map(|tile| tile_cook(inp, graph, &given, (rx0, ry0, w), tile)).collect();
+            inp.graphs.cook_tiles_for(use_.clone(), graph, &env, size, &tiles)
+        }
+        None => {
+            let given: Vec<(u32, Tex)> = given.into_iter().map(|(k, image)| (k, to_side(image))).collect();
+            inp.graphs.cook_for(use_.clone(), graph, &env, &given)
+        }
+    };
     // a cook that failed now (none, or the one the use read last) may be found later: not kept for other blocks
     let exact = !inp.graphs.has_problem(&use_);
-    let (Some(cooked), size) = (cooked, (inp.gbuf.width, inp.gbuf.height)) else { return Some((orig, exact)) };
+    let Some(cooked) = cooked else { return Some((orig, exact)) };
     // The effect's blend on the channel it runs on (a mask's shared one)
     let blend = effect.applied_blend(own);
     let opacity = blend.opacity.clamp(0.0, 1.0);
@@ -7850,6 +7913,41 @@ mod tests {
         // 0.9 levels sharper: mostly the 2 x 2 level, its black texel
         let measured = roughness(CompositeRules::measured(HeightNormal::Native));
         assert!((measured - 0.05).abs() < 0.02, "a sharper level: {measured}");
+    }
+
+    #[test]
+    fn a_graph_reading_the_stack_of_a_uv_tiled_set_cooks_each_tile_alone() {
+        // the reference app computes each UV tile as a texture of its own: a filter white on the left half of its image is
+        // white on the left half of each tile, the smaller one's too
+        let halves = "format 3\nsize 64\nsubgraph c\nmeta kind \"function\"\nnode 2 f_pos\nnode 3 f_swizzle a=@2 mask=\"x\"\nnode 4 f_float v=0.5\nnode 5 f_lt a=@3 b=@4\nnode 1 f_out in=@5\nend\nnode 1 pixel_processor fn=\"c\"\noutput out 1\n";
+        let mut graphs = GraphStore::default();
+        let mut filter = GraphRef::new(graphs.add_text(halves), "halves");
+        filter.inputs.insert(0, GraphInput::Stack { channel: None });
+        filter.outputs.insert(Channel::Roughness, "out".into());
+        let mut f = fixture();
+        let set = &mut f.project.texture_sets[0];
+        set.uv_tiles = vec![1001, 1002];
+        set.tile_resolutions.insert(1002, 32);
+        let (width, height) = set.size();
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, width, height);
+        let id = fill_layer(&mut f.project, [0.0; 3], 0.0);
+        let effect = content_fx(&mut f, id, EffectKind::Graph { graph: filter, projection: Projection::default() });
+        let images = ImageStore::default();
+        let mut inp = inputs(&f, &images, None);
+        inp.graphs = &graphs;
+        let mut out = Composite::with_size(&[Channel::Roughness], width, height);
+        composite_tiles(&inp, &mut out, &all_tiles(width, height));
+
+        let roughness = |x: u32, y: u32| out.value(Channel::Roughness, x, y)[0];
+        assert_eq!((width, height), (128, 64));
+        for (x, y, white) in [(10, 10, true), (50, 10, false), (69, 5, true), (91, 25, false)] {
+            assert!((roughness(x, y) - f32::from(white)).abs() < 1e-3, "({x}, {y}): {}", roughness(x, y));
+        }
+        // the use reads the tiles' cooks laid in the atlas, as the GPU and a saved project find it
+        let key = graphs.use_cook_key(&GraphUse { set: 0, id: effect, channel: Some(Channel::Roughness) }).expect("noted");
+        let laid = graphs.cooked(&key).expect("held");
+        let plane = laid.output(Some("out")).expect("output");
+        assert_eq!((plane.width(), plane.height()), (width, height));
     }
 
     #[test]
