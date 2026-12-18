@@ -3545,6 +3545,8 @@ struct Node<'a> {
     anchors: Vec<(LayerId, Option<usize>)>,
     /// The node or one of its children records an anchor
     has_anchor: bool,
+    /// A hidden layer evaluated only for its anchor points: they record it applied, and the stack keeps what lay below
+    hidden: bool,
     /// Its base colour has an effect lit by the layer's material (see [`lights_material`])
     lights: bool,
     height_mask: HeightMask,
@@ -3756,6 +3758,7 @@ fn plan_node<'a>(
             mask: None,
             anchors: Vec::new(),
             has_anchor: false,
+            hidden: false,
             lights: false,
             height_mask: HeightMask::default(),
             geometry: None,
@@ -3765,7 +3768,9 @@ fn plan_node<'a>(
     // Instances draw their source's content (a missing source draws nothing)
     let layer: &'a Layer = inp.project.content_layer(id)?;
 
-    // Under the measured rules a hidden layer still records its anchor points, as the reference app does, and draws nothing
+    // Under the measured rules a hidden layer still records its anchor points, as the reference app does, and draws nothing:
+    // the anchors of its content record it applied over the stack below (a hidden fill holding an anchor is a palette
+    // entry other layers read), a hidden folder records the anchors inside it and mixes nothing in
     let anchors_only = !own.visible;
     let holds = holds_anchor(inp.project, id, depth);
     if anchors_only && !(holds && inp.project.rules.blend.is_measured()) {
@@ -3773,7 +3778,7 @@ fn plan_node<'a>(
     }
 
     let (content, mut chans) = plan_content(inp, id, layer, channels, tx, ty, depth, fields, kids, place, stop)?;
-    if anchors_only {
+    if anchors_only && layer.is_group() {
         chans.clear();
     }
     let mask = layer_mask(inp.project, id).filter(|mask| mask.enabled).map(|mask| mask_plan(inp, id, mask, tx, ty, fields, place));
@@ -3804,7 +3809,8 @@ fn plan_node<'a>(
 
     // The geometry mask is the layer's own (an instance in another set has other parts)
     let geometry = own.geometry_mask.as_ref().map(|mask| Geometry::of(inp, mask));
-    Some(Node { draw: (id, place.instance), content, chans, mask, anchors, has_anchor, lights, height_mask: layer.height_mask, geometry })
+    let hidden = anchors_only && !layer.is_group();
+    Some(Node { draw: (id, place.instance), content, chans, mask, anchors, has_anchor, hidden, lights, height_mask: layer.height_mask, geometry })
 }
 
 /// Whether a base colour effect reads the layer's other channels as its material: Baked Lighting Stylized's highlights, Environment Lighting, PBR Validate's metal
@@ -5390,6 +5396,7 @@ impl<'a, 'b> Texel<'a, 'b> {
                 }
                 Content::Fill { .. } | Content::Paint { .. } if mask > 0.0 => {
                     let before = if node.anchors.iter().any(|(_, cut)| cut.is_some()) { Some(*acc) } else { None };
+                    let shown = node.hidden.then_some(*acc);
 
                     // A layer lit by its material evaluates its other channels first (see `Texel::lit_content`)
                     if node.lights {
@@ -5419,6 +5426,9 @@ impl<'a, 'b> Texel<'a, 'b> {
                             _ => *acc,
                         };
                         self.anchors.push((*anchor, recorded, false));
+                    }
+                    if let Some(shown) = shown {
+                        *acc = shown;
                     }
                     self.lit = None;
                     continue;
@@ -11204,6 +11214,26 @@ soft {soft:?}"
         f.project.insert_layer(0, Layer::new(id, "Top", LayerKind::Fill(fill), &[Channel::Roughness]), None, false).unwrap();
         let expect = texturecraft_core::lum([0.2, 0.4, 0.6]);
         assert!(close(run(&f, None).value(Channel::Roughness, 9, 9), [expect; 3]));
+    }
+
+    #[test]
+    fn a_hidden_fill_holding_an_anchor_is_a_palette_entry_readers_see_applied() {
+        let mut f = fixture();
+        f.project.rules = CompositeRules::measured(HeightNormal::Native);
+        fill_layer(&mut f.project, [0.1; 3], 0.5);
+        // a hidden half-opaque fill with an anchor: it draws nothing, its anchor records it laid over the stack below
+        let palette = fill_layer(&mut f.project, [0.9, 0.5, 0.1], 0.5);
+        let anchor = content_fx(&mut f, palette, EffectKind::Anchor);
+        let l = f.project.layer_mut(palette).unwrap();
+        l.visible = false;
+        l.channels.insert(Channel::BaseColor, ChannelBlend { mode: BlendMode::Normal, opacity: 0.5 });
+        assert!(close(run(&f, None).value(Channel::BaseColor, 9, 9), [0.1; 3]), "the hidden fill draws nothing");
+
+        let id = f.project.alloc_id();
+        let mut fill = Fill::default();
+        fill.sources.insert(Channel::BaseColor, Source::Anchor { anchor, channel: Channel::BaseColor, ramp: Vec::new() });
+        f.project.insert_layer(0, Layer::new(id, "Reader", LayerKind::Fill(fill), &[Channel::BaseColor]), None, false).unwrap();
+        assert!(close(run(&f, None).value(Channel::BaseColor, 9, 9), [0.5, 0.3, 0.1]), "the reader sees the fill applied");
     }
 
     const RAMP: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
