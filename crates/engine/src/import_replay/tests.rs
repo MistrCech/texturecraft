@@ -97,7 +97,7 @@ fn mask_job(strokes: Vec<ReplayStroke>) -> ReplayJob {
 }
 
 fn replay(mesh: &Mesh, jobs: &[ReplayJob]) -> Vec<Result<ReplayedPixels, String>> {
-    BrushReplayer.replay(&ReplayScene { mesh, material: 0, resolution: RES }, jobs)
+    BrushReplayer.replay(&ReplayScene::square(mesh, 0, RES), jobs)
 }
 
 /// The mask's (grey, coverage) at texel `(x, y)`.
@@ -147,7 +147,7 @@ fn a_rolled_camera_turns_its_strokes_on_the_mesh() {
 #[test]
 fn a_rolled_camera_levels_its_dabs_with_its_own_right() {
     for (up, right) in [(Vec3::Y, Vec3::X), (Vec3::X, -Vec3::Y), (Vec3::new(1.0, 1.0, 0.0).normalize(), Vec3::new(1.0, -1.0, 0.0).normalize())] {
-        let StrokeSpace::Mesh { view, projection } = camera(up) else { unreachable!() };
+        let StrokeSpace::Mesh { view, projection } = camera(up) else { panic!("a camera is a 3D view") };
         let c = ViewCamera::new(&view, &projection, Vec3::ZERO, 1.0).unwrap();
         assert!(c.right().distance(right) < 1e-4, "up {up}: right {}", c.right());
     }
@@ -176,6 +176,47 @@ fn a_2d_view_stroke_walks_the_texture() {
     assert!(mask_at(&out[0], c, c).1 > 0.95 && mask_at(&out[0], 40, c).1 > 0.95);
     assert_eq!(mask_at(&out[0], c, c - 20).1, 0.0, "a radius of 0.1 on a 2 wide wall is 6.4 texels");
     assert_eq!(mask_at(&out[0], 10, c).1, 0.0);
+}
+
+/// Two walls side by side on UV tiles 1001 and 1002, their UVs in `set`'s atlas as the session's tiled mesh has them.
+fn udim_wall(set: &TextureSet) -> Mesh {
+    let mut m = primitives::udim_plane();
+    for p in &mut m.positions {
+        *p = Vec3::new(p.x, -p.z, 0.0);
+    }
+    m.normals.fill(Vec3::Z);
+    let grid = set.tile_grid().expect("a UV-tiled set");
+    m.map_material_uvs_with(0, |c, uv| Vec2::from(set.to_atlas(&grid, c.to_array(), uv.to_array())));
+    m
+}
+
+#[test]
+fn a_2d_view_stroke_on_the_second_uv_tile_lands_in_its_atlas_block() {
+    let mut set = TextureSet::new("udim", 0, RES);
+    set.uv_tiles = vec![1001, 1002];
+    let mesh = udim_wall(&set);
+    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), tiles: Some(&set) };
+    let out = BrushReplayer.replay(&scene, &[mask_job(vec![stroke(StrokeSpace::Uv, &[[1.25, 0.5], [1.75, 0.5]])])]);
+    let Ok(ReplayedPixels::Mask(img)) = &out[0] else { panic!("a mask: {:?}", out[0]) };
+    assert_eq!((img.width(), img.height()), (2 * RES, RES), "the atlas holds both tiles");
+    let c = RES / 2;
+    assert!(mask_at(&out[0], RES + c, c).1 > 0.95 && mask_at(&out[0], RES + 40, c).1 > 0.95);
+    assert_eq!(mask_at(&out[0], RES + c, c - 20).1, 0.0, "a radius of 0.1 on a 2 wide tile is 6.4 texels, as on one tile");
+    assert_eq!(mask_at(&out[0], c, c).1, 0.0, "nothing on the first tile");
+}
+
+#[test]
+fn a_2d_view_stroke_on_a_smaller_uv_tile_keeps_to_its_corner_of_the_block() {
+    let mut set = TextureSet::new("udim", 0, RES);
+    set.uv_tiles = vec![1001, 1002];
+    set.tile_resolutions.insert(1002, RES / 2);
+    let mesh = udim_wall(&set);
+    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), tiles: Some(&set) };
+    let out = BrushReplayer.replay(&scene, &[mask_job(vec![stroke(StrokeSpace::Uv, &[[1.25, 0.5], [1.75, 0.5]])])]);
+    let q = RES / 4;
+    assert!(mask_at(&out[0], RES + q, q).1 > 0.95, "the tile's middle is a quarter into the block");
+    assert_eq!(mask_at(&out[0], RES + q, q - 10).1, 0.0, "a radius of 0.1 on a 2 wide tile of 64 texels is 3.2 texels");
+    assert_eq!(mask_at(&out[0], RES + 2 * q, 2 * q).1, 0.0, "the block's rest stays empty");
 }
 
 #[test]
@@ -236,7 +277,7 @@ fn hostile_jobs_do_not_crash() {
     assert!(out[0].is_ok());
     assert!(out[1].is_err(), "an empty tip image is an error");
     // a set without triangles
-    let empty = BrushReplayer.replay(&ReplayScene { mesh: &mesh, material: 5, resolution: RES }, &jobs);
+    let empty = BrushReplayer.replay(&ReplayScene::square(&mesh, 5, RES), &jobs);
     assert!(empty.iter().all(Result::is_err));
 }
 
@@ -244,7 +285,7 @@ fn hostile_jobs_do_not_crash() {
 fn a_cancelled_replayer_paints_nothing_more() {
     let mesh = wall();
     let jobs = vec![mask_job(vec![stroke(camera(Vec3::Y), &[[0.3, 0.5], [0.7, 0.5]])]); 3];
-    let scene = ReplayScene { mesh: &mesh, material: 0, resolution: RES };
+    let scene = ReplayScene::square(&mesh, 0, RES);
     let cancel = texturecraft_import::Cancel::new();
     let running = CancellableReplayer::new(cancel.clone()).replay(&scene, &jobs);
     assert!(running.iter().all(Result::is_ok), "an unset flag replays as the plain replayer does");
@@ -447,7 +488,7 @@ fn line_path(from: [f32; 2], to: [f32; 2]) -> ReplayPath {
 
 /// The set of the wall for calling the path code directly.
 fn wall_set(mesh: &Mesh) -> SetMesh {
-    SetMesh::new(&ReplayScene { mesh, material: 0, resolution: RES }).unwrap()
+    SetMesh::new(&ReplayScene::square(mesh, 0, RES)).unwrap()
 }
 
 /// Mesh coordinates of texel positions measured on a 2 × 2 sheet at 512.

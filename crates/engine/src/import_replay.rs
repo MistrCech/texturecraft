@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 use texturecraft_compose::{MaskGray, PixelStore};
-use texturecraft_core::{Channel, ChannelKind};
+use texturecraft_core::{Channel, ChannelKind, TextureSet, TileGrid};
 use texturecraft_geom::glam::{Mat3, Mat4, Vec2, Vec3};
 use texturecraft_geom::{Bvh, Hit, Mesh, NO_TRI, OrbitCamera, SubMesh, UvGBuffer};
 use texturecraft_import::replay::{
@@ -152,7 +152,10 @@ struct SetMesh {
     bvh: Bvh,
     gbuf: UvGBuffer,
     material: usize,
-    resolution: u32,
+    width: u32,
+    height: u32,
+    /// A UV-tiled set's atlas (the mesh's UVs are in it), to lay places the file records in UV space in their tile.
+    atlas: Option<(TileGrid, TextureSet)>,
     /// A texel's side on the mesh, on average over the set.
     world_per_texel: f32,
     center: Vec3,
@@ -175,8 +178,8 @@ impl SetMesh {
         if mesh.indices.is_empty() {
             return None;
         }
-        let res = scene.resolution.max(1);
-        let gbuf = UvGBuffer::new(&mesh, scene.material, res, res);
+        let (width, height) = (scene.size.0.max(1), scene.size.1.max(1));
+        let gbuf = UvGBuffer::new(&mesh, scene.material, width, height);
         let bvh = Bvh::new(&mesh);
         let (mut world, mut uv) = (0.0f64, 0.0f64);
         for t in mesh.triangles_of(scene.material) {
@@ -186,14 +189,18 @@ impl SetMesh {
             world += f64::from((*pb - *pa).cross(*pc - *pa).length());
             uv += f64::from((*ub - *ua).perp_dot(*uc - *ua).abs());
         }
-        let world_per_uv = if uv > 0.0 && world > 0.0 { (world / uv).sqrt() as f32 } else { 1.0 };
+        // a texel covers 1 / (width × height) of the UV square
+        let texels = f64::from(width) * f64::from(height);
+        let world_per_texel = if uv > 0.0 && world > 0.0 { (world / (uv * texels)).sqrt() as f32 } else { 1.0 / width as f32 };
         let (lo, hi) = source.bounds();
         Some(SetMesh {
             gbuf,
             bvh,
             material: scene.material,
-            resolution: res,
-            world_per_texel: (world_per_uv / res as f32).max(1e-9),
+            width,
+            height,
+            atlas: scene.tiles.and_then(|set| Some((set.tile_grid()?, set.clone()))),
+            world_per_texel: world_per_texel.max(1e-9),
             center: (lo + hi) * 0.5,
             radius: ((hi - lo).length() * 0.5).max(1e-3),
             mesh,
@@ -201,12 +208,48 @@ impl SetMesh {
     }
 
     fn size(&self) -> (u32, u32) {
-        (self.resolution, self.resolution)
+        (self.width, self.height)
     }
 
     /// The index of texel `(x, y)` in the set's buffers.
     fn index(&self, x: u32, y: u32) -> usize {
-        y as usize * self.resolution as usize + x as usize
+        y as usize * self.width as usize + x as usize
+    }
+
+    /// Texels along one unit of UV: the set's side, or a UV-tiled set's atlas block.
+    fn texels_per_uv(&self) -> f32 {
+        match &self.atlas {
+            Some((_, set)) => set.block_resolution() as f32,
+            None => self.width as f32,
+        }
+    }
+
+    /// The texel (continuous) of a place in UV space as the file records it (rows down; a UV tile's places past 0..1).
+    fn uv_texel(&self, uv: Vec2) -> Vec2 {
+        let atlas = match &self.atlas {
+            Some((grid, set)) => Vec2::from(set.to_atlas(grid, uv.to_array(), uv.to_array())),
+            None => uv,
+        };
+        atlas * Vec2::new(self.width as f32, self.height as f32)
+    }
+
+    /// Texel `(x, y)`'s place in the 2D view: its UV with V up (a UV tile's past 0..1).
+    fn view_place(&self, x: u32, y: u32) -> Vec2 {
+        let at = [(x as f32 + 0.5) / self.width as f32, (y as f32 + 0.5) / self.height as f32];
+        let [u, v] = match &self.atlas {
+            Some((grid, set)) => set.from_atlas(grid, at),
+            None => at,
+        };
+        Vec2::new(u, 1.0 - v)
+    }
+
+    /// Texel `(x, y)` in its own UV tile and that tile's size: a source read texel for texel covers each tile once.
+    fn tile_texel(&self, x: u32, y: u32) -> (u32, u32, (u32, u32)) {
+        let Some((grid, set)) = &self.atlas else { return (x, y, self.size()) };
+        let block = set.block_resolution().max(1);
+        let (column, row) = (x / block, y / block);
+        let side = set.tile_resolution(grid.udim(column, row)).clamp(1, block);
+        ((x - column * block).min(side - 1), (y - row * block).min(side - 1), (side, side))
     }
 }
 
@@ -297,14 +340,14 @@ enum OnView<'a> {
     Mesh(&'a SetMesh, Mat4),
     /// The 2D view: the place is the texel's texture coordinates, 0..1 with V up, which `projMatrix` maps onto its
     /// image (a 2D-view dab of an image brush lands its centre on the image's centre; measured on a feather card).
-    Texture(f32),
+    Texture(&'a SetMesh),
 }
 
 impl OnView<'_> {
     fn of<'a>(set: &'a SetMesh, stroke: &ReplayStroke) -> OnView<'a> {
         match &stroke.space {
             StrokeSpace::Mesh { view, projection } => OnView::Mesh(set, Mat4::from_cols_array(projection) * Mat4::from_cols_array(view)),
-            StrokeSpace::Uv => OnView::Texture(set.resolution as f32),
+            StrokeSpace::Uv => OnView::Texture(set),
         }
     }
 
@@ -313,11 +356,11 @@ impl OnView<'_> {
     fn at(&self, x: u32, y: u32) -> Option<Vec2> {
         match self {
             OnView::Mesh(set, view_projection) => {
-                let surface = set.gbuf.surface(&set.mesh, y as usize * set.resolution as usize + x as usize)?;
+                let surface = set.gbuf.surface(&set.mesh, set.index(x, y))?;
                 let clip = *view_projection * surface.pos.extend(1.0);
                 (clip.w > 1e-6).then(|| Vec2::new(clip.x / clip.w, clip.y / clip.w))
             }
-            OnView::Texture(r) => Some(Vec2::new((x as f32 + 0.5) / r, 1.0 - (y as f32 + 0.5) / r)),
+            OnView::Texture(set) => Some(set.view_place(x, y)),
         }
     }
 }
@@ -346,7 +389,7 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
             if stop() {
                 return Err("cancelled".into());
             }
-            let mut canvas = StrokeCanvas::new(set.resolution, set.resolution);
+            let mut canvas = StrokeCanvas::new(set.width, set.height);
             // a material with its own coverage is a stamp: read in the square of the last dab reaching the texel
             let stamped = sources.stamps() && step.particles.is_none() && step.placed.is_none();
             let places = match stamped.then(|| lay_stamped_stroke(set, &step.brush, &tip, stroke, &mut canvas)).flatten() {
@@ -382,7 +425,7 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
             if stop() {
                 return Err("cancelled".into());
             }
-            let mut canvas = StrokeCanvas::new(set.resolution, set.resolution);
+            let mut canvas = StrokeCanvas::new(set.width, set.height);
             // a source painted along the path is read at each texel's place on the band or in its last dab's square
             let mut places = HashMap::new();
             match &step.ribbon {
@@ -412,7 +455,7 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
             images.sort_by_key(|(c, _)| *c);
             ReplayedPixels::Content(images)
         }
-        ReplayTarget::Mask(_) => ReplayedPixels::Mask(pixels.masks.remove(&id).unwrap_or_else(|| TileImage::new(set.resolution, set.resolution, 2))),
+        ReplayTarget::Mask(_) => ReplayedPixels::Mask(pixels.masks.remove(&id).unwrap_or_else(|| TileImage::new(set.width, set.height, 2))),
     })
 }
 
@@ -465,7 +508,10 @@ impl Reading<'_> {
         match self {
             Reading::Places(places) => match places.get(&set.index(x, y)) {
                 Some(at) => source.at_uv(kind, *at),
-                None => source.at_texel(kind, x, y, set.size()),
+                None => {
+                    let (x, y, size) = set.tile_texel(x, y);
+                    source.at_texel(kind, x, y, size)
+                }
             },
             Reading::View(on, to_image) => {
                 let ndc = on.at(x, y)?;
@@ -860,7 +906,6 @@ fn trail(points: &[(Vec2, f32)], length: f32) -> Vec<(Vec2, f32)> {
 /// islands. Every spot draws its jitter from the stroke's seed, on the islands or not (measured); a dab moved off them
 /// is not laid. Symmetry copies are laid on the mesh.
 fn lay_uv_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) {
-    let res = set.resolution as f32;
     let dabs = uv_dabs(set, brush, tip, stroke);
     let start = tip.start(stroke.seed);
     for (shape, group) in tip.by_stamp(&dabs, start, |d| d.seed) {
@@ -869,7 +914,7 @@ fn lay_uv_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayS
     // symmetry: the copies of the dabs' places on the mesh
     let copies = symmetry(stroke);
     if !copies.is_empty() {
-        let on_mesh: Vec<Stamp> = dabs.iter().filter_map(|d| d.on_mesh(&set.mesh, &set.gbuf, set.world_per_texel * res)).collect();
+        let on_mesh: Vec<Stamp> = dabs.iter().filter_map(|d| d.on_mesh(&set.mesh, &set.gbuf, set.world_per_texel * set.width as f32)).collect();
         let copied: Vec<Stamp> = copies.iter().flat_map(|m| on_mesh.iter().filter_map(move |d| copied(d, m))).collect();
         lay_dabs(set, brush, tip, start, set.center, &copied, canvas);
     }
@@ -877,14 +922,14 @@ fn lay_uv_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayS
 
 /// A 2D-view stroke's dabs in order (see [`lay_uv_stroke`]), without symmetry copies.
 fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke) -> Vec<UvStamp> {
-    let res = set.resolution as f32;
-    let points: Vec<(Vec2, f32)> = stroke.points.iter().map(|p| (Vec2::new(p.position[0], p.position[1]) * res, p.pressure)).collect();
-    let points = trail(&points, stroke.lazy * res);
+    let (width, height, per_uv) = (set.width as f32, set.height as f32, set.texels_per_uv());
+    let points: Vec<(Vec2, f32)> = stroke.points.iter().map(|p| (set.uv_texel(Vec2::new(p.position[0], p.position[1])), p.pressure)).collect();
+    let points = trail(&points, stroke.lazy * per_uv);
     let (settings, _) = settings(brush, 0.0);
     let radius = brush.radius / set.world_per_texel;
     let on_surface = |p: Vec2| {
         let (x, y) = (p.x.floor(), p.y.floor());
-        x >= 0.0 && y >= 0.0 && x < res && y < res && set.gbuf.tri.get(y as usize * set.resolution as usize + x as usize).is_some_and(|t| *t != NO_TRI)
+        x >= 0.0 && y >= 0.0 && x < width && y < height && set.gbuf.tri.get(set.index(x as u32, y as u32)).is_some_and(|t| *t != NO_TRI)
     };
     let mut random = StrokeRandom::new(seeded(brush, stroke));
     let jittered =
@@ -911,10 +956,18 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
         let follow = if settings.follow_path { (-heading.y).atan2(heading.x).to_degrees() - 90.0 } else { 0.0 };
         let angle = settings.angle - turn.to_degrees() + follow;
         if on_surface(center) {
-            dabs.push(UvStamp { center: center / res, radius: r / res, angle, flow: flow.clamp(0.0, 1.0), hardness: tip.hardness, seed: spots, source: None });
+            dabs.push(UvStamp {
+                center: center / Vec2::new(width, height),
+                radius: r / width,
+                angle,
+                flow: flow.clamp(0.0, 1.0),
+                hardness: tip.hardness,
+                seed: spots,
+                source: None,
+            });
         }
         spots = spots.wrapping_add(1);
-        if on_surface(at) { (brush.spacing.max(0.01) * 2.0 * r * UV_STEP).max(1e-3) } else { OFF_SURFACE_STEP * res }
+        if on_surface(at) { (brush.spacing.max(0.01) * 2.0 * r * UV_STEP).max(1e-3) } else { OFF_SURFACE_STEP * per_uv }
     };
     let Some(&(first, p0)) = points.first() else { return dabs };
     // the first spot faces along the path's first move
@@ -1093,7 +1146,7 @@ fn texel_under(set: &SetMesh, p: Vec3, reach: f32) -> Option<Vec2> {
     let [a, b, c] = set.mesh.tri(hit.tri as usize)?;
     let (ua, ub, uc) = (set.mesh.uvs.get(a)?, set.mesh.uvs.get(b)?, set.mesh.uvs.get(c)?);
     let uv = *ua * (1.0 - hit.u - hit.v) + *ub * hit.u + *uc * hit.v;
-    let t = uv * set.resolution as f32;
+    let t = uv * Vec2::new(set.width as f32, set.height as f32);
     t.is_finite().then_some(t)
 }
 
@@ -1143,7 +1196,6 @@ fn smudge_step(
 fn smudge_stroke(set: &SetMesh, step: &ReplayStep, tip: &Tip, stroke: &ReplayStroke, images: &mut [(Option<Channel>, f32, TileImage)]) {
     let brush = &step.brush;
     let start = tip.start(stroke.seed);
-    let res = set.resolution as f32;
     let mut last: Option<(Vec2, Vec3)> = None;
     let mut smudge = |dab: Option<SmudgeDab>| {
         let Some(dab) = dab else { return };
@@ -1171,11 +1223,14 @@ fn smudge_stroke(set: &SetMesh, step: &ReplayStep, tip: &Tip, stroke: &ReplayStr
         }
         StrokeSpace::Uv => {
             for d in uv_dabs(set, brush, tip, stroke) {
-                let texel = d.center * res;
+                let texel = d.center * Vec2::new(set.width as f32, set.height as f32);
                 let (x, y) = (texel.x.floor(), texel.y.floor());
-                let Some(surface) = set.gbuf.surface(&set.mesh, y as usize * set.resolution as usize + x as usize) else { continue };
+                if x < 0.0 || y < 0.0 || x >= set.width as f32 || y >= set.height as f32 {
+                    continue;
+                }
+                let Some(surface) = set.gbuf.surface(&set.mesh, set.index(x as u32, y as u32)) else { continue };
                 let texels = footprint_uv(&set.gbuf, tip.shape_of(d.seed, start), &d);
-                smudge(Some(SmudgeDab { texels, texel, center: surface.pos, radius: d.radius * res * set.world_per_texel }));
+                smudge(Some(SmudgeDab { texels, texel, center: surface.pos, radius: d.radius * set.width as f32 * set.world_per_texel }));
             }
         }
     }

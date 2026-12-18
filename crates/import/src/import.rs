@@ -40,7 +40,7 @@ use crate::status::Status;
 use crate::{bake_settings, baked, mesh, uv_tiles};
 
 /// Resolution for sets with neither a stored result nor a recorded resolution (the reference app's default).
-const FALLBACK_RESOLUTION: u32 = 2048;
+pub(crate) const FALLBACK_RESOLUTION: u32 = 2048;
 /// Name of the uniform fill holding the channel values under every layer.
 pub const DEFAULTS_LAYER_NAME: &str = "Channel defaults";
 /// What imported the project, for the report.
@@ -347,7 +347,7 @@ pub fn import(file: &ProjectFile, file_name: &str, options: &ImportOptions, hook
     for (i, mut ctx) in sets().enumerate() {
         hooks.check()?;
         (hooks.progress)(ctx.span.0, Step::ConvertingSet { set: i + 1, of: count });
-        let StoredChannels { cache, resolution, composite } = match early.take_if(|(index, _)| *index == i) {
+        let StoredChannels { cache, resolution, tiles, composite } = match early.take_if(|(index, _)| *index == i) {
             Some((_, stored)) => stored,
             None => read_stored_channels(&ctx, &mut report, preview.is_some())?,
         };
@@ -357,7 +357,7 @@ pub fn import(file: &ProjectFile, file_name: &str, options: &ImportOptions, hook
             publish(i, composite);
         }
         ctx.graphs = library.as_ref();
-        let summary = build_set(&ctx, &mut project, &mut imported, &mut report, cache, resolution)?;
+        let summary = build_set(&ctx, &mut project, &mut imported, &mut report, cache, resolution, tiles)?;
         imported.sets.push(summary);
         // the set's cooks out of memory (read back when a composite or the save needs them), so that the sets do not
         // all hold theirs at once; the last set's stay, the project opens with them
@@ -441,20 +441,59 @@ struct SetContext<'a, 'h> {
 /// One channel of a set's stored result: where it is in the file, its size and how many bytes it is short.
 struct StoredChannel<'e> {
     channel: Channel,
-    entry: &'e CacheEntryRef,
+    /// Its entry per UV tile (UDIM number): one, read as UV 0..1, for a classic set.
+    entries: Vec<(u32, &'e CacheEntryRef)>,
     size: (u32, u32),
     missing_bytes: usize,
     prepared: Option<texturecraft_texel::TileImage>,
 }
 
-impl StoredChannel<'_> {
-    /// The channel read from the file, at `resolution` square.
-    fn read(&self, file: &ProjectFile, resolution: u32) -> Option<CacheImage> {
-        read_cache(file, self.entry).ok().map(|img| resized_cache_image(img, resolution))
+/// How a set's texture is laid out: one square of `resolution` texels a side, or a per-tile set's atlas (as the set).
+#[derive(Clone, Copy)]
+enum Layout<'s> {
+    Square(u32),
+    Atlas(&'s TextureSet),
+}
+
+impl Layout<'_> {
+    /// Texels across and down.
+    fn size(self) -> (u32, u32) {
+        match self {
+            Layout::Square(r) => (r, r),
+            Layout::Atlas(set) => set.size(),
+        }
+    }
+
+    /// Texels a side of the texture's square, or of an atlas block.
+    fn block(self) -> u32 {
+        match self {
+            Layout::Square(r) => r,
+            Layout::Atlas(set) => set.block_resolution(),
+        }
     }
 }
 
-fn resized_cache_image(mut image: CacheImage, resolution: u32) -> CacheImage {
+impl StoredChannel<'_> {
+    /// The channel read from the file, laid out as `layout`: at its size, a per-tile set's tiles in their blocks.
+    fn read(&self, file: &ProjectFile, layout: Layout) -> Option<CacheImage> {
+        match layout {
+            Layout::Square(resolution) => read_cache(file, self.entries.first()?.1).ok().map(|img| resized_cache_image(img, resolution)),
+            Layout::Atlas(set) => {
+                let tiles = self.entries.iter().filter_map(|(udim, e)| Some((*udim, read_cache(file, e).ok()?)));
+                uv_tiles::atlas_image(set, tiles)
+            }
+        }
+    }
+}
+
+/// The atlas of a per-tile set (the set's tiles and their own sizes on a set of `resolution`) and which UV tile each of
+/// its stored result's cache folders holds.
+struct SetTiles {
+    layout: TextureSet,
+    folders: Vec<uv_tiles::FolderMatch>,
+}
+
+pub(crate) fn resized_cache_image(mut image: CacheImage, resolution: u32) -> CacheImage {
     if (image.image.width, image.image.height) != (resolution, resolution) {
         image.image = resample(&image.image, resolution);
     }
@@ -494,6 +533,7 @@ fn distinct_graphs(layers: &[Layer]) -> usize {
 struct StoredChannels<'a> {
     cache: Vec<StoredChannel<'a>>,
     resolution: u32,
+    tiles: Option<SetTiles>,
     composite: Option<Composite>,
 }
 
@@ -509,6 +549,21 @@ fn read_stored_channels<'a>(ctx: &SetContext<'a, '_>, report: &mut ImportReport,
     let prepare_reference = !ctx.options.measure;
     let mut cached_resolution = None;
     let mut preview = (preview && ctx.project_set.is_none_or(|set| !set.uses_uv_tiles)).then(|| Composite::new(&[], 256));
+    // a per-tile set: the resolution the document records (a tile's stored result may have its own) and its atlas
+    let per_tile = ctx.project_set.and_then(|set| uv_tiles::set_tiles(set, &uv_tiles::mesh_tiles(ctx.mesh, ctx.source.slot)));
+    if let Some((tiles, own)) = per_tile {
+        let resolution = resolve_resolution(record, None, ctx.options, name, report);
+        let cap = ctx.options.max_resolution.unwrap_or(MAX_RESOLUTION).clamp(MIN_RESOLUTION, MAX_RESOLUTION);
+        let layout = uv_tiles::layout(ctx.source.slot, resolution, recorded_resolution(record), cap, tiles, own);
+        let folders = match ctx.source.cache_set.as_ref().filter(|_| !only) {
+            Some(folder) => read_tiles(ctx, folder, &layout, prepare_reference, &mut cache, report)?,
+            None => Vec::new(),
+        };
+        if ctx.source.cache_set.is_none() && !only {
+            report.add(item("stored result"), Fidelity::Approximated, "no stored result (the original never rendered this set)");
+        }
+        return Ok(StoredChannels { cache, resolution, tiles: Some(SetTiles { layout, folders }), composite: None });
+    }
     match ctx.source.cache_set.as_ref().filter(|_| !only) {
         None if only => {}
         None => report.add(item("stored result"), Fidelity::Approximated, "no stored result (the original never rendered this set)"),
@@ -552,12 +607,48 @@ fn read_stored_channels<'a>(ctx: &SetContext<'a, '_>, report: &mut ImportReport,
                 } else {
                     None
                 };
-                cache.push(StoredChannel { channel, entry: e, size, missing_bytes, prepared });
+                cache.push(StoredChannel { channel, entries: vec![(1001, e)], size, missing_bytes, prepared });
             }
         }
     }
     let resolution = cached_resolution.unwrap_or_else(|| resolve_resolution(record, cache.first().map(|s| s.size), ctx.options, name, report));
-    Ok(StoredChannels { cache, resolution, composite: preview.filter(|image| !image.channels.is_empty()) })
+    Ok(StoredChannels { cache, resolution, tiles: None, composite: preview.filter(|image| !image.channels.is_empty()) })
+}
+
+/// Reads a per-tile set's stored result from its cache `folder`: finds which UV tile each tile folder holds and pushes
+/// each channel's entries (assembled into the atlas when `prepare`) to `cache`; returns the folders' matches.
+fn read_tiles<'a>(
+    ctx: &SetContext<'a, '_>,
+    folder: &str,
+    layout: &TextureSet,
+    prepare: bool,
+    cache: &mut Vec<StoredChannel<'a>>,
+    report: &mut ImportReport,
+) -> Result<Vec<uv_tiles::FolderMatch>, ImportError> {
+    let name = &ctx.source.record.name;
+    let item = |what: &str| format!("texture set \"{name}\" / {what}");
+    let (by_bit, matches) = uv_tiles::tile_entries(ctx.file, ctx.mesh, ctx.source.slot, layout, ctx.cache.iter().filter(|e| e.set == folder).collect());
+    for (bit, entries) in by_bit {
+        ctx.hooks.check()?;
+        let label = channels::project_channel_name(bit);
+        let Some(channel) = channels::channel_for_bit(bit) else {
+            report.add(item(&format!("channel {label}")), Fidelity::Approximated, "no matching channel in TextureCraft; its stored result is not imported");
+            continue;
+        };
+        let mut stored = StoredChannel { channel, entries, size: layout.size(), missing_bytes: 0, prepared: None };
+        match stored.read(ctx.file, Layout::Atlas(layout)) {
+            Some(img) => {
+                stored.missing_bytes = img.missing_bytes;
+                stored.prepared = prepare.then(|| img.image.layer_tiles(channel));
+            }
+            None => {
+                report.add(item(&format!("channel {label}")), Fidelity::Approximated, "unreadable stored result");
+                continue;
+            }
+        }
+        cache.push(stored);
+    }
+    Ok(matches)
 }
 
 fn preview_tiles(image: &Rgba, channel: Channel, default: [f32; 3], side: u32) -> texturecraft_texel::TileImage {
@@ -581,6 +672,9 @@ fn preview_tiles(image: &Rgba, channel: Channel, default: [f32; 3], side: u32) -
     tiles
 }
 
+/// Why a per-tile set's baked maps are missing: the original keeps one per tile, read as UV 0..1 only.
+const TILE_MAPS_LEFT_OUT: &str = "a per-tile set's baked maps are not imported yet (one per UV tile in the original)";
+
 /// Builds one texture set into `project` and `out`.
 fn build_set(
     ctx: &SetContext,
@@ -589,12 +683,40 @@ fn build_set(
     report: &mut ImportReport,
     cache: Vec<StoredChannel>,
     resolution: u32,
+    tiles: Option<SetTiles>,
 ) -> Result<SetSummary, ImportError> {
     let record = &ctx.source.record;
     let name = record.name.clone();
     let item = |what: &str| format!("texture set \"{name}\" / {what}");
     let only = ctx.options.translate_only;
     let mut set = TextureSet::new(name.clone(), ctx.source.slot, resolution);
+    let layout = match &tiles {
+        Some(t) => {
+            set.uv_tiles = t.layout.uv_tiles.clone();
+            set.tile_resolutions = t.layout.tile_resolutions.clone();
+            let missing: Vec<String> = set.uv_tiles.iter().filter(|u| !t.folders.iter().any(|f| f.udim == Some(**u))).map(u32::to_string).collect();
+            let left_out = t.folders.iter().any(|f| f.udim.is_none());
+            let mut note = uv_tiles::atlas_note(&t.layout, &t.folders);
+            if !missing.is_empty() && !cache.is_empty() {
+                note.push_str(&format!("; no stored result found for {}", missing.join(", ")));
+            }
+            let exact = !left_out && (missing.is_empty() || cache.is_empty());
+            report.add(item("UV tiles"), if exact { Fidelity::Exact } else { Fidelity::Approximated }, note);
+            Layout::Atlas(&t.layout)
+        }
+        None => Layout::Square(resolution),
+    };
+    // the mesh as the set's texture lays it out: a per-tile set's UVs in its atlas
+    let atlas_mesh = match layout {
+        Layout::Atlas(l) => l.tile_grid().map(|grid| {
+            let mut m = ctx.mesh.clone();
+            m.map_material_uvs_with(ctx.source.slot, |c, uv| texturecraft_geom::glam::Vec2::from(l.to_atlas(&grid, c.to_array(), uv.to_array())));
+            m
+        }),
+        Layout::Square(_) => None,
+    };
+    let set_mesh = atlas_mesh.as_ref().unwrap_or(ctx.mesh);
+    let size = layout.size();
     let shader_model = ctx.project_set.and_then(|s| s.shader_model);
     let mut declared = SetChannels::default();
     for c in &record.channels {
@@ -642,8 +764,14 @@ fn build_set(
     let ts = project.texture_sets.len();
     // baked mesh maps
     let mut maps = BTreeMap::new();
+    let mut tile_maps_left_out = false;
     for b in baked::sources(ctx.file, &name, &record.baked).into_iter().filter(|_| !only) {
         ctx.hooks.check()?;
+        if tiles.is_some() {
+            report.add(item(&format!("baked map \"{}\"", b.name)), Fidelity::Approximated, TILE_MAPS_LEFT_OUT);
+            tile_maps_left_out = true;
+            continue;
+        }
         let Some(kind) = b.kind else {
             report.add(item(&format!("baked map \"{}\"", b.name)), Fidelity::Approximated, format!("usage {:?} has no counterpart; not imported", b.usage));
             continue;
@@ -660,7 +788,7 @@ fn build_set(
             Err(e) => report.add(item(&format!("baked map \"{}\"", b.name)), Fidelity::Approximated, format!("unreadable: {e}")),
         }
     }
-    let baked = baked::maps(resolution, maps);
+    let baked = baked::maps(size.0, maps);
     // bake settings
     let uid = ctx.project_set.and_then(|s| s.uid);
     let bake = ctx.bake.and_then(|b| b.for_material(uid));
@@ -698,9 +826,8 @@ fn build_set(
             let (progress, at, step) = (ctx.hooks.progress, ctx.at(), Step::ConvertingSet { set: ctx.index.0, of: ctx.index.1 });
             let poll = || progress(at(TRANSLATING.0 + TRANSLATING.1 * share(done.load(Ordering::Relaxed) as f32, expected)), step);
             let mut stack = watching(WATCH_PERIOD, &poll, || layers::import(project_set, &input, project.next_id));
-            if let Some(note) = uv_tiles::per_tile_note(project_set, &uv_tiles::mesh_tiles(ctx.mesh, ctx.source.slot)) {
-                report.add(item("UV tiles"), Fidelity::Approximated, note.clone());
-                stack.verdict.set_settings.and(&Status::approximated(note));
+            if tile_maps_left_out {
+                stack.verdict.set_settings.and(&Status::approximated(TILE_MAPS_LEFT_OUT));
             }
             Some(stack)
         }
@@ -721,7 +848,7 @@ fn build_set(
         && !stack.fills.is_empty()
     {
         ctx.hooks.check()?;
-        lay_polygon_fills(stack, ctx.mesh, ctx.source.slot, resolution, &mut out.pixels)?;
+        lay_polygon_fills(stack, set_mesh, ctx.source.slot, size, &mut out.pixels)?;
     }
     if let Some(stack) = stack.as_mut() {
         // particle speeds in the stored mesh's units first: the records keep what the replay reads
@@ -739,9 +866,13 @@ fn build_set(
         // the brush graphs (a share of the step by the graphs rendered), then the strokes (by the strokes laid)
         let (base, expected) = (out.graphs.cook_progress(), crate::replay::source::text_keys(&stack.jobs).len() as f32);
         let poll = || progress(at(REPLAYING.0 + BRUSH_GRAPHS * REPLAYING.1 * share(out.graphs.cook_progress() - base, expected)), step);
-        watching(WATCH_PERIOD, &poll, || render_brush_sources(stack, ctx.graphs, &out.graphs, &baked, ctx.images, resolution));
+        watching(WATCH_PERIOD, &poll, || render_brush_sources(stack, ctx.graphs, &out.graphs, &baked, ctx.images, layout.block()));
         ctx.hooks.check()?;
-        let scene = ReplayScene { mesh: ctx.mesh, material: ctx.source.slot, resolution };
+        let atlas = match layout {
+            Layout::Atlas(l) => Some(l),
+            Layout::Square(_) => None,
+        };
+        let scene = ReplayScene { mesh: set_mesh, material: ctx.source.slot, size, tiles: atlas };
         let (base, strokes) = (replayer.strokes_done(), stack.jobs.iter().map(ReplayJob::strokes).sum::<usize>() as f32);
         let from = REPLAYING.0 + BRUSH_GRAPHS * REPLAYING.1;
         let poll = || {
@@ -757,7 +888,7 @@ fn build_set(
     if let Some(stack) = stack.as_mut().filter(|_| !only)
         && !stack.fills.is_empty()
     {
-        lay_fills_over_strokes(stack, ctx.mesh, ctx.source.slot, resolution, &mut out.pixels)?;
+        lay_fills_over_strokes(stack, set_mesh, ctx.source.slot, size, &mut out.pixels)?;
     }
     if let Some(stack) = &stack {
         insert_stack(project, ts, stack, report);
@@ -805,7 +936,7 @@ fn build_set(
         let (progress, at, step) = (ctx.hooks.progress, ctx.at(), Step::CookingGraphs { set, of });
         progress(at(COOKING.0), step);
         let store: ImageStore = ctx.images.store();
-        let scene = SetScene { project, ts, mesh: ctx.mesh, pixels: &out.pixels, baked: &baked, images: &store, graphs: &out.graphs };
+        let scene = SetScene { project, ts, mesh: set_mesh, pixels: &out.pixels, baked: &baked, images: &store, graphs: &out.graphs };
         let mut channels = cache_channels.clone();
         if cooking {
             channels.extend(project.texture_set(ts).map(|s| s.channel_list()).unwrap_or_default().into_iter().filter(|c| !cache_channels.contains(c)));
@@ -821,7 +952,7 @@ fn build_set(
             let formats = project.texture_set(ts).map(|s| s.channels.clone()).unwrap_or_default();
             for stored in &cache {
                 let c = &stored.channel;
-                let Some(img) = stored.read(ctx.file, resolution) else { continue };
+                let Some(img) = stored.read(ctx.file, layout) else { continue };
                 scores.push((*c, safety_net::score(&composite, &gbuf, *c, &img, uncovered_default(*c, shader_model))));
                 if ctx.options.original_correction {
                     let format = formats.iter().find(|(f, _)| f == c).map_or_else(|| texturecraft_core::ChannelFormat::default_for(*c), |(_, f)| *f);
@@ -877,7 +1008,7 @@ fn build_set(
         let layer = original_result_layer(id, &cache_channels, shown);
         for mut stored in cache {
             let c = &stored.channel;
-            let tiles = stored.prepared.take().or_else(|| kept.remove(c)).or_else(|| stored.read(ctx.file, resolution).map(|img| img.image.layer_tiles(*c)));
+            let tiles = stored.prepared.take().or_else(|| kept.remove(c)).or_else(|| stored.read(ctx.file, layout).map(|img| img.image.layer_tiles(*c)));
             let Some(tiles) = tiles else { continue };
             out.pixels.layers.insert((id, *c), tiles);
             let missing = stored.missing_bytes;
@@ -935,10 +1066,10 @@ fn add_correction(
     report.add(item(correction::CORRECTION_NAME), Fidelity::Baked, text);
 }
 
-/// Lays the stack's polygon fills into their paint effects' pixels, over the set's UV G-buffer at `resolution`.
-/// Fills laid over replayed strokes wait for them (see [`lay_fills_over_strokes`]).
-fn lay_polygon_fills(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, resolution: u32, pixels: &mut PixelStore) -> Result<(), ImportError> {
-    let gbuf = UvGBuffer::try_new(mesh, slot, resolution, resolution).map_err(|error| ImportError::Invalid(error.to_string()))?;
+/// Lays the stack's polygon fills into their paint effects' pixels, over the set's UV G-buffer at `size` (`mesh` with
+/// the set's texture coordinates). Fills laid over replayed strokes wait for them (see [`lay_fills_over_strokes`]).
+fn lay_polygon_fills(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, size: (u32, u32), pixels: &mut PixelStore) -> Result<(), ImportError> {
+    let gbuf = UvGBuffer::try_new(mesh, slot, size.0, size.1).map_err(|error| ImportError::Invalid(error.to_string()))?;
     let (over, now): (Vec<FillJob>, Vec<FillJob>) = std::mem::take(&mut stack.fills).into_iter().partition(|j| j.over_strokes);
     stack.fills = over;
     for job in now {
@@ -955,8 +1086,8 @@ fn lay_polygon_fills(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, resolu
 
 /// Lays the polygon fills that sit above replayed strokes in a mask group over the strokes' pixels: a picked texel takes
 /// the fill's value at full coverage, as a fill above strokes in one group paints over them.
-fn lay_fills_over_strokes(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, resolution: u32, pixels: &mut PixelStore) -> Result<(), ImportError> {
-    let gbuf = UvGBuffer::try_new(mesh, slot, resolution, resolution).map_err(|error| ImportError::Invalid(error.to_string()))?;
+fn lay_fills_over_strokes(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, size: (u32, u32), pixels: &mut PixelStore) -> Result<(), ImportError> {
+    let gbuf = UvGBuffer::try_new(mesh, slot, size.0, size.1).map_err(|error| ImportError::Invalid(error.to_string()))?;
     for job in std::mem::take(&mut stack.fills) {
         let Some(top) = job.paint(&gbuf) else { continue };
         let below = match job.channel {
@@ -1217,7 +1348,7 @@ fn provides_base(project: &Project, ts: usize, channels: &SetChannels) -> bool {
 /// The stored result's size; else the document's; else the fallback; a power of two within TextureCraft's limits and the
 /// options' cap.
 fn resolve_resolution(record: &MaterialRecord, cached: Option<(u32, u32)>, options: &ImportOptions, name: &str, report: &mut ImportReport) -> u32 {
-    let recorded = record.resolution_log2.filter(|r| r.iter().all(|v| (0..=14).contains(v))).map(|[w, h]| (1u32 << w).max(1u32 << h));
+    let recorded = recorded_resolution(record);
     let cached = cached.map(|(w, h)| w.max(h));
     let mut r = cached.or(recorded).unwrap_or(FALLBACK_RESOLUTION);
     let mut notes = Vec::new();
@@ -1246,6 +1377,11 @@ fn resolve_resolution(record: &MaterialRecord, cached: Option<(u32, u32)>, optio
         format!("resolution {r}{}", if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) }),
     );
     r
+}
+
+/// The resolution the document records for a set (the longer side), if it is a sane one.
+pub(crate) fn recorded_resolution(record: &MaterialRecord) -> Option<u32> {
+    record.resolution_log2.filter(|r| r.iter().all(|v| (0..=14).contains(v))).map(|[w, h]| (1u32 << w).max(1u32 << h))
 }
 
 /// `image` at `size` square: box-averaged when smaller (coverage-weighted), nearest when larger.
@@ -1307,7 +1443,7 @@ mod tests {
         let run = FillRun { color: [0.0; 3], triangles: [0u32].into_iter().collect() };
         let job = FillJob { effect, channel: None, runs: vec![run], label: String::new(), over_strokes: true };
         let mut stack = ImportedStack { fills: vec![job], ..ImportedStack::default() };
-        lay_fills_over_strokes(&mut stack, &mesh, 0, 16, &mut pixels).unwrap();
+        lay_fills_over_strokes(&mut stack, &mesh, 0, (16, 16), &mut pixels).unwrap();
         let img = pixels.masks.get(&effect).unwrap();
         // picked: the fill's value; elsewhere the strokes stay
         assert_eq!(img.get(14, 14)[..2], [0, u16::MAX]);

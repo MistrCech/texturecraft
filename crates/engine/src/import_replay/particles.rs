@@ -95,19 +95,18 @@ fn places(set: &SetMesh, brush: &ReplayBrush, stroke: &ReplayStroke) -> (Vec<Sur
             (points, path, view.is_finite().then_some(view))
         }
         StrokeSpace::Uv => {
-            let res = set.resolution as f32;
             for p in &stroke.points {
-                let t = Vec2::from_array(p.position) * res;
+                let t = set.uv_texel(Vec2::from_array(p.position));
                 if t.x >= 0.0
                     && t.y >= 0.0
-                    && t.x < res
-                    && t.y < res
-                    && let Some(s) = set.gbuf.surface(&set.mesh, t.y as usize * set.resolution as usize + t.x as usize)
+                    && t.x < set.width as f32
+                    && t.y < set.height as f32
+                    && let Some(s) = set.gbuf.surface(&set.mesh, set.index(t.x as u32, t.y as u32))
                 {
                     points.push(SurfacePoint { at: s.pos, normal: s.nrm });
                 }
             }
-            let world_per_uv = set.world_per_texel * res;
+            let world_per_uv = set.world_per_texel * set.width as f32;
             path.extend(uv_dabs(set, &brush, &tip, &plain).iter().filter_map(|d| d.on_mesh(&set.mesh, &set.gbuf, world_per_uv)).map(|d| on(&d)));
             (points, path, None)
         }
@@ -117,7 +116,7 @@ fn places(set: &SetMesh, brush: &ReplayBrush, stroke: &ReplayStroke) -> (Vec<Sur
 /// Lays the dabs of `stroke`'s particles into `canvas`.
 pub(super) fn lay(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, particles: &ReplayParticles, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) {
     let (points, path, view) = places(set, brush, stroke);
-    let samples = (set.resolution as f32 / EDGE_RESOLUTION).max(1.0);
+    let samples = (set.texels_per_uv() / EDGE_RESOLUTION).max(1.0);
     let surface = ParticleSurface { mesh: &set.mesh, bvh: &set.bvh, texel: set.world_per_texel, gap: EDGE_SAMPLES * samples * set.world_per_texel };
     let particle_stroke = ParticleStroke { points: &points, path: &path, path_step: PATH_STEP, seed: stroke.seed, view };
     let dab = ParticleDab { radius: brush.radius, flow: brush.flow, flow_jitter: brush.flow_jitter, hardness: tip.hardness };
@@ -249,7 +248,7 @@ mod tests {
     fn covered(step: ReplayStep) -> (usize, f32, f32) {
         let mesh = wall();
         let job = ReplayJob { target: ReplayTarget::Mask(LayerId(7)), label: "test".into(), steps: vec![step] };
-        let out = BrushReplayer.replay(&ReplayScene { mesh: &mesh, material: 0, resolution: RES }, &[job]);
+        let out = BrushReplayer.replay(&ReplayScene::square(&mesh, 0, RES), &[job]);
         let Some(Ok(ReplayedPixels::Mask(img))) = out.first() else { panic!("a mask: {out:?}") };
         let (mut n, mut row, mut column) = (0, 0.0, 0.0);
         for y in 0..RES {

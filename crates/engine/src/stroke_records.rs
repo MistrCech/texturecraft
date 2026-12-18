@@ -27,10 +27,11 @@ impl Session {
         let env = texturecraft_compose::graphs::RenderEnv {
             baked: self.doc.baked.get(&ts).unwrap_or(&empty),
             images: &self.images,
-            side: texturecraft_compose::graphs::RenderEnv::side_for((set.resolution, set.resolution)),
+            side: texturecraft_compose::graphs::RenderEnv::side_for(set.block_size()),
         };
         source::render(&mut jobs, &self.doc.graphs, &env);
-        let scene = ReplayScene { mesh: &self.mesh, material: set.material, resolution: set.resolution };
+        // the session's mesh has a UV-tiled set's UVs in its atlas
+        let scene = ReplayScene { mesh: &self.mesh, material: set.material, size: set.size(), tiles: set.tile_grid().map(|_| set) };
         BrushReplayer.replay(&scene, &jobs).into_iter().next().unwrap_or_else(|| Err("the replayer gave no result".into())).map_err(EngineError::Other)
     }
 }
@@ -182,7 +183,7 @@ mod tests {
                 ],
             },
         ];
-        let scene = ReplayScene { mesh: &mesh, material: 0, resolution: RES };
+        let scene = ReplayScene::square(&mesh, 0, RES);
         let mut pixels = texturecraft_compose::PixelStore::default();
         for (job, out) in jobs.iter().zip(BrushReplayer.replay(&scene, &jobs)) {
             match out.unwrap() {

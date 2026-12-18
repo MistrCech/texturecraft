@@ -24,7 +24,7 @@ pub mod tip;
 
 use std::sync::Arc;
 
-use texturecraft_core::{Channel, LayerId};
+use texturecraft_core::{Channel, LayerId, TextureSet};
 use texturecraft_geom::Mesh;
 use texturecraft_texel::TileImage;
 
@@ -320,11 +320,22 @@ impl ReplayJob {
 }
 
 /// What a replayer paints on: the imported mesh (in the file's normalised space, where the stroke cameras look at
-/// it), the texture set's material slot and resolution.
+/// it), the texture set's material slot and its texels across and down.
 pub struct ReplayScene<'a> {
+    /// The mesh; a UV-tiled set's material has its UVs in the set's atlas (as the engine composites it).
     pub mesh: &'a Mesh,
     pub material: usize,
-    pub resolution: u32,
+    pub size: (u32, u32),
+    /// A UV-tiled set: its tiles, to lay places the file records in UV space (2D-view strokes, sources read texel for
+    /// texel) in their tile's block of the atlas. `None` for a set over UV 0..1.
+    pub tiles: Option<&'a TextureSet>,
+}
+
+impl<'a> ReplayScene<'a> {
+    /// A set over UV 0..1, `resolution` texels square.
+    pub fn square(mesh: &'a Mesh, material: usize, resolution: u32) -> ReplayScene<'a> {
+        ReplayScene { mesh, material, size: (resolution, resolution), tiles: None }
+    }
 }
 
 /// The pixels a job painted, in the stores' layouts: per channel value and coverage (a paint layer's tiles), or a

@@ -8,8 +8,8 @@
 
 use std::collections::BTreeSet;
 
-use texturecraft_core::Channel;
-use texturecraft_import_reader::decode::assbin::AssbinScene;
+use texturecraft_core::{Channel, MAX_RESOLUTION, MIN_RESOLUTION};
+use texturecraft_import_reader::decode::assbin::{AssbinGeometry, AssbinScene};
 use texturecraft_import_reader::project::{ProjectFile, paths};
 use texturecraft_texel::linear_to_srgb;
 
@@ -17,6 +17,7 @@ use crate::ImportError;
 use crate::channels::{self, uncovered_default};
 use crate::resources::{CacheImage, read_cache};
 use crate::sets::SetBinding;
+use crate::uv_tiles;
 
 /// One channel's stored result.
 pub struct StoredChannel {
@@ -68,7 +69,8 @@ pub fn read_path(path: &std::path::Path) -> Result<StoredResults, ImportError> {
 /// Reads the stored results of `file`, set by set as the import binds them.
 pub fn read(file: &ProjectFile) -> Result<StoredResults, ImportError> {
     let scene = file.read(paths::SCENE)?;
-    let materials = AssbinScene::parse(&scene).map_err(|source| ImportError::Decode { part: "mesh", source })?.materials;
+    let decode = |source| ImportError::Decode { part: "mesh", source };
+    let materials = AssbinScene::parse(&scene).map_err(decode)?.materials;
     let records = file.document_materials().unwrap_or_default();
     let entries = file.cache_entries();
     let cache_sets: BTreeSet<String> = entries.iter().map(|e| e.set.clone()).collect();
@@ -76,6 +78,8 @@ pub fn read(file: &ProjectFile) -> Result<StoredResults, ImportError> {
     // the stack's shader model decides one default (base colour); without the layer document the older one applies
     let model = file.model().ok().map(|(document, _)| document);
     let mut out = StoredResults { sets: Vec::new(), notes: Vec::new() };
+    // the mesh, with its slots merged as the import merges them, once a per-tile set needs it
+    let mut mesh: Option<texturecraft_geom::Mesh> = None;
     for source in &binding.sets {
         let name = source.record.name.clone();
         let Some(folder) = &source.cache_set else {
@@ -84,6 +88,40 @@ pub fn read(file: &ProjectFile) -> Result<StoredResults, ImportError> {
         };
         let shader_model = source.record.scene_uid.filter(|_| source.in_document).and_then(|uid| model.as_ref()?.texture_set(uid)).and_then(|s| s.shader_model);
         let mut set = StoredSet { name, channels: Vec::new(), notes: Vec::new() };
+        let project_set = source.record.scene_uid.filter(|_| source.in_document).and_then(|uid| model.as_ref()?.texture_set(uid));
+        if let Some(per_tile) = project_set.filter(|s| s.uses_uv_tiles) {
+            if mesh.is_none() {
+                let geometry = AssbinGeometry::parse(&scene).map_err(decode)?;
+                let mut m = crate::mesh::mesh_of(&geometry).map_err(ImportError::Invalid)?;
+                for s in &binding.sets {
+                    crate::mesh::merge_slots(&mut m, s.slot, &s.merged_slots);
+                }
+                mesh = Some(m);
+            }
+            let m = mesh.as_ref().ok_or_else(|| ImportError::Invalid("no mesh".into()))?;
+            if let Some((tiles, own)) = uv_tiles::set_tiles(per_tile, &uv_tiles::mesh_tiles(m, source.slot)) {
+                // at the size the import gives it without a cap
+                let recorded = crate::import::recorded_resolution(&source.record);
+                let resolution = recorded.unwrap_or(crate::import::FALLBACK_RESOLUTION).next_power_of_two().clamp(MIN_RESOLUTION, MAX_RESOLUTION);
+                let layout = uv_tiles::layout(source.slot, resolution, recorded, MAX_RESOLUTION, tiles, own);
+                let (by_bit, folders) = uv_tiles::tile_entries(file, m, source.slot, &layout, entries.iter().filter(|e| &e.set == folder).collect());
+                set.notes.push(uv_tiles::atlas_note(&layout, &folders));
+                for (bit, tiles) in by_bit {
+                    let label = channels::project_channel_name(bit);
+                    let Some(channel) = channels::channel_for_bit(bit) else {
+                        set.notes.push(format!("channel {label}: no matching channel in TextureCraft; not compared"));
+                        continue;
+                    };
+                    let read = tiles.iter().filter_map(|(udim, e)| Some((*udim, read_cache(file, e).ok()?)));
+                    match uv_tiles::atlas_image(&layout, read) {
+                        Some(image) => set.channels.push(StoredChannel { channel, label, image, default: uncovered_default(channel, shader_model) }),
+                        None => set.notes.push(format!("channel {label}: unreadable stored result; not compared")),
+                    }
+                }
+                out.sets.push(set);
+                continue;
+            }
+        }
         let (mut mine, other_tiles) = crate::uv_tiles::one_tile(entries.iter().filter(|e| &e.set == folder).collect());
         if other_tiles > 0 {
             set.notes.push(crate::uv_tiles::other_tiles_note(other_tiles));
