@@ -228,7 +228,10 @@ mod tests {
         let mut session = Session::from_imported(imported).unwrap();
         assert!(session.replay_stroke_record(LayerId(9999)).is_err());
         let bytes = std::sync::Arc::new(vec![1, 2, 3]);
-        session.doc.strokes.insert(paint, StoredStrokes::Unreadable(texturecraft_core::strokes::UnreadableStrokes { bytes, reason: "damaged".into() }));
+        session.doc.strokes.insert(
+            paint,
+            StoredStrokes::Unreadable(texturecraft_core::strokes::UnreadableStrokes { bytes, reason: "damaged".into(), images: Default::default() }),
+        );
         let Err(e) = session.replay_stroke_record(paint) else { panic!("an error") };
         assert!(e.to_string().contains("damaged"), "{e}");
     }

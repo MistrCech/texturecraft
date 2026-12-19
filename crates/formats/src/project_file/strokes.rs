@@ -64,6 +64,8 @@ pub struct ImageTable {
     pub by_key: BTreeMap<String, Arc<[f32]>>,
     /// Keys of images already met, by where their values sit (records laying one tip share its values).
     seen: HashMap<(usize, usize), String>,
+    /// Unreadable records from the same archive share their fallback table.
+    retained: std::collections::HashSet<usize>,
 }
 
 impl ImageTable {
@@ -147,7 +149,14 @@ pub fn encode_inline(record: &StrokeRecord) -> Result<Vec<u8>, String> {
 pub fn entry_bytes(stored: &StoredStrokes, table: &mut ImageTable) -> Result<Arc<Vec<u8>>, String> {
     match stored {
         StoredStrokes::Record(r) => encode(r, table).map(Arc::new),
-        StoredStrokes::Unreadable(u) => Ok(Arc::clone(&u.bytes)),
+        StoredStrokes::Unreadable(u) => {
+            if table.retained.insert(Arc::as_ptr(&u.images).addr()) {
+                for image in u.images.values() {
+                    table.add(image);
+                }
+            }
+            Ok(Arc::clone(&u.bytes))
+        }
     }
 }
 
@@ -198,6 +207,6 @@ fn take_record(body: &[u8]) -> Result<StrokeRecord, String> {
 pub fn read(bytes: Vec<u8>, images: &mut HashMap<String, Arc<[f32]>>) -> StoredStrokes {
     match decode(&bytes, images) {
         Ok(record) => record.into(),
-        Err(reason) => StoredStrokes::Unreadable(UnreadableStrokes { bytes: Arc::new(bytes), reason }),
+        Err(reason) => StoredStrokes::Unreadable(UnreadableStrokes { bytes: Arc::new(bytes), reason, images: Default::default() }),
     }
 }

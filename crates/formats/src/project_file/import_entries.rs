@@ -36,6 +36,12 @@ impl ImportEntries {
         }
 
         if unreadable_strokes > 0 {
+            let images = Arc::new(self.stroke_images);
+            for stored in project.strokes.values_mut() {
+                if let StoredStrokes::Unreadable(record) = stored {
+                    record.images = Arc::clone(&images);
+                }
+            }
             project
                 .warnings
                 .push(format!("Note: {unreadable_strokes} stroke record(s) could not be read; the pixels are unchanged and the records are kept as they are."));

@@ -1576,6 +1576,23 @@ fn unreadable_stroke_records_are_kept_as_their_bytes() {
 }
 
 #[test]
+fn unreadable_stroke_records_keep_their_external_images() {
+    let name = strokes::entry_name(sample().paint);
+    let mut images = strokes::ImageTable::default();
+    let mut record = strokes::encode(&sample_record(7), &mut images).unwrap();
+    record.push(0);
+    let mut entries: Vec<_> = images.by_key.iter().map(|(key, data)| (strokes::image_entry_name(key), strokes::encode_image(data))).collect();
+    entries.push((name, record));
+    let bytes = zip_with(&entries.iter().map(|(name, data)| (name.as_str(), data.clone())).collect::<Vec<_>>());
+    let saved = save_project_bytes(&load_project_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(stroke_image_entries(&saved), stroke_image_entries(&bytes));
+    let reopened = load_project_bytes(&saved).unwrap();
+    let StoredStrokes::Unreadable(raw) = &reopened.strokes[&sample().paint] else { panic!("a record with trailing data must stay opaque") };
+    let mut restored = (*raw.images).clone();
+    assert_eq!(strokes::decode(&raw.bytes[..raw.bytes.len() - 1], &mut restored).unwrap(), sample_record(7));
+}
+
+#[test]
 fn damaged_stroke_records_never_panic() {
     let mut table = strokes::ImageTable::default();
     let good = strokes::encode(&sample_record(1), &mut table).unwrap();
