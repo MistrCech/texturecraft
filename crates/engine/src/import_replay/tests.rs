@@ -6,6 +6,7 @@ use texturecraft_core::LayerId;
 use texturecraft_geom::glam::Mat4;
 use texturecraft_geom::primitives;
 use texturecraft_import::replay::{PathPiece, ReplayPath, ReplayRibbon, RibbonTiling as Tiling, StrokePoint, StrokeSpace};
+use texturecraft_paint::{SurfaceHit, pick};
 use texturecraft_texel::from_u16;
 
 use super::*;
@@ -1048,4 +1049,51 @@ fn an_orthographic_view_paints_surfaces_behind_its_recorded_eye() {
     assert!(mask_at(&out[0], c, c).1 > 0.95, "painted through the orthographic view: {:?}", mask_at(&out[0], c, c));
     // ±0.3 of a view 1.2 high is ±0.18 on the 2 wide wall: 0.18 of a half texture either side
     assert!(mask_at(&out[0], c + 8, c).1 > 0.95 && mask_at(&out[0], c + 20, c).1 == 0.0);
+}
+
+/// Two pieces of a wall at z = 0 facing +z, meeting along x = 0 with a crack `gap` wide, and a wall at z = −1 behind
+/// them: one set.
+fn cracked_wall(gap: f32) -> Mesh {
+    let (mut positions, mut uvs, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+    let h = gap * 0.5;
+    for (x0, x1, z) in [(-1.0, -h, 0.0), (h, 1.0, 0.0), (-1.0, 1.0, -1.0)] {
+        let base = positions.len() as u32;
+        for (x, y) in [(x0, -1.0), (x1, -1.0), (x1, 1.0), (x0, 1.0)] {
+            positions.push(Vec3::new(x, y, z));
+            uvs.push(Vec2::new((x + 1.0) * 0.5, (y + 1.0) * 0.25 + if z < 0.0 { 0.5 } else { 0.0 }));
+        }
+        indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+    }
+    Mesh::from_parts(positions, None, uvs, indices, "wall").unwrap()
+}
+
+/// The pen's pick through the middle of the view of `camera(Vec3::Y)` on `set`, and through the set unsealed.
+fn picks_at_centre(set: &SetMesh) -> (SurfaceHit, SurfaceHit) {
+    let StrokeSpace::Mesh { view, projection } = camera(Vec3::Y) else { panic!("a camera is a 3D view") };
+    let view = ViewCamera::new(&view, &projection, set.center, set.radius).unwrap();
+    let at = view.screen([0.0, 0.0]);
+    let unsealed = PickCtx { mesh: &set.mesh, bvh: &set.bvh, camera: &view.orbit, viewport: view.viewport };
+    (pick(&set.pick_ctx(&view), at).unwrap(), pick(&unsealed, at).unwrap())
+}
+
+#[test]
+fn the_pen_picks_across_a_seam_not_through_its_crack() {
+    let mesh = cracked_wall(1e-4);
+    let set = SetMesh::new(&ReplayScene::square(&mesh, 0, RES)).unwrap();
+    assert!(set.pick.is_some());
+    let (hit, unsealed) = picks_at_centre(&set);
+    assert!((unsealed.pos.z + 1.0).abs() < 1e-4, "the ray passes the crack of the pieces as they are: {unsealed:?}");
+    assert!(hit.pos.z.abs() < 1e-4, "{hit:?}");
+}
+
+#[test]
+fn an_opening_wider_than_a_seam_stays_open() {
+    let mesh = cracked_wall(0.01);
+    let set = SetMesh::new(&ReplayScene::square(&mesh, 0, RES)).unwrap();
+    assert!(set.pick.is_none());
+    let (hit, _) = picks_at_centre(&set);
+    assert!((hit.pos.z + 1.0).abs() < 1e-4, "{hit:?}");
+    // a mesh of one piece has nothing to seal
+    let wall = wall();
+    assert!(SetMesh::new(&ReplayScene::square(&wall, 0, RES)).unwrap().pick.is_none());
 }

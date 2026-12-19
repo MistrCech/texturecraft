@@ -152,10 +152,84 @@ fn replay_jobs(
         .collect()
 }
 
+/// How near each other, as a share of the scene's radius, two pieces' open edges' corners lie for the pen to pick the
+/// pieces as one surface (measured on Mayu Tora: the lips' pieces meet along seams whose corners lie up to 5e-5 of the
+/// radius apart, the next open corners 3e-4 and more; through a seam's crack, a pixel wide on a view close to the
+/// face, the pen reached the inside of the mouth, where the reference has no paint).
+const SEAM_SHARE: f32 = 1e-4;
+
+/// `mesh` with the corners of its open edges that lie within `reach` of each other moved onto one of them: its pieces
+/// closed along their seams. `None` when no corner moves.
+fn sealed(mesh: &Mesh, reach: f32) -> Option<Mesh> {
+    if reach.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return None;
+    }
+    // a corner's place: the corners of a vertex split along a UV seam are one
+    let mut places: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut at = Vec::new();
+    let place: Vec<u32> = mesh
+        .positions
+        .iter()
+        .map(|p| {
+            *places.entry(p.to_array().map(f32::to_bits)).or_insert_with(|| {
+                at.push(*p);
+                (at.len() - 1) as u32
+            })
+        })
+        .collect();
+    let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
+    for t in mesh.indices.as_chunks::<3>().0 {
+        let [Some(a), Some(b), Some(c)] = t.map(|i| place.get(i as usize).copied()) else { continue };
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            *edges.entry((p.min(q), p.max(q))).or_default() += 1;
+        }
+    }
+    let mut open: Vec<u32> = edges.iter().filter(|&(_, &n)| n == 1).flat_map(|(&(a, b), _)| [a, b]).collect();
+    open.sort_unstable();
+    open.dedup();
+    let cell = |p: Vec3| (p / reach).floor().as_ivec3().to_array();
+    let mut grid: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
+    for &v in &open {
+        grid.entry(cell(at[v as usize])).or_default().push(v);
+    }
+    // each place joins the lowest of the places within reach, through any chain of them
+    let mut parent: Vec<u32> = (0..at.len() as u32).collect();
+    fn root(parent: &mut [u32], mut v: u32) -> u32 {
+        while parent[v as usize] != v {
+            parent[v as usize] = parent[parent[v as usize] as usize];
+            v = parent[v as usize];
+        }
+        v
+    }
+    for &v in &open {
+        let p = at[v as usize];
+        let [x, y, z] = cell(p);
+        for near in (-1..=1).flat_map(|dx| (-1..=1).flat_map(move |dy| (-1..=1).map(move |dz| [x + dx, y + dy, z + dz]))) {
+            for &w in grid.get(&near).map_or(&[][..], Vec::as_slice) {
+                if w > v && at[w as usize].distance(p) <= reach {
+                    let (a, b) = (root(&mut parent, v), root(&mut parent, w));
+                    parent[a.max(b) as usize] = a.min(b);
+                }
+            }
+        }
+    }
+    let mut out = mesh.clone();
+    let mut moved = false;
+    for (p, &v) in out.positions.iter_mut().zip(&place) {
+        let to = at[root(&mut parent, v) as usize];
+        moved |= *p != to;
+        *p = to;
+    }
+    moved.then_some(out)
+}
+
 /// The texture set's own triangles with what painting them needs.
 struct SetMesh {
     mesh: Mesh,
     bvh: Bvh,
+    /// The mesh the pen picks on and its hierarchy, when it differs from `mesh`: `mesh` sealed along its seams
+    /// ([`sealed`]).
+    pick: Option<(Mesh, Bvh)>,
     gbuf: UvGBuffer,
     material: usize,
     width: u32,
@@ -199,18 +273,30 @@ impl SetMesh {
         let texels = f64::from(width) * f64::from(height);
         let world_per_texel = if uv > 0.0 && world > 0.0 { (world / (uv * texels)).sqrt() as f32 } else { 1.0 / width as f32 };
         let (lo, hi) = source.bounds();
+        let radius = ((hi - lo).length() * 0.5).max(1e-3);
+        let pick = sealed(&mesh, SEAM_SHARE * radius).map(|m| {
+            let bvh = Bvh::new(&m);
+            (m, bvh)
+        });
         Some(SetMesh {
             gbuf,
             bvh,
+            pick,
             material: scene.material,
             width,
             height,
             atlas: scene.tiles.and_then(|set| Some((set.tile_grid()?, set.clone()))),
             world_per_texel: world_per_texel.max(1e-9),
             center: (lo + hi) * 0.5,
-            radius: ((hi - lo).length() * 0.5).max(1e-3),
+            radius,
             mesh,
         })
+    }
+
+    /// What the pen picks on through `camera`: the set sealed along its seams.
+    fn pick_ctx<'a>(&'a self, camera: &'a ViewCamera) -> PickCtx<'a> {
+        let (mesh, bvh) = self.pick.as_ref().map_or((&self.mesh, &self.bvh), |(m, b)| (m, b));
+        PickCtx { mesh, bvh, camera: &camera.orbit, viewport: camera.viewport }
     }
 
     fn size(&self) -> (u32, u32) {
@@ -949,7 +1035,7 @@ fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStrok
     settings.alpha = tip.alpha;
     // a size on the view: a share of the view's height where the dab lies, which grows with its distance from the eye
     // in a perspective view
-    let ctx = PickCtx { mesh: &set.mesh, bvh: &set.bvh, camera: &camera.orbit, viewport: camera.viewport };
+    let ctx = set.pick_ctx(camera);
     let radius = match brush.size_space {
         SizeSpace::Viewport => {
             settings.screen_space = !camera.orbit.ortho;

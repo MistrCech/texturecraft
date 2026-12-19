@@ -6,7 +6,7 @@
 use texturecraft_geom::glam::{Vec2, Vec3};
 use texturecraft_import::replay::{ReplayBrush, ReplayParticles, ReplayStroke, ReplayTip, SizeSpace, StrokeSpace};
 use texturecraft_paint::particles::{ParticleDab, ParticleStroke, ParticleSurface, Physics, SurfacePoint, simulate};
-use texturecraft_paint::{Facing, PickCtx, RasterCtx, Stamp, StrokeCanvas, pick, rasterize};
+use texturecraft_paint::{Facing, RasterCtx, Stamp, StrokeCanvas, pick, rasterize};
 
 use super::{SetMesh, Tip, ViewCamera, mesh_dabs, raster_ctx, uv_dabs};
 
@@ -88,7 +88,7 @@ fn places(set: &SetMesh, brush: &ReplayBrush, stroke: &ReplayStroke) -> (Vec<Sur
     match &stroke.space {
         StrokeSpace::Mesh { view, projection } => {
             let Some(camera) = ViewCamera::new(view, projection, set.center, set.radius) else { return (points, path, None) };
-            let ctx = PickCtx { mesh: &set.mesh, bvh: &set.bvh, camera: &camera.orbit, viewport: camera.viewport };
+            let ctx = set.pick_ctx(&camera);
             points.extend(stroke.points.iter().filter_map(|p| pick(&ctx, camera.screen(p.position))).map(|h| SurfacePoint { at: h.pos, normal: h.nrm }));
             mesh_dabs(set, &brush, &tip, &plain, &camera, false, |dabs| path.extend(dabs.iter().map(on)));
             // the view looks down its −z
