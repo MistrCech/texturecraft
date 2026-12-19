@@ -2,8 +2,9 @@
 //!
 //! - The newer round shape (`shape_v2`) is TextureCraft's round alpha: full inside the hardness, a smoothstep to the rim
 //!   (measured).
-//! - The older round shape (`shape`): a smoothstep from 1 at 0.2 of the radius to 0 at the rim, divided by
-//!   `1 − hardness` and cut at 1 (measured); drawn as an image.
+//! - The older round shape (`shape`): rendered from its own graph like any other ([`graph_tip`]): its versions differ at
+//!   full hardness. Without the project's graphs it is drawn as a smoothstep from 1 at 0.2 of the radius to 0 at the
+//!   rim, divided by `1 − hardness` and cut at 1 (measured; the versions agree below full hardness).
 //! - A bitmap alpha: its red × alpha, as an image. A uniform alpha: a full square of its value.
 //! - Any other alpha is a compiled graph: [`graph_tip`] renders its grey output with its tweaks and the sources feeding
 //!   its image inputs at [`TIP_SIDE`] from the project's decompiled graphs; without them it is a `brush-alpha:<graph>`
@@ -67,7 +68,9 @@ pub fn tip(alpha: &[ProjectSource], images: &ProjectImages, graphs: Option<&Grap
             let q = p.procedural.as_ref().ok_or_else(|| refused("alpha-without-procedural", "brush alpha without a graph"))?;
             match (q.name(), round_hardness(&q.tweaks)) {
                 (ROUND_SHAPE, Some(h)) => Ok((ReplayTip::Round { hardness: h }, None)),
-                (OLD_ROUND_SHAPE, Some(h)) => Ok((old_round(h), None)),
+                // its own graph where the project's graphs are at hand: the versions differ at full hardness (one
+                // caps it at 0.995, its edge then soft over the outer 3 % of the radius; measured on its graph)
+                (OLD_ROUND_SHAPE, Some(h)) => Ok((graph_tip(q, images, graphs).unwrap_or_else(|_| old_round(h)), None)),
                 _ => match graph_tip(q, images, graphs) {
                     Err(_) if is_legacy_gaussian(q) => Ok((legacy_gaussian(), Some(GAUSSIAN_NOTE.to_string()))),
                     tip => Ok((tip?, None)),
@@ -127,7 +130,7 @@ pub fn cycle(alpha: &[ProjectSource], images: &ProjectImages, graphs: Option<&Gr
     let (Some(ProjectSource::Procedural(p)), Some(lib)) = (alpha.first(), graphs) else { return (Vec::new(), false) };
     let Some(q) = p.procedural.as_ref() else { return (Vec::new(), false) };
     if matches!(q.name(), ROUND_SHAPE | OLD_ROUND_SHAPE) && round_hardness(&q.tweaks).is_some() {
-        // drawn by its measured curve: the same for every stamp
+        // one tip, the same for every stamp
         return (Vec::new(), false);
     }
     let int = |id: &str| {
@@ -236,7 +239,8 @@ fn round_hardness(tweaks: &[Tweak]) -> Option<f32> {
 }
 
 /// The older round shape at `hardness` (measured): `min(1, (1 − S((r − 0.2) / 0.8)) / (1 − h))`, `r` the share of the
-/// radius.
+/// radius. Its graph's versions agree with it below full hardness; at full hardness one of them caps the hardness at
+/// 0.995, which this does not (the tip is drawn from it only when the graph is not at hand).
 pub fn old_round_at(r: f32, hardness: f32) -> f32 {
     if r.is_nan() || r >= 1.0 {
         return 0.0;
