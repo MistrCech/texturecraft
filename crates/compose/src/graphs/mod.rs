@@ -1013,14 +1013,14 @@ impl GraphStore {
         if let Some(Ok(done)) = self.cooks.cooks.get(&key) {
             return Ok((key, done));
         }
-        // A nested cook can need this same key while its parent holds the render budget.
-        // Never block on the budget after claiming a slot. Cached outputs can still be
-        // restored when their source graph is absent and no render is possible.
-        let _share = if depth == 0 { self.parsed(&g.key).ok().map(|plan| budget::acquire(budget::estimate(&plan, env.side))) } else { None };
         let pool = self.pool();
-        let got = self.cooks.cooks.get_or_fill_own_pool(&key, || {
-            // waiting for the render's pool here must not pick up the caller's pool's work (see `once`)
-            once::wait_outside(pool.as_deref(), || self.fill_cook(g, env, given, depth, &key, accelerator))
+        // One reader restores a cached cook. A miss drops its claim before waiting on a
+        // render budget that another cook needing this same key may already hold.
+        let restored = self.cooks.cooks.get_or_load_own_pool(&key, || once::wait_outside(pool.as_deref(), || self.restore_cook(g, &key)).transpose());
+        let got = restored.unwrap_or_else(|| {
+            let _share = if depth == 0 { self.parsed(&g.key).ok().map(|plan| budget::acquire(budget::estimate(&plan, env.side))) } else { None };
+            // Another renderer may have filled the slot in the meantime.
+            self.cooks.cooks.get_or_fill_own_pool(&key, || once::wait_outside(pool.as_deref(), || self.fill_cook(g, env, given, depth, &key, accelerator)))
         });
         // a cancelled render (not started, or stopped part way) is not remembered as a failure
         if got.is_err() && self.cooks.cancel.is_cancelled() {
@@ -1029,7 +1029,45 @@ impl GraphStore {
         got.map(|c| (key, c))
     }
 
-    /// The cook under `key`: spilled or kept earlier, or rendered now.
+    fn kept_cache(&self) -> Option<Arc<dyn KeptCooks>> {
+        lock(&self.cooks.kept).clone().or_else(|| self.cooks.resize_source.as_ref().and_then(|source| lock(&source.kept).clone()))
+    }
+
+    /// Restore a cook without reserving any rendering memory.
+    fn restore_cook(&self, g: &GraphRef, key: &str) -> Result<Option<Arc<Cooked>>, String> {
+        if self.cooks.cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        let trace = self.cook_trace();
+        let name = trace_name(&g.name);
+        if let Some(source) = &self.cooks.resize_source {
+            let result = source.cooks.get(&key.to_owned()).or_else(|| source.spilled.get(key).map(|result| Ok(Arc::new(result))));
+            if let Some(result) = result {
+                self.cooks.filled.fetch_add(1, Ordering::Relaxed);
+                self.cooks.resize_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return result.map(Some);
+            }
+        }
+        if let Some(back) = self.cooks.spilled.get(key) {
+            if let Some(emit) = &trace {
+                (emit.line)(format!("Graph {name:?}: loaded from project cache ({key})"));
+            }
+            self.cooks.filled.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(Arc::new(back)));
+        }
+        let kept = self.kept_cache();
+        if let Some(found) = kept.as_ref().and_then(|k| k.get(key)).and_then(|bytes| kept::decode(&bytes)) {
+            if let Some(emit) = &trace {
+                (emit.line)(format!("Graph {name:?}: result cache hit ({key})"));
+            }
+            self.cooks.kept_found.fetch_add(1, Ordering::Relaxed);
+            self.cooks.filled.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(Arc::new(found)));
+        }
+        Ok(None)
+    }
+
+    /// Render a cook after a cache miss.
     fn fill_cook(
         &self,
         g: &GraphRef,
@@ -1044,30 +1082,6 @@ impl GraphStore {
         }
         let trace = self.cook_trace();
         let name = trace_name(&g.name);
-        if let Some(source) = &self.cooks.resize_source {
-            let result = source.cooks.get(&key.to_owned()).or_else(|| source.spilled.get(key).map(|result| Ok(Arc::new(result))));
-            if let Some(result) = result {
-                self.cooks.filled.fetch_add(1, Ordering::Relaxed);
-                self.cooks.resize_cache_hits.fetch_add(1, Ordering::Relaxed);
-                return result;
-            }
-        }
-        if let Some(back) = self.cooks.spilled.get(key) {
-            if let Some(emit) = &trace {
-                (emit.line)(format!("Graph {name:?}: loaded from project cache ({key})"));
-            }
-            self.cooks.filled.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::new(back));
-        }
-        let kept = lock(&self.cooks.kept).clone().or_else(|| self.cooks.resize_source.as_ref().and_then(|source| lock(&source.kept).clone()));
-        if let Some(found) = kept.as_ref().and_then(|k| k.get(key)).and_then(|bytes| kept::decode(&bytes)) {
-            if let Some(emit) = &trace {
-                (emit.line)(format!("Graph {name:?}: result cache hit ({key})"));
-            }
-            self.cooks.kept_found.fetch_add(1, Ordering::Relaxed);
-            self.cooks.filled.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::new(found));
-        }
         self.cooks.renders.fetch_add(1, Ordering::Relaxed);
         if let Some(emit) = &trace {
             (emit.line)(format!("Graph {name:?}: preparing {} px cook ({key})", env.side));
@@ -1079,7 +1093,7 @@ impl GraphStore {
         }
         let (cooked, output_keys) = cooked?;
         // a render stopped part way never gets here: it is an error
-        if let Some(k) = &kept {
+        if let Some(k) = self.kept_cache() {
             k.put(key, &kept::encode(&cooked));
         }
         self.cooks.filled.fetch_add(1, Ordering::Relaxed);
