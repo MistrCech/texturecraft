@@ -513,6 +513,8 @@ pub struct Field {
     h: u32,
     comps: usize,
     data: FieldData,
+    /// A content field held as one grey value beside the coverage (see [`Field::compact`]): read back as three.
+    grey: bool,
     /// Intermediate mask stages needed by anchors, owned by this drawn layer's final field.
     anchor_stages: Vec<(usize, Arc<Field>)>,
     /// The same whatever tiles are composited, and exact (its graph was cooked): a composite may keep it for every
@@ -545,8 +547,19 @@ impl Field {
 
     /// Holds the values as 16-bit steps of 0..1 when every value lies there (a field that covers the whole set, one
     /// per layer and channel that reads the stack through a graph, is 268 MB at 4096 as floats): half the memory, each
-    /// value within 1/131070 of what it was. A field with any value outside 0..1 stays floats.
+    /// value within 1/131070 of what it was. A field with any value outside 0..1 stays floats. A content field whose
+    /// three components are the same at every texel (a grey channel's) keeps one of them beside the coverage first:
+    /// half again, exactly.
     fn compact(&mut self) {
+        if self.comps == 4
+            && !self.grey
+            && let FieldData::F32(d) = &self.data
+            && d.as_chunks::<4>().0.iter().all(|t| t[0].to_bits() == t[1].to_bits() && t[1].to_bits() == t[2].to_bits())
+        {
+            self.data = FieldData::F32(d.as_chunks::<4>().0.iter().flat_map(|t| [t[0], t[3]]).collect());
+            self.comps = 2;
+            self.grey = true;
+        }
         if let FieldData::F32(d) = &self.data
             && d.iter().all(|v| (0.0..=1.0).contains(v))
         {
@@ -568,6 +581,9 @@ impl Field {
         match &self.data {
             FieldData::F32(d) => out.iter_mut().zip(d.get(i..i + self.comps)?).for_each(|(o, v)| *o = *v),
             FieldData::U16(d) => out.iter_mut().zip(d.get(i..i + self.comps)?).for_each(|(o, v)| *o = f32::from(*v) / 65535.0),
+        }
+        if self.grey {
+            out = [out[0], out[0], out[0], out[1]];
         }
         Some(out)
     }
@@ -2082,7 +2098,17 @@ fn filter_region(
         let (mut data, cooked) = graph_region(inputs, channels, below, (id, place), job, index, effect, (region_x, region_y, width, height), start)?;
         unpremultiply(&mut data, components);
         let data = FieldData::F32(data);
-        return Some(Field { x0: region_x, y0: region_y, w: width, h: height, comps: components, data, anchor_stages: Vec::new(), shared: cooked });
+        return Some(Field {
+            x0: region_x,
+            y0: region_y,
+            w: width,
+            h: height,
+            comps: components,
+            data,
+            grey: false,
+            anchor_stages: Vec::new(),
+            shared: cooked,
+        });
     }
 
     // The gray the filter's image input reads (its first; the filters that read one have one)
@@ -2216,7 +2242,7 @@ fn filter_region(
 
         unpremultiply(&mut stack_values, components);
         let data = FieldData::F32(stack_values);
-        return Some(Field { x0: region_x, y0: region_y, w: width, h: height, comps: components, data, anchor_stages: Vec::new(), shared: true });
+        return Some(Field { x0: region_x, y0: region_y, w: width, h: height, comps: components, data, grey: false, anchor_stages: Vec::new(), shared: true });
     }
 
     // High pass centers on the channel's middle value (0 for signed channels like height)
@@ -2379,7 +2405,7 @@ fn filter_region(
     recode(&mut result, field_components, |rgb| space.decode(rgb));
     unpremultiply(&mut result, field_components);
     let data = FieldData::F32(result);
-    Some(Field { x0: region_x, y0: region_y, w: width, h: height, comps: field_components, data, anchor_stages: Vec::new(), shared: true })
+    Some(Field { x0: region_x, y0: region_y, w: width, h: height, comps: field_components, data, grey: false, anchor_stages: Vec::new(), shared: true })
 }
 
 /// A region's stack values, whether each texel was evaluated, and the anchor values asked for (see [`stack_region`]).
@@ -7974,6 +8000,38 @@ mod tests {
         let mut plain = Composite::with_size(&channels, w, h);
         composite_tiles(&inp, &mut plain, &tiles);
         assert_eq!(cached, plain, "the same as computed per block");
+    }
+
+    #[test]
+    fn a_grey_content_field_keeps_one_value_beside_its_coverage() {
+        let field = |texels: &[[f32; 4]]| Field {
+            x0: 0,
+            y0: 0,
+            w: texels.len() as u32,
+            h: 1,
+            comps: 4,
+            data: FieldData::F32(texels.iter().flatten().copied().collect()),
+            grey: false,
+            anchor_stages: Vec::new(),
+            shared: true,
+        };
+        let grey = [[0.25, 0.25, 0.25, 1.0], [0.5, 0.5, 0.5, 0.5], [0.0, 0.0, 0.0, 0.0]];
+        let mut f = field(&grey);
+        let before = f.bytes();
+        f.compact();
+        assert_eq!(f.bytes() * 4, before, "a quarter: one value and the coverage, in 16 bits");
+        for (x, texel) in grey.iter().enumerate() {
+            let back = f.get(x as u32, 0).unwrap();
+            assert!(back.iter().zip(texel).all(|(a, b)| (a - b).abs() <= 1.0 / 131070.0), "{back:?} for {texel:?}");
+        }
+        // a colour keeps its three components; values outside 0..1 stay floats
+        let mut colour = field(&[[0.25, 0.5, 0.75, 1.0]]);
+        colour.compact();
+        assert_eq!((colour.comps, colour.bytes()), (4, 8));
+        let mut signed = field(&[[-0.5, -0.5, -0.5, 1.0]]);
+        signed.compact();
+        assert_eq!((signed.comps, signed.bytes()), (2, 8));
+        assert_eq!(signed.get(0, 0), Some([-0.5, -0.5, -0.5, 1.0]));
     }
 
     #[test]
