@@ -32,7 +32,7 @@ pub struct TileImage {
     tiles_y: u32,
     tiles: Arc<OnceLock<TileSlots>>,
     /// Where the tiles can be read again, and how many are allocated; dropped at the first change.
-    source: Option<(TileSource, usize)>,
+    source: Option<(TileSource, usize, Arc<std::sync::Mutex<()>>)>,
 }
 
 impl Clone for TileImage {
@@ -83,27 +83,40 @@ impl TileImage {
             tiles_x: width.div_ceil(TILE),
             tiles_y: height.div_ceil(TILE),
             tiles: Arc::new(OnceLock::new()),
-            source: Some((source, allocated)),
+            source: Some((source, allocated, Arc::default())),
         }
     }
 
-    /// The tiles read now from the source, checked.
-    fn read(&self) -> TileSlots {
+    /// Never publish an incomplete table as a successful read.
+    fn read(&self) -> Option<TileSlots> {
+        let (source, allocated, _) = self.source.as_ref()?;
+        let tiles = source()?;
         let n = (self.tiles_x * self.tiles_y) as usize;
         let len = TILE_AREA * self.comps;
-        match self.source.as_ref().and_then(|(source, _)| source()) {
-            Some(tiles) if tiles.len() == n => tiles.into_iter().map(|t| t.filter(|d| d.len() == len)).collect(),
-            _ => vec![None; n],
+        if tiles.len() != n || tiles.iter().flatten().count() != *allocated || tiles.iter().flatten().any(|tile| tile.len() != len) {
+            return None;
         }
+        Some(tiles)
     }
 
-    fn slots(&self) -> &TileSlots {
-        self.tiles.get_or_init(|| self.read())
+    fn slots(&self) -> &[Option<TileData>] {
+        if let Some(tiles) = self.tiles.get() {
+            return tiles;
+        }
+        let Some((_, _, loading)) = &self.source else { return &[] };
+        let _guard = loading.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.tiles.get().is_none()
+            && let Some(tiles) = self.read()
+        {
+            let _ = self.tiles.set(tiles);
+        }
+        self.tiles.get().map_or(&[], Vec::as_slice)
     }
 
     /// The tiles to change: read first if they are not, and from then on not read again.
     fn slots_mut(&mut self) -> Option<&mut TileSlots> {
         self.slots();
+        self.tiles.get()?;
         self.source = None;
         Arc::make_mut(&mut self.tiles).get_mut()
     }
@@ -125,14 +138,14 @@ impl TileImage {
     }
 
     /// Borrow the resident image, or read it for one operation without filling the shared cache.
-    pub fn temporarily_loaded(&self) -> std::borrow::Cow<'_, Self> {
+    pub fn temporarily_loaded(&self) -> Option<std::borrow::Cow<'_, Self>> {
         if self.is_loaded() {
-            std::borrow::Cow::Borrowed(self)
+            Some(std::borrow::Cow::Borrowed(self))
         } else {
             let mut image = self.clone();
-            image.tiles = Arc::new(OnceLock::from(self.read()));
+            image.tiles = Arc::new(OnceLock::from(self.read()?));
             image.source = None;
-            std::borrow::Cow::Owned(image)
+            Some(std::borrow::Cow::Owned(image))
         }
     }
 
@@ -143,7 +156,7 @@ impl TileImage {
         let tiles = match self.tiles.get() {
             Some(t) => t,
             None => {
-                read = self.read();
+                read = self.read().unwrap_or_default();
                 &read
             }
         };
@@ -251,7 +264,7 @@ impl TileImage {
     pub fn allocated_count(&self) -> usize {
         match (self.tiles.get(), &self.source) {
             (Some(tiles), _) => tiles.iter().filter(|t| t.is_some()).count(),
-            (None, Some((_, allocated))) => *allocated,
+            (None, Some((_, allocated, _))) => *allocated,
             (None, None) => 0,
         }
     }
@@ -300,7 +313,7 @@ impl TileImage {
     /// Whether both images share the tile table or the same unchanged file source.
     pub fn same_tiles(&self, other: &TileImage) -> bool {
         (self.width, self.height, self.comps) == (other.width, other.height, other.comps)
-            && (Arc::ptr_eq(&self.tiles, &other.tiles) || matches!((&self.source, &other.source), (Some((a, _)), Some((b, _))) if Arc::ptr_eq(a, b)))
+            && (Arc::ptr_eq(&self.tiles, &other.tiles) || matches!((&self.source, &other.source), (Some((a, _, _)), Some((b, _, _))) if Arc::ptr_eq(a, b)))
     }
 
     /// Tiles on this grid whose backing allocation differs from `other`. An absent image has no allocated tiles.
@@ -329,14 +342,14 @@ impl TileImage {
     /// Editing any tile invalidates previously issued identities. Releasing lazy tiles preserves the source identity.
     pub fn identity(&self) -> TileIdentity {
         TileIdentity(match &self.source {
-            Some((source, _)) => TileOrigin::Source(Arc::downgrade(source)),
+            Some((source, _, _)) => TileOrigin::Source(Arc::downgrade(source)),
             None => TileOrigin::Table(Arc::downgrade(&self.tiles)),
         })
     }
 
     pub fn matches_identity(&self, identity: &TileIdentity) -> bool {
         match (&self.source, &identity.0) {
-            (Some((source, _)), TileOrigin::Source(key)) => Arc::downgrade(source).ptr_eq(key),
+            (Some((source, _, _)), TileOrigin::Source(key)) => Arc::downgrade(source).ptr_eq(key),
             (None, TileOrigin::Table(key)) => Arc::downgrade(&self.tiles).ptr_eq(key),
             _ => false,
         }
@@ -823,10 +836,12 @@ mod lazy_tests {
     }
 
     #[test]
-    fn a_lazy_image_whose_source_fails_reads_empty() {
+    fn a_lazy_image_whose_source_fails_keeps_its_declared_count() {
         let img = TileImage::lazy(100, 100, 4, 3, Arc::new(|| None));
         assert_eq!(img.allocated_count(), 3);
         assert_eq!(img.get(1, 1), [0; 4]);
-        assert_eq!(img.allocated_count(), 0);
+        assert_eq!(img.allocated_count(), 3);
+        assert!(!img.is_loaded());
+        assert!(img.temporarily_loaded().is_none());
     }
 }

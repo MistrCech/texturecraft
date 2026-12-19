@@ -1010,6 +1010,13 @@ impl GraphStore {
         let accelerator = self.accelerator();
         let base = self.reference_key(g, env, given).ok_or_else(|| format!("graphs nested deeper than {MAX_GRAPH_NESTING}"))?;
         let key = self.backend_key(base, accelerator.as_deref());
+        if let Some(done) = self.cooks.cooks.get(&key) {
+            return done.map(|cook| (key, cook));
+        }
+        // A nested cook can need this same key while its parent holds the render budget.
+        // Never block on the budget after claiming a slot. Cached outputs can still be
+        // restored when their source graph is absent and no render is possible.
+        let _share = if depth == 0 { self.parsed(&g.key).ok().map(|plan| budget::acquire(budget::estimate(&plan, env.side))) } else { None };
         let pool = self.pool();
         let got = self.cooks.cooks.get_or_fill_own_pool(&key, || {
             // waiting for the render's pool here must not pick up the caller's pool's work (see `once`)
@@ -1065,10 +1072,7 @@ impl GraphStore {
         if let Some(emit) = &trace {
             (emit.line)(format!("Graph {name:?}: preparing {} px cook ({key})", env.side));
         }
-        // a share of the render budget for its estimated peak; nested graphs render within their parent's
-        let share = if depth == 0 { Some(budget::acquire(budget::estimate(&*self.parsed(&g.key)?, env.side))) } else { None };
         let cooked = self.render(g, env, given, depth, trace.clone(), accelerator);
-        drop(share);
         if let Some(emit) = &trace {
             let status = if cooked.is_ok() { "finished" } else { "stopped" };
             (emit.line)(format!("Graph {name:?}: {status} ({key})"));

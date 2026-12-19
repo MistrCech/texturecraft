@@ -116,12 +116,10 @@ pub fn available_save_resources() -> (usize, u64) {
 #[cfg(not(target_arch = "wasm32"))]
 pub const MAX_SAVE_IN_FLIGHT: u64 = 2 << 30;
 
-/// Estimated in-flight entry budget, shared by the save planner and the Settings readout: the share of the available
-/// RAM, at most [`MAX_SAVE_IN_FLIGHT`].
+/// RAM share configured for file work. Only the save planner limits in-flight entries.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_ram_budget(available_ram_bytes: u64, ram_percent: u8) -> u64 {
-    let share = u64::try_from(u128::from(available_ram_bytes) * u128::from(ram_percent.clamp(1, 100)) / 100).unwrap_or(u64::MAX);
-    share.min(MAX_SAVE_IN_FLIGHT)
+    u64::try_from(u128::from(available_ram_bytes) * u128::from(ram_percent.clamp(1, 100)) / 100).unwrap_or(u64::MAX)
 }
 
 /// The configured Settings share of currently available RAM, in bytes.
@@ -134,7 +132,7 @@ pub fn configured_ram_budget() -> u64 {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn plan(cpus: usize, reserved_cores: usize, entries: usize, available_ram: u64, ram_percent: u8) -> (usize, u64) {
     let workers = cpus.saturating_sub(reserved_cores).max(1).min(entries);
-    (workers, save_ram_budget(available_ram, ram_percent))
+    (workers, save_ram_budget(available_ram, ram_percent).min(MAX_SAVE_IN_FLIGHT))
 }
 
 /// Write `entries` in order: in parallel where threads exist, else one after the other.

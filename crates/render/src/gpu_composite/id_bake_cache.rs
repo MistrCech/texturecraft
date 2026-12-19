@@ -33,27 +33,30 @@ impl IdBakeCache {
         let mut pending = 0;
         let mut remaining = word_count;
         let mut band = 0;
-        id_bake.data.try_for_chunks(row_words * ROWS as usize, |source| {
-            let source = &source[..source.len().min(remaining)];
-            remaining -= source.len();
-            let rows = source.len() / row_words;
-            let bytes = source.len().div_ceil(row_words) * row_words * size_of::<f32>();
-            begin_band(device, queue, budget, &mut pending, bytes as u64, preview)?;
-            let top = band * ROWS;
-            band += 1;
-            let (full, tail) = source.split_at(rows * row_words);
-            if rows > 0 {
-                let full: &[[f32; 4]] = bytemuck::cast_slice(full);
-                write_input(queue, &texture, (width, rows as u32), (top, 0), full);
-            }
-            if !tail.is_empty() {
-                tail_row.extend_from_slice(tail);
-                tail_row.resize(row_words, 0.0);
-                let padded: &[[f32; 4]] = bytemuck::cast_slice(&tail_row);
-                write_input(queue, &texture, (width, 1), (top + rows as u32, 0), padded);
-            }
-            Ok::<_, String>(())
-        })?;
+        id_bake
+            .data
+            .try_for_chunks(row_words * ROWS as usize, |source| {
+                let source = &source[..source.len().min(remaining)];
+                remaining -= source.len();
+                let rows = source.len() / row_words;
+                let bytes = source.len().div_ceil(row_words) * row_words * size_of::<f32>();
+                begin_band(device, queue, budget, &mut pending, bytes as u64, preview).map_err(std::io::Error::other)?;
+                let top = band * ROWS;
+                band += 1;
+                let (full, tail) = source.split_at(rows * row_words);
+                if rows > 0 {
+                    let full: &[[f32; 4]] = bytemuck::cast_slice(full);
+                    write_input(queue, &texture, (width, rows as u32), (top, 0), full);
+                }
+                if !tail.is_empty() {
+                    tail_row.extend_from_slice(tail);
+                    tail_row.resize(row_words, 0.0);
+                    let padded: &[[f32; 4]] = bytemuck::cast_slice(&tail_row);
+                    write_input(queue, &texture, (width, 1), (top + rows as u32, 0), padded);
+                }
+                Ok::<_, std::io::Error>(())
+            })
+            .map_err(|error| error.to_string())?;
         let view = texture.create_view(&Default::default());
         Ok(Self { size: id_bake.size, data: Arc::downgrade(&id_bake.data), view, bytes })
     }

@@ -26,6 +26,7 @@ pub struct LazyTexels {
     len: usize,
     held: std::sync::OnceLock<std::sync::Arc<Texels>>,
     source: TexelSource,
+    loading: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for LazyTexels {
@@ -35,16 +36,27 @@ impl std::fmt::Debug for LazyTexels {
 }
 
 impl LazyTexels {
-    /// The values read now (16-bit steps where exact); zeros when they cannot be read or are not `len` values.
-    fn read(&self) -> Texels {
-        match (self.source)() {
-            Some(values) if values.len() == self.len => Texels::new(values),
-            _ => Texels::F32(vec![0.0; self.len]),
+    /// A failed or short read leaves the map available for retry.
+    fn read(&self) -> Option<Texels> {
+        let values = (self.source)()?;
+        if values.len() != self.len {
+            return None;
         }
+        // Avoid yielding to another Rayon job that could request this same cold map
+        // while the first reader holds its loading lock.
+        let steps: Option<Vec<_>> = values.iter().copied().map(exact_step).collect();
+        Some(steps.map_or(Texels::F32(values), Texels::U16))
     }
 
-    fn held(&self) -> &Texels {
-        self.held.get_or_init(|| std::sync::Arc::new(self.read()))
+    fn held(&self) -> Option<&Texels> {
+        if let Some(data) = self.held.get() {
+            return Some(data);
+        }
+        let _guard = self.loading.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.held.get().is_none() {
+            let _ = self.held.set(std::sync::Arc::new(self.read()?));
+        }
+        self.held.get().map(AsRef::as_ref)
     }
 }
 
@@ -84,7 +96,7 @@ impl Texels {
 
     /// `len` values that `source` reads when they are first needed.
     pub fn lazy(len: usize, source: TexelSource) -> Texels {
-        Texels::Lazy(LazyTexels { len, held: std::sync::OnceLock::new(), source })
+        Texels::Lazy(LazyTexels { len, held: std::sync::OnceLock::new(), source, loading: Default::default() })
     }
 
     /// Lets go of the values of a lazy map; they are read again when next needed. Returns the bytes let go.
@@ -126,7 +138,7 @@ impl Texels {
         match self {
             Texels::F32(d) => d.get(i).copied(),
             Texels::U16(d) => d.get(i).map(|q| step(*q)),
-            Texels::Lazy(l) => l.held().get(i),
+            Texels::Lazy(l) => l.held()?.get(i),
         }
     }
 
@@ -135,18 +147,18 @@ impl Texels {
         match self {
             Texels::F32(d) => Cow::Borrowed(d),
             Texels::U16(d) => Cow::Owned(d.iter().map(|q| step(*q)).collect()),
-            Texels::Lazy(l) => l.held().to_f32(),
+            Texels::Lazy(l) => l.held().map_or(Cow::Borrowed(&[][..]), Texels::to_f32),
         }
     }
 
     /// The values as floats, `n` at a time (the last run shorter), handed to `f` until it fails.
-    pub fn try_for_chunks<E>(&self, n: usize, mut f: impl FnMut(&[f32]) -> Result<(), E>) -> Result<(), E> {
+    pub fn try_for_chunks<E: From<std::io::Error>>(&self, n: usize, mut f: impl FnMut(&[f32]) -> Result<(), E>) -> Result<(), E> {
         match self {
             Texels::F32(d) => d.chunks(n.max(1)).try_for_each(f),
             // read for the call and let go after when not held (what saving does)
             Texels::Lazy(l) => match l.held.get() {
                 Some(h) => h.try_for_chunks(n, f),
-                None => l.read().try_for_chunks(n, f),
+                None => l.read().ok_or_else(|| std::io::Error::other("could not read the baked map"))?.try_for_chunks(n, f),
             },
             Texels::U16(d) => {
                 let mut buf = Vec::with_capacity(n.max(1));
@@ -165,7 +177,7 @@ impl Texels {
         let (f, u, l) = match self {
             Texels::F32(d) => (Some(d.iter().copied()), None, None),
             Texels::U16(d) => (None, Some(d.iter().map(|q| step(*q))), None),
-            Texels::Lazy(l) => (None, None, Some(l.held())),
+            Texels::Lazy(l) => (None, None, l.held()),
         };
         let inner: Box<dyn Iterator<Item = f32> + '_> = match l {
             Some(h) => Box::new(h.iter()),
@@ -187,7 +199,7 @@ impl PartialEq for Texels {
         match (self, other) {
             (Texels::F32(a), Texels::F32(b)) => a == b,
             (Texels::U16(a), Texels::U16(b)) => a == b,
-            _ => self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b),
+            _ => self.len() == other.len() && self.iter().eq(other.iter()),
         }
     }
 }
@@ -255,7 +267,7 @@ mod tests {
         assert!(held.to_f32().iter().zip(&values).all(|(a, b)| a.to_bits() == b.to_bits()));
         assert_eq!((0..values.len()).filter_map(|i| held.get(i)).map(f32::to_bits).collect::<Vec<_>>(), values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
         let mut chunked = Vec::new();
-        held.try_for_chunks::<()>(1000, |c| {
+        held.try_for_chunks::<std::io::Error>(1000, |c| {
             chunked.extend_from_slice(c);
             Ok(())
         })
@@ -309,7 +321,7 @@ mod lazy_tests {
         );
         assert_eq!((lazy.len(), lazy.bytes(), reads.load(Ordering::Relaxed)), (300, 0, 0));
         let mut chunked = Vec::new();
-        lazy.try_for_chunks::<()>(64, |c| {
+        lazy.try_for_chunks::<std::io::Error>(64, |c| {
             chunked.extend_from_slice(c);
             Ok(())
         })
@@ -322,6 +334,10 @@ mod lazy_tests {
         assert_eq!(lazy.release(), 600);
         assert_eq!(lazy.to_f32().as_ref(), values.as_slice());
         assert_eq!(reads.load(Ordering::Relaxed), 3);
-        assert_eq!(Texels::lazy(4, Arc::new(|| None)).get(3), Some(0.0), "unreadable: zeros");
+        let attempts = AtomicUsize::new(0);
+        let retry = Texels::lazy(4, Arc::new(move || (attempts.fetch_add(1, Ordering::Relaxed) != 0).then(|| vec![0.5; 4])));
+        assert_eq!(retry.get(3), None);
+        assert_eq!(retry.bytes(), 0);
+        assert_eq!(retry.get(3), Some(0.5));
     }
 }
