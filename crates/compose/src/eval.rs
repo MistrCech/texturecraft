@@ -7936,6 +7936,47 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_set_field_over_the_budget_is_computed_once_for_every_block() {
+        let mut graphs = GraphStore::default();
+        let blur = graphs.add_text("format 3\nsize 64\nnode 1 input idx=0\nnode 2 box_blur in=@1 intensity=8\noutput out 2\n");
+        let mut filter = GraphRef::new(blur, "blur");
+        filter.inputs.insert(0, GraphInput::Stack { channel: None });
+        // a set two blocks wide
+        let (w, h) = ((BLOCK + 1) * TILE, TILE);
+        let mut f = fixture();
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, w, h);
+        fill_layer(&mut f.project, [0.25, 0.5, 0.75], 0.5);
+        filter_layer(&mut f, BlendMode::Passthrough, EffectKind::Graph { graph: filter, projection: Projection::default() });
+        let images = Default::default();
+        let inp = Inputs {
+            project: &f.project,
+            ts: 0,
+            mesh: &f.mesh,
+            gbuf: &f.gbuf,
+            pixels: &f.pixels,
+            baked: &f.baked,
+            block_scales: f.project.texture_sets[0].block_scales(),
+            preview: None,
+            images: &images,
+            graphs: &graphs,
+            bounds: f.mesh.bounds(),
+        };
+        let channels = f.project.texture_sets[0].channel_list();
+        let tiles = all_tiles(w, h);
+
+        // no room kept between composites: the field still serves both blocks of its composite
+        let mut cache = BelowCache::default();
+        cache.fields.budget = 0;
+        let mut cached = Composite::with_size(&channels, w, h);
+        composite_tiles_cached(&inp, &mut cached, &tiles, Some(&mut cache));
+        assert_eq!(cache.fields.reused(), 1, "the second block takes the first one's field");
+        assert!(cache.fields.is_empty(), "the composite ends within the budget");
+        let mut plain = Composite::with_size(&channels, w, h);
+        composite_tiles(&inp, &mut plain, &tiles);
+        assert_eq!(cached, plain, "the same as computed per block");
+    }
+
+    #[test]
     fn graph_filters_read_the_stack_padded_outside_the_islands() {
         let mut graphs = GraphStore::default();
         let blur = graphs.add_text("format 3\nsize 64\nnode 1 input idx=0\nnode 2 box_blur in=@1 intensity=32\noutput out 2\n");

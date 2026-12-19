@@ -153,8 +153,8 @@ impl FieldCache {
     }
 }
 
-/// Default byte budget of a [`SetFieldCache`]: AS-sized sets (19 whole-set fields, 0.94 GB at 2048)
-/// fit; beyond it the remaining fields are computed per block as they would be without the cache.
+/// Default byte budget of a [`SetFieldCache`] between composites: AS-sized sets (19 whole-set fields, 0.94 GB at 2048)
+/// fit; beyond it the remaining fields are kept for their composite only.
 pub const FIELD_BUDGET: usize = 2 << 30;
 
 /// One field: which layer and job, and the filter of its chain (counted among the neighbourhood
@@ -192,7 +192,7 @@ struct Entry {
 pub struct SetFieldCache {
     entries: HashMap<Slot, Entry>,
     bytes: usize,
-    /// Byte budget: a field that does not fit is not kept (it is computed again per block).
+    /// Byte budget between composites: a field that does not fit is kept only until its composite ends.
     pub budget: usize,
     /// The key of the whole stack when every entry was last confirmed.
     whole: Option<Key>,
@@ -297,6 +297,24 @@ impl SetFieldCache {
         }
         self.current = None;
         self.stack_key = None;
+        self.trim();
+    }
+
+    /// Back within the budget after a composite (see [`SetFieldCache::put`]): fields used longest ago go first, then the
+    /// largest. A single composite's cache is dropped with it, so it keeps everything.
+    fn trim(&mut self) {
+        if self.single || self.bytes <= self.budget {
+            return;
+        }
+        let mut order: Vec<(u64, usize, Slot)> = self.entries.iter().map(|(slot, e)| (e.used, e.field.bytes(), *slot)).collect();
+        order.sort_unstable_by_key(|&(used, bytes, _)| (used, std::cmp::Reverse(bytes)));
+        for (_, bytes, slot) in order {
+            if self.bytes <= self.budget {
+                break;
+            }
+            self.entries.remove(&slot);
+            self.bytes = self.bytes.saturating_sub(bytes);
+        }
     }
 
     /// Whether every entry is current for `inp` (computed once per composite).
@@ -345,17 +363,16 @@ impl SetFieldCache {
         Some(field)
     }
 
-    /// Keep `field` for `slot` (see [`SetFieldCache::get`]) when it fits the budget, dropping fields no composite used
-    /// since the last one first.
+    /// Keep `field` for `slot` (see [`SetFieldCache::get`]), dropping fields no composite used since the last one first
+    /// when it does not fit the budget. One that still does not fit is kept until the composite ends all the same: every
+    /// block reads it, and a block holds every field it reads at once anyway, so dropping it would only compute it again
+    /// for each block (32 times over at 8192 × 4096). [`SetFieldCache::end`] then brings the cache back to the budget.
     pub(crate) fn put(&mut self, inp: &Inputs, slot: Slot, roots: &[LayerId], tree: &BTreeSet<LayerId>, field: &Arc<Field>) {
         if previewed(inp, tree) {
             return;
         }
         let unchanged = self.unchanged(inp);
         let size = field.bytes();
-        if size > self.budget {
-            return;
-        }
         if let Some(old) = self.entries.remove(&slot) {
             self.bytes = self.bytes.saturating_sub(old.field.bytes());
         }
@@ -370,9 +387,6 @@ impl SetFieldCache {
                 keep
             });
             self.bytes = self.bytes.saturating_sub(freed);
-            if self.bytes + size > self.budget {
-                return;
-            }
         }
         // a single composite never checks keys: none is built
         let key = if self.single {
