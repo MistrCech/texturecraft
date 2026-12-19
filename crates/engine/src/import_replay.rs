@@ -5,12 +5,13 @@
 //! set, before its safety net composites. Each stroke is laid as TextureCraft paints:
 //!
 //! - **3D view**: the stroke's recorded camera becomes an orbit camera (its roll turned into the recorded points, an
-//!   off-centre projection shifted out) on a view [`VIEWPORT_HEIGHT`] pixels high; the pen's points feed a
-//!   [`texturecraft_paint::Stroke`] (picking, lazy mouse, spacing along the surface, jitter drawn from the stroke's seed
-//!   as the file's app draws it), picking only the set's own triangles; a dab with no direction to follow turned so its
-//!   up looks straight up on the recorded view, roll included (measured: a logo stamped on a surface tilted across and
-//!   up the view sat 2° off with the view's up projected along the normal, the error of the project 18 % lower level);
-//!   a size on the texture in the UVs of the tile where the stroke starts, at the density of the triangle there.
+//!   off-centre projection shifted out, its near plane kept) on a view [`VIEWPORT_HEIGHT`] pixels high; the pen's
+//!   points feed a [`texturecraft_paint::Stroke`] (picking, lazy mouse, spacing along the surface, jitter drawn from
+//!   the stroke's seed as the file's app draws it), picking only the set's own triangles; a dab with no direction to
+//!   follow turned so its up looks straight up on the recorded view, roll included (measured: a logo stamped on a
+//!   surface tilted across and up the view sat 2° off with the view's up projected along the normal, the error of the
+//!   project 18 % lower level); a size on the texture in the UVs of the tile where the stroke starts, at the density of
+//!   the triangle there.
 //! - **2D view**: dabs walked along the path in the view's UVs, at the texels of the tile the stroke starts on, each
 //!   laid in the texels of the tile it lands on at that tile's size, jittered from the stroke's seed, laid on every
 //!   texel they reach, between the islands too, by [`texturecraft_paint::rasterize_uv_unclipped`] (measured: a blurred
@@ -816,6 +817,7 @@ impl ViewCamera {
             ortho,
             free: false,
             orient: OrbitCamera::orientation_from_angles(yaw, pitch),
+            near: if ortho { None } else { recorded_near(&p) },
         };
         let f0 = orbit.forward();
         let right0 = f0.cross(Vec3::Y).try_normalize().unwrap_or(Vec3::X);
@@ -845,6 +847,16 @@ impl ViewCamera {
         let (x0, y0) = ((a * c - b * s) / self.aspect, a * s + b * c);
         Vec2::new((x0 * 0.5 + 0.5) * self.viewport.x, (0.5 - y0 * 0.5) * self.viewport.y)
     }
+}
+
+/// A perspective projection's near plane (OpenGL depth, −1 … 1): the pen picks what lies beyond it (measured on Mayu
+/// Tora: over a surface 0.017 from the eye, inside the orbit camera's own near plane of 0.01 of the scene's radius but
+/// beyond the recorded 0.0104, the pen reached through to a mouth decal behind it; the reference has none of that
+/// paint, and the error of its colour drops with the recorded plane). `None` for a projection with no plane in front of
+/// the eye.
+fn recorded_near(projection: &Mat4) -> Option<f32> {
+    let near = projection.w_axis.z / (projection.z_axis.z - 1.0);
+    (near.is_finite() && near > 0.0).then_some(near)
 }
 
 /// What the stroke's seed drives: TextureCraft's brush draws the jitter from it as the file's app does.

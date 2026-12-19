@@ -155,6 +155,20 @@ fn a_rolled_camera_levels_its_dabs_with_its_own_right() {
 }
 
 #[test]
+fn the_pen_sees_what_lies_beyond_the_recorded_near_plane() {
+    // 0.012 from the wall: nearer than 0.01 of its radius (0.014), the orbit camera's own near plane
+    let mesh = wall();
+    let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 0.012), Vec3::ZERO, Vec3::Y);
+    let click = |near: f32| {
+        let projection = Mat4::perspective_rh_gl(40f32.to_radians(), 1.0, near, 100.0);
+        let space = StrokeSpace::Mesh { view: view.to_cols_array(), projection: projection.to_cols_array() };
+        mask_at(&replay(&mesh, &[mask_job(vec![stroke(space, &[[0.0, 0.0]])])])[0], RES / 2, RES / 2).1
+    };
+    assert!(click(0.001) > 0.9);
+    assert_eq!(click(0.02), 0.0, "nothing before the recorded plane");
+}
+
+#[test]
 fn symmetry_copies_apply_the_recorded_matrix() {
     let mesh = wall();
     let mut s = stroke(camera(Vec3::Y), &[[-0.3, 0.2]]);

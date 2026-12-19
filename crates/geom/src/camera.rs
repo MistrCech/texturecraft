@@ -26,6 +26,10 @@ pub struct OrbitCamera {
     /// `yaw` and `pitch` follow it, so a mode switch back keeps the direction of view.
     #[serde(default)]
     pub orient: Quat,
+    /// The near clip plane's distance from the eye in place of the one the scene radius gives: a recorded camera's
+    /// (picking sees what lies beyond it). `None`: from the scene radius.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near: Option<f32>,
 }
 
 impl Default for OrbitCamera {
@@ -40,6 +44,7 @@ impl Default for OrbitCamera {
             ortho: false,
             free: false,
             orient: Self::orientation_from_angles(0.0, 0.12),
+            near: None,
         }
     }
 }
@@ -107,8 +112,11 @@ impl OrbitCamera {
 
     pub fn proj(&self, aspect: f32) -> Mat4 {
         let r = self.scene_radius.max(1e-3);
-        let near = (self.distance - r * 4.0).max(r * 0.01).max(1e-4);
-        let far = self.distance + r * 50.0;
+        let near = match self.near {
+            Some(near) if near.is_finite() && near > 0.0 => near,
+            _ => (self.distance - r * 4.0).max(r * 0.01).max(1e-4),
+        };
+        let far = (self.distance + r * 50.0).max(near * 2.0);
         let aspect = if aspect.is_finite() && aspect > 1e-4 { aspect } else { 1.0 };
         if self.ortho {
             let h = self.distance * (self.fov.to_radians() * 0.5).tan();
@@ -200,6 +208,17 @@ mod tests {
         }
         assert!(c.distance > 0.0 && c.distance.is_finite());
         let _ = c.proj(f32::NAN);
+    }
+
+    #[test]
+    fn a_set_near_plane_starts_the_rays_there() {
+        let mut c = OrbitCamera { distance: 0.5, scene_radius: 2.0, ..OrbitCamera::default() };
+        let from_eye = |c: &OrbitCamera| c.ray(Vec2::ZERO, 1.0).origin.distance(c.eye());
+        assert!((from_eye(&c) - 0.02).abs() < 1e-5, "0.01 of the scene radius: {}", from_eye(&c));
+        c.near = Some(0.001);
+        assert!((from_eye(&c) - 0.001).abs() < 1e-5, "{}", from_eye(&c));
+        c.near = Some(f32::NAN);
+        assert!((from_eye(&c) - 0.02).abs() < 1e-5, "no plane is the scene radius's");
     }
 
     #[test]
