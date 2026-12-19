@@ -1010,8 +1010,8 @@ impl GraphStore {
         let accelerator = self.accelerator();
         let base = self.reference_key(g, env, given).ok_or_else(|| format!("graphs nested deeper than {MAX_GRAPH_NESTING}"))?;
         let key = self.backend_key(base, accelerator.as_deref());
-        if let Some(done) = self.cooks.cooks.get(&key) {
-            return done.map(|cook| (key, cook));
+        if let Some(Ok(done)) = self.cooks.cooks.get(&key) {
+            return Ok((key, done));
         }
         // A nested cook can need this same key while its parent holds the render budget.
         // Never block on the budget after claiming a slot. Cached outputs can still be
