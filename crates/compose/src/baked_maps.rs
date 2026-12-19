@@ -24,14 +24,14 @@ pub type TexelSource = std::sync::Arc<dyn Fn() -> Option<Vec<f32>> + Send + Sync
 #[derive(Clone)]
 pub struct LazyTexels {
     len: usize,
-    held: std::sync::OnceLock<std::sync::Arc<Texels>>,
+    /// A failed read is remembered until release, independently of explicit save retries.
+    held: std::sync::OnceLock<Option<std::sync::Arc<Texels>>>,
     source: TexelSource,
-    loading: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for LazyTexels {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LazyTexels").field("len", &self.len).field("held", &self.held.get().is_some()).finish()
+        f.debug_struct("LazyTexels").field("len", &self.len).field("held", &self.resident().is_some()).finish()
     }
 }
 
@@ -48,15 +48,12 @@ impl LazyTexels {
         Some(steps.map_or(Texels::F32(values), Texels::U16))
     }
 
+    fn resident(&self) -> Option<&Texels> {
+        self.held.get()?.as_deref()
+    }
+
     fn held(&self) -> Option<&Texels> {
-        if let Some(data) = self.held.get() {
-            return Some(data);
-        }
-        let _guard = self.loading.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.held.get().is_none() {
-            let _ = self.held.set(std::sync::Arc::new(self.read()?));
-        }
-        self.held.get().map(AsRef::as_ref)
+        self.held.get_or_init(|| self.read().map(std::sync::Arc::new)).as_deref()
     }
 }
 
@@ -96,14 +93,14 @@ impl Texels {
 
     /// `len` values that `source` reads when they are first needed.
     pub fn lazy(len: usize, source: TexelSource) -> Texels {
-        Texels::Lazy(LazyTexels { len, held: std::sync::OnceLock::new(), source, loading: Default::default() })
+        Texels::Lazy(LazyTexels { len, held: std::sync::OnceLock::new(), source })
     }
 
     /// Lets go of the values of a lazy map; they are read again when next needed. Returns the bytes let go.
     pub fn release(&mut self) -> usize {
         match self {
             Texels::Lazy(l) => {
-                let bytes = l.held.get().map_or(0, |h| h.bytes());
+                let bytes = l.resident().map_or(0, Texels::bytes);
                 l.held = std::sync::OnceLock::new();
                 bytes
             }
@@ -128,7 +125,7 @@ impl Texels {
         match self {
             Texels::F32(d) => d.len() * 4,
             Texels::U16(d) => d.len() * 2,
-            Texels::Lazy(l) => l.held.get().map_or(0, |h| h.bytes()),
+            Texels::Lazy(l) => l.resident().map_or(0, Texels::bytes),
         }
     }
 
@@ -156,7 +153,7 @@ impl Texels {
         match self {
             Texels::F32(d) => d.chunks(n.max(1)).try_for_each(f),
             // read for the call and let go after when not held (what saving does)
-            Texels::Lazy(l) => match l.held.get() {
+            Texels::Lazy(l) => match l.resident() {
                 Some(h) => h.try_for_chunks(n, f),
                 None => l.read().ok_or_else(|| std::io::Error::other("could not read the baked map"))?.try_for_chunks(n, f),
             },
@@ -334,10 +331,29 @@ mod lazy_tests {
         assert_eq!(lazy.release(), 600);
         assert_eq!(lazy.to_f32().as_ref(), values.as_slice());
         assert_eq!(reads.load(Ordering::Relaxed), 3);
-        let attempts = AtomicUsize::new(0);
-        let retry = Texels::lazy(4, Arc::new(move || (attempts.fetch_add(1, Ordering::Relaxed) != 0).then(|| vec![0.5; 4])));
-        assert_eq!(retry.get(3), None);
+    }
+
+    #[test]
+    fn a_failed_map_is_retried_only_for_saving_or_after_release() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let attempts = reads.clone();
+        let mut retry = Texels::lazy(4, Arc::new(move || (attempts.fetch_add(1, Ordering::Relaxed) != 0).then(|| vec![0.5; 4])));
+        for _ in 0..1024 {
+            assert_eq!(retry.get(3), None);
+        }
+        assert!(retry.to_f32().is_empty() && retry.iter().next().is_none());
         assert_eq!(retry.bytes(), 0);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        let mut saved = Vec::new();
+        retry
+            .try_for_chunks::<std::io::Error>(4, |values| {
+                saved.extend_from_slice(values);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(saved, [0.5; 4]);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert_eq!(retry.release(), 0);
         assert_eq!(retry.get(3), Some(0.5));
     }
 }
