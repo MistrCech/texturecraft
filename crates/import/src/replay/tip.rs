@@ -13,8 +13,12 @@
 //!   [`cycle`] renders each.
 //! - A stencil ([`stencil`]): a uniform source is its grey everywhere; a bitmap its red × alpha; a graph its grey output
 //!   at [`STENCIL_SIDE`].
+//!
+//! A tip drawn from its shape (the older round shape, the legacy Gaussian) is drawn once while any step holds it: the
+//! steps of a project share it ([`drawn`]).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 
 use texturecraft_import_reader::blockers::{Blocker, BlockerKey, BlockerKind};
 use texturecraft_import_reader::format_names::LEGACY_ALPHA_SUFFIX;
@@ -102,14 +106,16 @@ fn is_legacy_gaussian(p: &Procedural) -> bool {
 /// [`GAUSSIAN_SIGMA`] (Inferred from the name only, not measured; seen in one project).
 pub fn legacy_gaussian() -> ReplayTip {
     let n = TIP_SIDE as usize;
-    let values: Vec<f32> = (0..n * n)
-        .map(|i| {
-            let u = ((i % n) as f32 + 0.5) / n as f32 * 2.0 - 1.0;
-            let v = ((i / n) as f32 + 0.5) / n as f32 * 2.0 - 1.0;
-            (-(u * u + v * v) / (2.0 * GAUSSIAN_SIGMA * GAUSSIAN_SIGMA)).exp()
-        })
-        .collect();
-    ReplayTip::Image { width: TIP_SIDE, height: TIP_SIDE, values: Arc::from(values) }
+    let values = drawn(DrawnTip::LegacyGaussian, || {
+        (0..n * n)
+            .map(|i| {
+                let u = ((i % n) as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                let v = ((i / n) as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                (-(u * u + v * v) / (2.0 * GAUSSIAN_SIGMA * GAUSSIAN_SIGMA)).exp()
+            })
+            .collect()
+    });
+    ReplayTip::Image { width: TIP_SIDE, height: TIP_SIDE, values }
 }
 
 /// The stamps a dynamic alpha cycles through, and whether the cycle starts at a stamp drawn from the stroke's seed
@@ -244,14 +250,39 @@ pub fn old_round_at(r: f32, hardness: f32) -> f32 {
 /// [`old_round_at`] drawn over the tip's square.
 fn old_round(hardness: f32) -> ReplayTip {
     let n = TIP_SIDE as usize;
-    let values: Vec<f32> = (0..n * n)
-        .map(|i| {
-            let x = ((i % n) as f32 + 0.5) / n as f32 * 2.0 - 1.0;
-            let y = ((i / n) as f32 + 0.5) / n as f32 * 2.0 - 1.0;
-            old_round_at((x * x + y * y).sqrt(), hardness)
-        })
-        .collect();
-    ReplayTip::Image { width: TIP_SIDE, height: TIP_SIDE, values: Arc::from(values) }
+    let values = drawn(DrawnTip::OldRound(hardness.to_bits()), || {
+        (0..n * n)
+            .map(|i| {
+                let x = ((i % n) as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                let y = ((i / n) as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                old_round_at((x * x + y * y).sqrt(), hardness)
+            })
+            .collect()
+    });
+    ReplayTip::Image { width: TIP_SIDE, height: TIP_SIDE, values }
+}
+
+/// A tip drawn from its shape alone, at [`TIP_SIDE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DrawnTip {
+    /// The older round shape at a hardness (its bits).
+    OldRound(u32),
+    LegacyGaussian,
+}
+
+/// The values of the tip `key` (drawn by `draw`), shared with every step still holding the same tip: a project's steps
+/// would otherwise hold one copy each (thousands of 1 MB tips in a large one).
+fn drawn(key: DrawnTip, draw: impl FnOnce() -> Vec<f32>) -> Arc<[f32]> {
+    static DRAWN: Mutex<Option<HashMap<DrawnTip, Weak<[f32]>>>> = Mutex::new(None);
+    let mut guard = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let held = guard.get_or_insert_with(HashMap::new);
+    if let Some(values) = held.get(&key).and_then(Weak::upgrade) {
+        return values;
+    }
+    let values: Arc<[f32]> = Arc::from(draw());
+    held.retain(|_, w| w.strong_count() > 0);
+    held.insert(key, Arc::downgrade(&values));
+    values
 }
 
 /// A bitmap's red × alpha, box-reduced to at most [`MAX_BITMAP_SIDE`] a side; `None` when empty.

@@ -222,6 +222,22 @@ fn tips_follow_the_measured_shapes() {
 }
 
 #[test]
+fn steps_with_the_same_drawn_tip_share_it() {
+    let values = |alpha: Vec<ProjectSource>| {
+        let mut e = effect(PaintTool::Brush);
+        e.alpha = alpha;
+        match of(&e, StepTarget::Content).unwrap().brush.tip {
+            ReplayTip::Image { values, .. } => values,
+            other => panic!("an image, not {other:?}"),
+        }
+    };
+    let (a, b) = (values(vec![shape("shape", hardness(0.3))]), values(vec![shape("shape", hardness(0.3))]));
+    assert!(Arc::ptr_eq(&a, &b), "one copy for the same shape");
+    let c = values(vec![shape("shape", hardness(0.6))]);
+    assert!(!Arc::ptr_eq(&a, &c) && a[..] != c[..], "another hardness draws its own");
+}
+
+#[test]
 fn hostile_values_are_bounded() {
     let mut e = effect(PaintTool::Brush);
     e.opacity = f32::NAN;
