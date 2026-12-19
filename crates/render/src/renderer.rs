@@ -1701,8 +1701,10 @@ impl Renderer {
         let limit = device.limits().max_buffer_size;
         let max_verts = (limit / size_of::<Vertex>() as u64) as usize;
         let max_indices = (limit / size_of::<u32>() as u64) as usize;
-        if vertices.len() > max_verts || mesh.indices.len() > max_indices {
-            self.set_mesh_parts(device, queue, mesh, id, vertices, max_verts, max_indices);
+        let wire = mesh.wire_edges();
+        let edges = wire.iter().map(Vec::len).sum::<usize>();
+        if vertices.len() > max_verts || mesh.indices.len() > max_indices || edges > max_indices / 2 {
+            self.set_mesh_parts((device, queue), mesh, id, vertices, &wire, (max_verts, max_indices));
             return;
         }
         let upload = |label: &str, data: &[u8], usage: wgpu::BufferUsages| upload_buffer(device, queue, label, data, usage);
@@ -1713,7 +1715,7 @@ impl Renderer {
         // Use polygon edges for each material's wireframe
         let mut line_indices: Vec<u32> = Vec::new();
         let mut line_draws = Vec::new();
-        for (material, edges) in mesh.wire_edges().into_iter().enumerate() {
+        for (material, edges) in wire.into_iter().enumerate() {
             let start = line_indices.len() as u32;
             line_indices.extend(edges.into_iter().flat_map(|(a, b)| [a, b]));
             line_draws.push((start, line_indices.len() as u32 - start, material));
@@ -1732,14 +1734,21 @@ impl Renderer {
     /// [`Self::set_mesh`] for a mesh over the buffer limit: its triangles and wireframe in parts of at most
     /// `max_verts` vertices and `max_indices` indices, uploaded one by one. No displacement copy is made (a mesh this
     /// dense is not subdivided).
-    #[allow(clippy::too_many_arguments)]
-    fn set_mesh_parts(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &Mesh, id: u64, verts: Vec<Vertex>, max_verts: usize, max_indices: usize) {
+    fn set_mesh_parts(
+        &mut self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        mesh: &Mesh,
+        id: u64,
+        verts: Vec<Vertex>,
+        wire: &[Vec<(u32, u32)>],
+        (max_verts, max_indices): (usize, usize),
+    ) {
         let draws: Vec<(u32, u32, usize)> = mesh.submeshes.iter().map(|s| (s.start, s.count, s.material)).collect();
         let (lo, hi) = mesh.bounds();
         let (center, radius) = ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1e-3));
         let triangles = mesh.indices.len() / 3;
         let world_per_uv = subdivide::world_per_uv(&verts, &mesh.indices).unwrap_or(radius);
-        let parts = crate::mesh_parts::split(&verts, &mesh.indices, &draws, &mesh.wire_edges(), max_verts, max_indices);
+        let parts = crate::mesh_parts::split(&verts, &mesh.indices, &draws, wire, max_verts, max_indices);
         drop(verts);
         let mut uploaded = parts.into_iter().map(|p| {
             let vb = upload_buffer(device, queue, "tc_vb", bytemuck::cast_slice(&p.verts), wgpu::BufferUsages::VERTEX);

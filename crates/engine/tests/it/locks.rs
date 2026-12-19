@@ -63,6 +63,8 @@ fn a_locked_layer_refuses_content_edits_and_stays_as_it_was() {
         ("layer.set", json!({"layer": paint.0, "heightMask": true})),
         ("layer.set", json!({"layer": paint.0, "geometryMask": {"uvTiles": [1001]}})),
         ("layer.flatten", json!({"layer": paint.0})),
+        ("tool.path", json!({"uvPoints":[[0.1,0.2],[0.9,0.2]]})),
+        ("tool.path", json!({"uvPoints":[[0.1,0.2],[0.9,0.2]],"commit":true})),
     ];
     for (id, p) in edits {
         let err = execute(&mut s, id, &p).expect_err(id).to_string();
@@ -217,6 +219,10 @@ fn geometry_masks_by_uv_tile_through_layer_set() {
     let fill = execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap()["layer"].as_u64().unwrap();
     let r = execute(&mut s, "layer.set", &json!({"layer": fill, "geometryMask": {"uvTiles": [1002]}})).unwrap();
     assert_eq!(r["geometryMask"], json!({"UvTiles": [1002]}));
+    execute(&mut s, "tool.geometryMask", &Value::Null).unwrap();
+    let error = execute(&mut s, "tool.click", &json!({"x":200,"y":200,"viewport":[400,400]})).unwrap_err();
+    assert!(error.to_string().contains("UV tile mask"));
+    assert_eq!(s.doc.project.layer(LayerId(fill)).unwrap().geometry_mask, Some(GeometryMask::UvTiles(vec![1002])));
     s.update();
     let hit = s.pick(Vec2::new(200.0, 200.0), s.viewport).unwrap();
     let (x, y) = ((hit.uv.x * 256.0) as u32, (hit.uv.y * 256.0) as u32);

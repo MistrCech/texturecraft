@@ -57,23 +57,34 @@ pub struct Budget {
     freed: Condvar,
 }
 
+struct Reservation<'a> {
+    budget: &'a Budget,
+    bytes: u64,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
 impl Budget {
     pub fn new(limit: u64) -> Budget {
         Budget { limit, used: Mutex::new(0), freed: Condvar::new() }
     }
 
     /// Waits until `bytes` fit; returns what was reserved (never more than the whole budget).
-    pub fn reserve(&self, bytes: u64) -> u64 {
+    fn reserve(&self, bytes: u64) -> Reservation<'_> {
         let want = bytes.min(self.limit);
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
         while *used > 0 && used.saturating_add(want) > self.limit {
             used = self.freed.wait(used).unwrap_or_else(PoisonError::into_inner);
         }
         *used = used.saturating_add(want);
-        want
+        Reservation { budget: self, bytes: want }
     }
 
-    pub fn release(&self, bytes: u64) {
+    fn release(&self, bytes: u64) {
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
         *used = used.saturating_sub(bytes);
         self.freed.notify_all();
@@ -119,7 +130,7 @@ pub fn run_pool<T: Sync, R: Send>(
                     let Some(item) = items.get(index) else { break };
                     let reserved = budget.reserve(weight(item));
                     let result = work(item);
-                    budget.release(reserved);
+                    drop(reserved);
                     done(item, &result);
                     results.lock().unwrap_or_else(PoisonError::into_inner).push((index, result));
                 }
@@ -224,6 +235,17 @@ mod tests {
             assert_eq!(project_files(&d).len(), 4, "a linked file counts, a linked folder is not walked");
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_unwinding_job_releases_its_reservation() {
+        let budget = Budget::new(8);
+        let stopped = std::panic::catch_unwind(|| {
+            let _reservation = budget.reserve(8);
+            panic!("job failed");
+        });
+        assert!(stopped.is_err());
+        assert_eq!(*budget.used.lock().unwrap(), 0);
     }
 
     #[test]

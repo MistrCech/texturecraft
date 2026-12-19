@@ -153,8 +153,11 @@ pub(crate) fn toggle_part_at(s: &mut Session, screen: texturecraft_geom::glam::V
     if !parts.contains(&part) {
         return Err(bad(cmd, format!("mesh part `{part}` is not in the selected layer's texture set")));
     }
-    // A UV-tile mask is replaced by a part list.
-    let current = s.doc.project.layers.get(&layer).and_then(|l| l.geometry_mask.as_ref()).and_then(|g| g.parts().map(<[String]>::to_vec));
+    let mask = s.doc.project.layer(layer)?.geometry_mask.as_ref();
+    if matches!(mask, Some(GeometryMask::UvTiles(_))) {
+        return Err(bad(cmd, "clear the UV tile mask before toggling individual mesh parts"));
+    }
+    let current = mask.and_then(|g| g.parts().map(<[String]>::to_vec));
     let mut shown = current.unwrap_or_else(|| parts.clone());
     let on = !shown.contains(&part);
     if on {

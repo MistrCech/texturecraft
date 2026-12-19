@@ -632,6 +632,11 @@ impl Session {
         if let Some((effect, index)) = self.tool.path.editing
             && self.paths(effect).and_then(|paths| paths.get(index)).is_some_and(|stored| self.same_as_stored(stored))
         {
+            if self.path_draft.is_some()
+                && let Some((owner, _)) = self.doc.project.effect(effect)
+            {
+                crate::lock_cmds::refuse_locked(&self.doc.project, owner)?;
+            }
             // Camera navigation alone must not replace the pixels the user just previewed
             let mut report = match self.path_draft.take() {
                 Some(draft) => {
@@ -1054,6 +1059,7 @@ impl Session {
 
         // An instance's content and (unless it has its own) mask belong to its source
         let owner = if mask { project.mask_owner(selected) } else { project.content_layer(selected).map_or(selected, |layer| layer.id) };
+        crate::lock_cmds::refuse_locked(project, owner)?;
         let path_id = self.doc.project.alloc_id();
         let layer = self.doc.project.layer_mut(owner)?;
         let path = Effect::new(path_id, EffectKind::Path(Vec::new()));
@@ -1099,6 +1105,9 @@ impl Session {
     /// Replace path `index` of sublayer `eid` (append when out of range) and repaint the
     /// sublayer. Returns what painting that path reported, with the sublayer and index.
     fn put_path(&mut self, eid: LayerId, index: usize, shape: PathShape) -> Result<Value> {
+        if let Some((owner, _)) = self.doc.project.effect(eid) {
+            crate::lock_cmds::refuse_locked(&self.doc.project, owner)?;
+        }
         let index = match self.doc.project.effect_mut(eid) {
             Some(Effect { kind: EffectKind::Path(shapes), .. }) => match shapes.get_mut(index) {
                 Some(slot) => {

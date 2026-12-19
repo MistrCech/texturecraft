@@ -18,8 +18,8 @@ pub(crate) struct MeshPart {
 const NONE: (u32, u32) = (u32::MAX, u32::MAX);
 
 /// `verts`/`indices` drawn by `draws`, with the wireframe edges per material `wire`, split into parts of at most
-/// `max_verts` vertices and `max_indices` triangle indices (each at least a triangle's worth). A part may hold a few
-/// vertices more than `max_verts` for the wireframe's edges crossing parts; callers leave headroom for them.
+/// `max_verts` vertices and `max_indices` indices per buffer (each at least a triangle's worth).
+/// Edges that cannot fit in a triangle part are uploaded in wire-only parts.
 pub(crate) fn split(verts: &[Vertex], indices: &[u32], draws: &[Draw], wire: &[Vec<(u32, u32)>], max_verts: usize, max_indices: usize) -> Vec<MeshPart> {
     let (max_verts, max_indices) = (max_verts.max(3), max_indices.max(3));
     let mut parts: Vec<MeshPart> = Vec::new();
@@ -58,13 +58,25 @@ pub(crate) fn split(verts: &[Vertex], indices: &[u32], draws: &[Draw], wire: &[V
     }
     // the wireframe: each edge in the part holding its first end, the other end copied in when it is elsewhere
     for (material, edges) in wire.iter().enumerate() {
-        let firsts: Vec<u32> = parts.iter().map(|p| p.lines.len() as u32).collect();
+        let mut firsts: Vec<u32> = parts.iter().map(|p| p.lines.len() as u32).collect();
         for &(a, b) in edges {
             let (Some(&(pa, la)), Some(&(pb, lb))) = (slot.get(a as usize), slot.get(b as usize)) else { continue };
             if (pa, la) == NONE || (pb, lb) == NONE {
                 continue;
             }
             let Some(p) = parts.get_mut(pa as usize) else { continue };
+            if p.lines.len() + 2 > max_indices || (pa != pb && p.verts.len() == max_verts) {
+                if parts.last().is_none_or(|last| !last.indices.is_empty() || last.verts.len() + 2 > max_verts || last.lines.len() + 2 > max_indices) {
+                    parts.push(MeshPart::default());
+                    firsts.push(0);
+                }
+                if let Some(wire_part) = parts.last_mut() {
+                    let first = wire_part.verts.len() as u32;
+                    wire_part.verts.extend([verts[a as usize], verts[b as usize]]);
+                    wire_part.lines.extend([first, first + 1]);
+                }
+                continue;
+            }
             let lb = if pa == pb {
                 lb
             } else {
@@ -122,7 +134,7 @@ mod tests {
         assert_eq!(whole[0].draws, vec![(0, 18, 0), (18, 12, 1)]);
         let parts = split(&verts, &indices, &draws, &wire, 5, 100);
         assert!(parts.len() > 1);
-        assert!(parts.iter().all(|p| p.verts.len() <= 6), "within the limit but for the wireframe's copies");
+        assert!(parts.iter().all(|p| p.verts.len() <= 5));
         assert_eq!(triangles(&parts), triangles(&whole), "the same triangles in the same order");
         // every edge drawn once, between the same positions
         let edges = |ps: &[MeshPart]| {
@@ -139,7 +151,11 @@ mod tests {
         };
         assert_eq!(edges(&parts), edges(&whole));
         let parts = split(&verts, &indices, &draws, &wire, 100, 6);
-        assert!(parts.iter().all(|p| p.indices.len() <= 6) && triangles(&parts) == triangles(&whole));
+        assert!(parts.iter().all(|p| p.indices.len() <= 6 && p.lines.len() <= 6) && triangles(&parts) == triangles(&whole));
+        assert_eq!(edges(&parts), edges(&whole));
+        let tight = split(&verts, &indices, &draws, &wire, 3, 3);
+        assert!(tight.iter().all(|p| p.verts.len() <= 3 && p.lines.len() <= 3 && p.indices.len() <= 3));
+        assert_eq!(edges(&tight), edges(&whole));
     }
 
     #[test]

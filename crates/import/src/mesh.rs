@@ -51,9 +51,23 @@ pub fn mesh_of(scene: &SceneMesh) -> Result<Mesh, String> {
     }
     if need_normals {
         mesh.compute_normals();
+        let mut offset = 0;
+        for part in &scene.parts {
+            for (dst, normal) in mesh.normals[offset..].iter_mut().zip(&part.normals) {
+                *dst = Vec3::from_array(*normal);
+            }
+            offset += part.positions.len();
+        }
     }
-    if need_tangents || need_normals {
+    if need_tangents {
         mesh.compute_tangents();
+        let mut offset = 0;
+        for part in &scene.parts {
+            for (dst, tangent) in mesh.tangents[offset..].iter_mut().zip(&part.tangents) {
+                *dst = Vec4::from_array(*tangent);
+            }
+            offset += part.positions.len();
+        }
     }
     mesh.validate().map_err(|e| e.to_string())?;
     Ok(mesh)
@@ -168,6 +182,17 @@ mod tests {
         merge_slots(&mut mesh, 0, &[1]);
         assert!(mesh.submeshes.iter().all(|s| s.material == 0));
         assert_eq!(mesh.triangles_of(0).count(), 2);
+    }
+
+    #[test]
+    fn missing_attributes_do_not_replace_the_other_parts_basis() {
+        let mut supplied = part(0, true);
+        supplied.normals = vec![[0.0, 1.0, 0.0]; 3];
+        supplied.tangents = vec![[0.0, 0.0, 1.0, -1.0]; 3];
+        let scene = SceneMesh { materials: vec!["a".into(), "b".into()], parts: vec![part(0, false), supplied] };
+        let mesh = mesh_of(&scene).unwrap();
+        assert_eq!(mesh.normals[3], Vec3::Y);
+        assert_eq!(mesh.tangents[3], Vec3::Z.extend(-1.0));
     }
 
     #[test]

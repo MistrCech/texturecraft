@@ -372,6 +372,7 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
         for e in g.effects.iter().filter(|e| e.is_enabled()) {
             match e {
                 ProjectEffect::PolygonFill(p) => fills.push(p),
+                ProjectEffect::Paint(p) if p.stroke_count() == 0 => {}
                 _ => return false,
             }
         }
