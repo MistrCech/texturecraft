@@ -962,6 +962,39 @@ fn a_source_along_path_dabs_is_read_in_the_last_dabs_square() {
 }
 
 #[test]
+fn a_graph_stamped_into_small_dabs_is_read_prefiltered() {
+    let mesh = wall();
+    let c = RES / 2;
+    // a render of stripes one pixel wide, 200 a side: a dab 12.8 texels across holds 15.6 of its pixels in each texel
+    let mut stripes = TileImage::new(200, 200, 4);
+    for y in 0..200 {
+        for x in 0..200 {
+            stripes.set(x, y, &[texturecraft_texel::to_u16(if x % 2 == 0 { 0.0 } else { 1.0 }), 0, 0, 65535]);
+        }
+    }
+    let cooked = Arc::new(texturecraft_compose::Cooked::new(BTreeMap::from([("o".to_string(), stripes)]), Default::default()));
+    let graph = ReplaySource::Texels(Arc::new(ReplayTexels::Graph { cooked, output: Some("o".into()), alpha: None }));
+    let mut s = step(PaintMode::Paint, vec![]);
+    s.brush.radius = 0.1;
+    s.brush.spacing = 3.0;
+    s.brush.tip = ReplayTip::Image { width: 1, height: 1, values: Arc::from(vec![1.0]) };
+    s.paths = vec![line_path([-0.6, 0.0], [0.7, 0.0])];
+    // each texel's size in the dab's square: one texel of the 12.8
+    let set = wall_set(&mesh);
+    let tip = Tip::of(&s.brush).unwrap();
+    let dabs = path_dabs(&set, &s.brush, &tip, &s.paths[0]);
+    let places = dab_places(&set, &s.brush, &tip, &dabs);
+    let at = places[&set.index(c, c)];
+    assert!((at.footprint - 1.0 / 12.8).abs() < 0.01, "{at:?}");
+    // the stripes average out to their grey instead of reading as noise
+    let out = replay(&mesh, &[source_job(s, graph)]);
+    for x in c - 4..=c + 4 {
+        let (v, cover) = roughness_at(&out[0], x, c);
+        assert!(cover > 0.9 && (v - 0.5).abs() < 0.05, "{x}: {v} {cover}");
+    }
+}
+
+#[test]
 fn projection_painting_on_content_lays_each_channels_source_on_the_view() {
     let mesh = wall();
     // the image spans the view, its left half dark: in the 2D view the texture's left, in the 3D view the wall's left

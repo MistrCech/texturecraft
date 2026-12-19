@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use rayon::prelude::*;
-use texturecraft_compose::graphs::{RenderEnv, at_texel, graph_to_channel, sample};
+use texturecraft_compose::graphs::{RenderEnv, at_texel, graph_to_channel};
 use texturecraft_compose::{Cooked, GraphStore, ImageRes};
 use texturecraft_core::{ChannelKind, GraphInput, GraphRef, lum};
 
@@ -58,13 +58,15 @@ impl ReplayTexels {
     }
 
     /// The value at place `uv` of the source's own image (0..1 repeating, rows down), as a channel of `kind` holds it,
-    /// with the source's coverage there (a graph's coverage output, an image's alpha).
-    pub fn at_uv(&self, kind: ChannelKind, uv: [f32; 2]) -> Option<([f32; 3], f32)> {
+    /// with the source's coverage there (a graph's coverage output, an image's alpha). `footprint` is the reading texel's
+    /// size in the image (0: not known): a graph is read prefiltered over it ([`Cooked::sample_filtered`]).
+    pub fn at_uv(&self, kind: ChannelKind, uv: [f32; 2], footprint: f32) -> Option<([f32; 3], f32)> {
         match self {
             ReplayTexels::Image(image) => Some(image_value(image, kind, image.sample(uv[0], uv[1]))),
             ReplayTexels::Graph { cooked, output, alpha } => {
-                let v = sample(cooked.output(output.as_deref())?, uv[0], uv[1]);
-                let a = alpha.as_deref().and_then(|a| cooked.output(Some(a))).map_or(1.0, |img| sample(img, uv[0], uv[1])[0]);
+                let read = |name: Option<&str>| cooked.sample_filtered(name, uv[0], uv[1], footprint);
+                let v = read(output.as_deref())?;
+                let a = alpha.as_deref().and_then(|a| read(Some(a))).map_or(1.0, |s| s[0]);
                 Some((graph_to_channel(kind, v, cooked.is_linear(output.as_deref())), if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 }))
             }
         }

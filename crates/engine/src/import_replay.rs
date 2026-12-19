@@ -476,7 +476,7 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
                 Some(ribbon) => {
                     let laid = lay_ribbon(set, ribbon, &tip, path, &mut canvas);
                     if !sources.is_empty() {
-                        places.extend(laid.into_iter().map(|(x, y, at)| (set.index(x, y), at)));
+                        places.extend(laid.into_iter().map(|(x, y, uv)| (set.index(x, y), Place { uv, footprint: 0.0 })));
                     }
                 }
                 None => {
@@ -573,8 +573,9 @@ impl Sources {
 /// Where a stroke's texels read the step's sources.
 enum Reading<'a> {
     /// At a place of the source's own image by texel index (a path's texels: the place on the band or in the tip's
-    /// square of the last dab reaching the texel, 0..1 rows down); texels without one read it texel for texel.
-    Places(HashMap<usize, [f32; 2]>),
+    /// square of the last dab reaching the texel, 0..1 rows down), with the texel's size there (0: not known); texels
+    /// without one read it texel for texel.
+    Places(HashMap<usize, Place>),
     /// Projection painting on content: where the texel lies on the stroke's view, through the matrix to the image's
     /// place (y up); nothing outside the image or behind the camera.
     View(OnView<'a>, Mat3),
@@ -585,7 +586,7 @@ impl Reading<'_> {
     fn read(&self, set: &SetMesh, source: &ReplayTexels, kind: ChannelKind, x: u32, y: u32) -> Option<([f32; 3], f32)> {
         match self {
             Reading::Places(places) => match places.get(&set.index(x, y)) {
-                Some(at) => source.at_uv(kind, *at),
+                Some(at) => source.at_uv(kind, at.uv, at.footprint),
                 None => {
                     let (x, y, size) = set.tile_texel(x, y);
                     source.at_texel(kind, x, y, size)
@@ -596,29 +597,55 @@ impl Reading<'_> {
                 let p = *to_image * Vec3::new(ndc.x, ndc.y, 1.0);
                 // the image's rows run down
                 let uv = [p.x, 1.0 - p.y];
-                uv.iter().all(|v| (0.0..=1.0).contains(v)).then(|| source.at_uv(kind, uv)).flatten()
+                uv.iter().all(|v| (0.0..=1.0).contains(v)).then(|| source.at_uv(kind, uv, 0.0)).flatten()
             }
         }
     }
 }
 
+/// A texel's place in a source's own image (0..1, rows down) and its size there: how far the place moves from the texel
+/// to the next (0: not known, read unfiltered).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Place {
+    uv: [f32; 2],
+    footprint: f32,
+}
+
 /// The places in the tip's square of path `dabs` (laid in order: a later dab's place wins) for the texels each reaches:
-/// `0.5 + offset·x / 2r` along the tip's columns, `0.5 + offset·y / 2r` down its rows (measured replay rule).
-fn dab_places(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, dabs: &[Stamp]) -> HashMap<usize, [f32; 2]> {
+/// `0.5 + offset·x / 2r` along the tip's columns, `0.5 + offset·y / 2r` down its rows (measured replay rule). Each
+/// texel's size in the square is how far the place moves to its neighbours in the same dab (the nearer of the two along
+/// each axis, the larger axis): a material stamped into a dab a few texels wide is read prefiltered, as a GPU reads a
+/// minified texture, not point-sampled into noise.
+fn dab_places(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, dabs: &[Stamp]) -> HashMap<usize, Place> {
     let mut places = HashMap::new();
+    let mut dab: HashMap<(u32, u32), [f32; 2]> = HashMap::new();
     for d in dabs {
         if d.radius.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             continue;
         }
+        dab.clear();
         let texels = footprint(&raster_ctx(set, brush, set.center, tip.shape_of(d.seed, 0)), d);
         for (x, y, _) in texels {
             let i = set.index(x, y);
             let Some(surface) = set.gbuf.surface(&set.mesh, i) else { continue };
             let off = surface.pos - d.center;
             let (u, v) = (0.5 + off.dot(d.tangent) / (2.0 * d.radius), 0.5 - off.dot(d.bitangent) / (2.0 * d.radius));
-            if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-                places.insert(i, [u, v]);
+            dab.insert((x, y), [u, v]);
+        }
+        for (&(x, y), &[u, v]) in &dab {
+            if !((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)) {
+                continue;
             }
+            let step = |dx: i64, dy: i64| {
+                let n = (u32::try_from(i64::from(x) + dx).ok()?, u32::try_from(i64::from(y) + dy).ok()?);
+                dab.get(&n).map(|[nu, nv]| (nu - u).hypot(nv - v))
+            };
+            let axis = |a: Option<f32>, b: Option<f32>| match (a, b) {
+                (Some(a), Some(b)) => a.min(b),
+                (a, b) => a.or(b).unwrap_or(0.0),
+            };
+            let size = axis(step(1, 0), step(-1, 0)).max(axis(step(0, 1), step(0, -1)));
+            places.insert(set.index(x, y), Place { uv: [u, v], footprint: if size.is_finite() { size } else { 0.0 } });
         }
     }
     places
@@ -891,7 +918,7 @@ fn lay_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, start: usize, eye: Ve
 
 /// A 3D-view stroke laid as [`lay_mesh_stroke`] lays it, with each texel's place in the square of the last dab reaching
 /// it (as a path's dabs give them). `None` for a stroke of another space or without a camera: nothing laid.
-fn lay_stamped_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) -> Option<HashMap<usize, [f32; 2]>> {
+fn lay_stamped_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) -> Option<HashMap<usize, Place>> {
     let StrokeSpace::Mesh { view, projection } = &stroke.space else { return None };
     let camera = ViewCamera::new(view, projection, set.center, set.radius)?;
     let (eye, start) = (camera.orbit.eye(), tip.start(stroke.seed));
