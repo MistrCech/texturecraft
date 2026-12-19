@@ -2505,7 +2505,8 @@ fn mask_anchors(m: &Mask) -> impl Iterator<Item = LayerId> + '_ {
 
 /// Mask `mask` of layer `id` up to effect `index` at the texels of `region` outside the UV islands (those `padding`
 /// sends elsewhere), written into `given`: evaluated at the texel itself for what filters give there, with the surface
-/// (position, normal, UV) of the nearest island texel for what fills and generators read and that texel's paint.
+/// (position, normal, UV) of the nearest island texel for what fills, generators and graphs read (a graph laid on 1:1
+/// at that texel) and that texel's paint.
 #[allow(clippy::too_many_arguments)]
 fn mask_outside(
     inp: &EvaluationInputs,
@@ -2559,6 +2560,7 @@ fn mask_outside(
                     };
                     let mut texel = Texel::new(inp, x, y, ((sy % TILE) * TILE + sx % TILE) as usize, 0.0);
                     texel.coords = Some(surface);
+                    texel.surface_texel = Some((sx, sy));
                     if !full.is_empty() {
                         texel.anchors_below(full, (id, place.instance));
                     }
@@ -4144,6 +4146,9 @@ struct Texel<'a, 'b> {
     o: usize,
     res: u32,
     coords: Option<Coords>,
+    /// The island texel whose surface this texel outside the islands takes (`mask_outside`): what is laid on 1:1
+    /// is read there, as everything else read at the surface
+    surface_texel: Option<(u32, u32)>,
     stroke: f32,
     /// `eval` stops when it reaches this layer.
     stop: Option<(LayerId, usize)>,
@@ -4204,6 +4209,7 @@ impl<'a, 'b> Texel<'a, 'b> {
             o,
             res: inp.gbuf.width,
             coords: None,
+            surface_texel: None,
             stroke,
             stop: None,
             anchors: Vec::new(),
@@ -4644,7 +4650,8 @@ impl<'a, 'b> Texel<'a, 'b> {
         // Laid on 1:1: the very texel (the render covers the texture set; interpolated mesh UVs would blur it at island
         // edges and seams)
         if laid_one_to_one(projection) {
-            return Some(graphs::at_texel(image, self.x, self.y, (self.inp.gbuf.width, self.inp.gbuf.height)));
+            let (x, y) = self.surface_texel.unwrap_or((self.x, self.y));
+            return Some(graphs::at_texel(image, x, y, (self.inp.gbuf.width, self.inp.gbuf.height)));
         }
 
         let (coords, _) = self.projected(projection);
@@ -7977,6 +7984,36 @@ mod tests {
         let at = |x: u32| out.value(Channel::Roughness, x, 20)[0];
         assert!(at(30) > 0.05 && at(30) < 0.95, "blurred: {}", at(30));
         assert!(at(31) >= at(30) - 1e-3, "as strong at the border as inside: {} at the border, {} inside", at(31), at(30));
+    }
+
+    #[test]
+    fn a_mask_filter_reads_a_one_to_one_graph_at_the_nearest_island_texel_outside_the_islands() {
+        // a graph laid on 1:1 reading the UV mask is white on the island and black beyond it; the reference app's filter
+        // reads it at the nearest island texel there, so a blur keeps it white up to the border (measured on Mayu
+        // Tora's paw pads, a UV border distance blurred)
+        let mut graphs = GraphStore::default();
+        let pass = graphs.add_text("format 3\nsize 64\nnode 1 input idx=0 gray=1\nnode 2 levels_mid in=@1\noutput out 2\n");
+        let blur = graphs.add_text("format 3\nsize 64\nnode 1 input idx=0\nnode 2 box_blur in=@1 intensity=8\noutput out 2\n");
+        let mut f = fixture();
+        f.project.rules = CompositeRules::measured(HeightNormal::Native);
+        // the plane's UVs squeezed into the left half: the right half of the texture is outside every island
+        f.mesh.uvs.iter_mut().for_each(|uv| uv.x *= 0.5);
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64);
+        let id = fill_layer(&mut f.project, [1.0; 3], 1.0);
+        let mut island = GraphRef::new(pass, "pass");
+        island.inputs.insert(0, GraphInput::UvMask);
+        let island = Effect::new(f.project.alloc_id(), EffectKind::Graph { graph: island, projection: Projection::default() });
+        let mut filter = GraphRef::new(blur, "blur");
+        filter.inputs.insert(0, GraphInput::Stack { channel: None });
+        let mut blurred = Effect::new(f.project.alloc_id(), EffectKind::Graph { graph: filter, projection: Projection::default() });
+        blurred.blend = BlendMode::Replace;
+        let mut mask = Mask::new(MaskBackground::Black);
+        mask.effects = vec![island, blurred];
+        f.project.layer_mut(id).unwrap().mask = Some(mask);
+        let out = run_with(&f, &graphs);
+        let at = |x: u32| out.value(Channel::Roughness, x, 20)[0];
+        assert!(at(20) > 0.99, "inside: {}", at(20));
+        assert!(at(31) > 0.99, "white up to the border: {}", at(31));
     }
 
     #[test]
