@@ -63,6 +63,24 @@ use texturecraft_graph::tex::Tex;
 
 const NCH: usize = Channel::ALL.len();
 
+/// [`Channel::default_value`] of every channel, by its index: a texel reads them for every folder it composites, and
+/// the call showed in profiles
+const DEFAULTS: [[f32; 3]; NCH] = {
+    let mut d = [[0.0; 3]; NCH];
+    let mut i = 0;
+    while i < NCH {
+        d[i] = Channel::ALL[i].default_value();
+        i += 1;
+    }
+    d
+};
+
+thread_local! {
+    /// Anchor buffers of the texels done on this thread, for the next ones: every texel records its anchors afresh,
+    /// and growing a new buffer for each showed in profiles
+    static ANCHOR_BUFFERS: std::cell::RefCell<Vec<Vec<(LayerId, Acc, bool)>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Coverage past which a symmetric fill's remaining copies would not show under the ones above
 const COVERED: f32 = 0.9999;
 
@@ -84,7 +102,7 @@ struct Acc {
 impl Acc {
     /// The channel defaults, covering nothing.
     fn defaults() -> Acc {
-        Acc { v: Channel::ALL.map(Channel::default_value), cov: [0.0; NCH] }
+        Acc { v: DEFAULTS, cov: [0.0; NCH] }
     }
 
     /// What an anchor point inside a mask records: the mask's value on every channel, fully covered.
@@ -4226,6 +4244,17 @@ impl<'t> Tape<'t> {
 /// Each channel's content (value and coverage) where the layer has one
 type ChannelContents = [Option<([f32; 3], f32)>; NCH];
 
+impl Drop for Texel<'_, '_> {
+    /// Hands the anchor buffer, emptied, to the next texel on this thread ([`ANCHOR_BUFFERS`])
+    fn drop(&mut self) {
+        let mut anchors = std::mem::take(&mut self.anchors);
+        if anchors.capacity() > 0 {
+            anchors.clear();
+            let _ = ANCHOR_BUFFERS.try_with(|b| b.borrow_mut().push(anchors));
+        }
+    }
+}
+
 impl<'a, 'b> Texel<'a, 'b> {
     fn new(inp: &'b EvaluationInputs<'a>, x: u32, y: u32, o: usize, stroke: f32) -> Self {
         Texel {
@@ -4238,7 +4267,7 @@ impl<'a, 'b> Texel<'a, 'b> {
             surface_texel: None,
             stroke,
             stop: None,
-            anchors: Vec::new(),
+            anchors: ANCHOR_BUFFERS.try_with(|b| b.borrow_mut().pop()).ok().flatten().unwrap_or_default(),
             below: None,
             lit: None,
             tape: Tape::Off,
@@ -5818,7 +5847,7 @@ impl<'a, 'b> Texel<'a, 'b> {
                 };
                 match below {
                     Some((below_value, below_coverage)) if chan_plan.rules.is_measured() => {
-                        let empty = Channel::ALL.get(chan_plan.ch).map_or([0.0; 3], |channel| channel.default_value());
+                        let empty = DEFAULTS.get(chan_plan.ch).copied().unwrap_or([0.0; 3]);
                         let below_coverage = if below_coverage.is_finite() { below_coverage.clamp(0.0, 1.0) } else { 0.0 };
                         let below_value =
                             if below_coverage > 0.0 { [0, 1, 2].map(|i| (below_value[i] - empty[i] * (1.0 - below_coverage)) / below_coverage) } else { empty };
@@ -6048,8 +6077,8 @@ fn isolates(c: &ChanPlan) -> bool {
 fn group_start(acc: &Acc, chans: &[ChanPlan]) -> Acc {
     let mut inner = *acc;
     for c in chans.iter().filter(|c| isolates(c)) {
-        if let (Some(slot), Some(cov), Some(d)) = (inner.v.get_mut(c.ch), inner.cov.get_mut(c.ch), Channel::ALL.get(c.ch)) {
-            *slot = d.default_value();
+        if let (Some(slot), Some(cov), Some(d)) = (inner.v.get_mut(c.ch), inner.cov.get_mut(c.ch), DEFAULTS.get(c.ch)) {
+            *slot = *d;
             *cov = 0.0;
         }
     }
@@ -6066,7 +6095,7 @@ fn mix_group(acc: &mut Acc, inner: &Acc, chans: &[ChanPlan], m: f32) {
         let (v, cov) = if isolates(c) {
             // The folder's composite over nothing at its coverage: straight for the blend, as it shows (over the
             // channel default) for replace, which lays the whole composite.
-            let empty = Channel::ALL.get(c.ch).map_or([0.0; 3], |d| d.default_value());
+            let empty = DEFAULTS.get(c.ch).copied().unwrap_or([0.0; 3]);
             let top = if c.blend == BlendMode::Replace || bc <= 0.0 { b } else { [0, 1, 2].map(|i| (b[i] - empty[i] * (1.0 - bc)) / bc) };
             mix_over(c.blend, a, ac, top, bc, c.opacity * m, empty, c.unit, c.comps)
         } else {
@@ -6084,7 +6113,7 @@ fn mix_group(acc: &mut Acc, inner: &Acc, chans: &[ChanPlan], m: f32) {
 fn apply(acc: &mut Acc, c: &ChanPlan, v: [f32; 3], cov: f32, mask: f32) {
     let Some(a) = acc.get(c.ch).copied() else { return };
     if c.rules.is_measured() {
-        let (Some(&below), Some(empty)) = (acc.cov.get(c.ch), Channel::ALL.get(c.ch).map(|d| d.default_value())) else { return };
+        let (Some(&below), Some(&empty)) = (acc.cov.get(c.ch), DEFAULTS.get(c.ch)) else { return };
         let (out, out_cov) = if c.from_below {
             // An effect layer's content is the stack below carried on: it takes the stack's place, value and
             // coverage, by the layer's strength.
@@ -6491,7 +6520,7 @@ fn composite_block<T: Copy + Default + Send + Sync>(
                                 texel.eval(&nodes, &mut acc);
                             }
                         }
-                        anchors = texel.anchors;
+                        anchors = std::mem::take(&mut texel.anchors);
                         anchors.clear();
                     }
                     for (lane, buffer) in lanes.iter().zip(&mut channel_buffers) {

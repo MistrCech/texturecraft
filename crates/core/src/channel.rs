@@ -265,7 +265,7 @@ impl Channel {
     }
 
     /// The value a texel has when no layer covers it.
-    pub fn default_value(self) -> [f32; 3] {
+    pub const fn default_value(self) -> [f32; 3] {
         match self {
             Channel::BaseColor => [0.5, 0.5, 0.5],
             Channel::Metallic | Channel::Height | Channel::Emissive => [0.0; 3],

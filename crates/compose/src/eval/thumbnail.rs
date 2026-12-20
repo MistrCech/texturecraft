@@ -29,13 +29,14 @@ pub(crate) fn composite_layer(inputs: &Inputs, layer: LayerId, channel: Channel)
                 // Evaluate masks against the real backdrop, then show only this folder's contribution
                 texel.tape = Tape::Record(std::mem::take(&mut recorded));
                 texel.eval(&nodes, &mut backdrop);
-                if let Tape::Record(samples) = texel.tape {
+                if let Tape::Record(samples) = std::mem::replace(&mut texel.tape, Tape::Off) {
                     recorded = samples;
                 }
 
                 let mut isolated = Texel::new(inputs, x, y, offset, 0.0);
                 isolated.tape = Tape::Replay(&recorded, 0);
                 isolated.eval(&nodes, &mut values);
+                drop(isolated);
                 recorded.clear();
             } else {
                 texel.eval(&nodes, &mut values);
