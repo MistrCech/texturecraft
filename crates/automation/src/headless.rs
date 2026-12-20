@@ -181,7 +181,14 @@ impl Headless {
     /// brush presets, the window's GPU baker); [`Self::into_session`] hands it back.
     pub fn confined(session: Session, workspace: AuthorizedWorkspace) -> Headless {
         // Agents reach only their folders, so the user's library folders stay with local use
-        Headless { session, fs: Filesystem::Workspace(workspace), gpu: None, gpu_graphs: false, background: DesktopPrefs::default().background, library_folders: Vec::new() }
+        Headless {
+            session,
+            fs: Filesystem::Workspace(workspace),
+            gpu: None,
+            gpu_graphs: false,
+            background: DesktopPrefs::default().background,
+            library_folders: Vec::new(),
+        }
     }
 
     /// The session, for the window to keep after [`Self::confined`].
