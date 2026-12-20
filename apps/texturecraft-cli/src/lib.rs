@@ -156,10 +156,15 @@ fn print(out: &mut dyn Write, v: &Value) {
 }
 
 /// A trusted local session on `input`: a project, a mesh file or `builtin:<id>`.
-fn open(input: &Path, resolution: Option<u32>, prefs: &DesktopPrefs) -> Result<Headless, CliError> {
+/// `input` in a new session; with `cook`, its material graphs cook on the GPU as in the app (GPU (Automatic)), unless the
+/// adapter is a software or GL one
+fn open(input: &Path, resolution: Option<u32>, prefs: &DesktopPrefs, cook: bool) -> Result<Headless, CliError> {
     const DEFAULT_BUILTIN_RESOLUTION: u32 = 1024;
 
     let mut headless = Headless::with_prefs(Headless::default_session()?, Filesystem::TrustedLocal, prefs);
+    if cook {
+        headless.cook_graphs_on_gpu();
+    }
     match input.to_str().and_then(|text| text.strip_prefix("builtin:")) {
         Some(id) => {
             headless.command_run("project.new", json!({"mesh": id, "resolution": resolution.unwrap_or(DEFAULT_BUILTIN_RESOLUTION), "name": id})).map(|_| ())?
@@ -215,7 +220,7 @@ fn info(args: &InfoArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> Result<()
         return Ok(());
     }
 
-    let headless = open(&args.input, None, prefs)?;
+    let headless = open(&args.input, None, prefs, false)?;
     let mut inspection = headless.inspect();
     inspection["file"] = json!(file);
     inspection["kind"] = json!("project");
@@ -234,7 +239,7 @@ fn info(args: &InfoArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> Result<()
 }
 
 fn commands(args: &CommandsArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> Result<(), CliError> {
-    let headless = open(Path::new("builtin:cube"), Some(128), prefs)?;
+    let headless = open(Path::new("builtin:cube"), Some(128), prefs, false)?;
     let list = headless.command_list(args.filter.as_deref());
     if args.json {
         print(out, &list);
@@ -250,7 +255,7 @@ fn commands(args: &CommandsArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> R
 }
 
 fn run_command(args: &RunArgs, prefs: &DesktopPrefs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
-    let mut headless = open(&args.input, None, prefs)?;
+    let mut headless = open(&args.input, None, prefs, true)?;
     print(out, &headless.command_run(&args.id, args.params.clone().unwrap_or_else(|| json!({})))?);
     match &args.output {
         Some(path) => save(&mut headless, path, err),
@@ -272,7 +277,7 @@ fn batch(args: &BatchArgs, prefs: &DesktopPrefs, out: &mut dyn Write, err: &mut 
     let input = path_field("open")?.unwrap_or("builtin:material_ball");
     let output = path_field("save")?;
 
-    let mut headless = open(Path::new(input), None, prefs)?;
+    let mut headless = open(Path::new(input), None, prefs, true)?;
     let reply = headless.batch(steps);
     print(out, &reply);
     if let Some(failure) = reply.get("failed").filter(|failure| !failure.is_null()) {
@@ -299,7 +304,7 @@ fn bake(args: &BakeArgs, prefs: &DesktopPrefs, out: &mut dyn Write, err: &mut dy
     if !args.maps.is_empty() {
         params["maps"] = json!(args.maps.iter().map(|m| m.trim()).filter(|m| !m.is_empty()).collect::<Vec<_>>());
     }
-    let mut headless = open(&args.input, None, prefs)?;
+    let mut headless = open(&args.input, None, prefs, true)?;
     headless.command_run("bake.run", params)?;
     save(&mut headless, target, err)?;
     print(out, &headless.inspect()["textureSets"]);
@@ -318,7 +323,7 @@ fn export(args: &ExportArgs, prefs: &DesktopPrefs, out: &mut dyn Write, err: &mu
         params["size"] = json!(v);
     }
     render_budget(&args.budget);
-    let mut headless = open(&args.input, None, prefs)?;
+    let mut headless = open(&args.input, None, prefs, true)?;
     if let Some(budget) = args.frame_budget_ms
         && !frames(&mut headless, budget, args.frame_limit_s, err)
     {
@@ -416,7 +421,7 @@ fn import(a: &ImportArgs, prefs: &DesktopPrefs, out: &mut dyn Write, err: &mut d
         return import_folder(a, prefs, target);
     }
     let p = import_params(&a.flags, Some(a), &a.input)?;
-    let mut h = open(Path::new("builtin:cube"), Some(128), prefs)?;
+    let mut h = open(Path::new("builtin:cube"), Some(128), prefs, true)?;
     let reply = h.command_run("file.importProject", p)?;
     print(out, &json!({"file": unicode(&a.input)?, "import": reply.get("import").cloned().unwrap_or(Value::Null)}));
     save(&mut h, target, err)
@@ -426,7 +431,7 @@ fn import(a: &ImportArgs, prefs: &DesktopPrefs, out: &mut dyn Write, err: &mut d
 /// saved); prints the import summary and every locked layer and placeholder with its reasons.
 fn census(a: &ImportArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> Result<(), CliError> {
     let p = import_params(&a.flags, Some(a), &a.input)?;
-    let mut h = open(Path::new("builtin:cube"), Some(128), prefs)?;
+    let mut h = open(Path::new("builtin:cube"), Some(128), prefs, false)?;
     let reply = h.command_run("file.importProject", p)?;
     let locks = h.inspect().get("locks").cloned().unwrap_or(Value::Null);
     print(out, &json!({"file": unicode(&a.input)?, "import": reply.get("import").cloned().unwrap_or(Value::Null), "locks": locks}));
@@ -442,7 +447,7 @@ fn import_folder(a: &ImportArgs, prefs: &DesktopPrefs, out: &Path) -> Result<(),
     import_params(&a.flags, Some(a), &a.input)?;
     batch_import::convert_folder(&a.input, out, jobs, |file, target| {
         let p = import_params(&a.flags, Some(a), file).map_err(|e| e.to_string())?;
-        let mut h = open(Path::new("builtin:cube"), Some(128), prefs).map_err(|e| e.to_string())?;
+        let mut h = open(Path::new("builtin:cube"), Some(128), prefs, true).map_err(|e| e.to_string())?;
         let reply = h.command_run("file.importProject", p).map_err(|e| e.to_string())?;
         h.save(Some(&target.display().to_string())).map_err(|e| e.to_string())?;
         Ok(reply.get("import").cloned().unwrap_or(Value::Null))
@@ -453,9 +458,9 @@ fn import_folder(a: &ImportArgs, prefs: &DesktopPrefs, out: &Path) -> Result<(),
 fn verify(a: &VerifyArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> Result<(), CliError> {
     render_budget(&a.flags.budget);
     let mut h = match &a.imported {
-        Some(imported) => open(imported, None, prefs)?,
+        Some(imported) => open(imported, None, prefs, true)?,
         None => {
-            let mut h = open(Path::new("builtin:cube"), Some(128), prefs)?;
+            let mut h = open(Path::new("builtin:cube"), Some(128), prefs, true)?;
             h.command_run("file.importProject", import_params(&a.flags, None, &a.original)?)?;
             h
         }
@@ -491,7 +496,7 @@ fn render(args: &RenderArgs, prefs: &DesktopPrefs, err: &mut dyn Write) -> Resul
         bounces: args.bounces,
         cpu: args.cpu,
     };
-    let mut headless = open(&args.input, None, prefs)?;
+    let mut headless = open(&args.input, None, prefs, true)?;
     if let Some(name) = &args.camera {
         headless.command_run("camera.select", json!({ "name": name }))?;
     }
@@ -509,7 +514,7 @@ fn new(args: &NewArgs, prefs: &DesktopPrefs, err: &mut dyn Write) -> Result<(), 
         return Err(CliError::AlreadyProject(args.input.clone()));
     }
 
-    let mut headless = open(&args.input, args.resolution, prefs)?;
+    let mut headless = open(&args.input, args.resolution, prefs, args.sample)?;
     if args.sample {
         const SAMPLE_BAKE_RESOLUTION: u32 = 1024;
         let bake_resolution =

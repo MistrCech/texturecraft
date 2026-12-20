@@ -62,6 +62,8 @@ pub struct Headless {
     fs: Filesystem,
     /// Created on the first render; `Err` once no adapter was found.
     gpu: Option<Result<Gpu, String>>,
+    /// Whether material graphs cook on [`Self::gpu`] ([`Self::cook_graphs_on_gpu`])
+    gpu_graphs: bool,
     /// The plain background of renders at Environment Opacity 0 (Settings > General > Background color)
     pub background: [[f32; 3]; 2],
     /// The folders of the user's saved smart materials and masks (local sessions only)
@@ -152,7 +154,7 @@ impl Headless {
         // Coverage uses the CPU even when the session arrived with a flatten device
         session.flatten_device = if cfg!(coverage) { None } else { Some(std::sync::Arc::new(crate::headless_flattener::HeadlessFlattener::default())) };
 
-        Headless { session, fs, gpu: None, background: texturecraft_render::DEFAULT_BACKGROUND, library_folders: Vec::new() }
+        Headless { session, fs, gpu: None, gpu_graphs: false, background: texturecraft_render::DEFAULT_BACKGROUND, library_folders: Vec::new() }
     }
 
     /// The `agent_folders` answer for this session: the roots its file tools use.
@@ -179,7 +181,7 @@ impl Headless {
     /// brush presets, the window's GPU baker); [`Self::into_session`] hands it back.
     pub fn confined(session: Session, workspace: AuthorizedWorkspace) -> Headless {
         // Agents reach only their folders, so the user's library folders stay with local use
-        Headless { session, fs: Filesystem::Workspace(workspace), gpu: None, background: DesktopPrefs::default().background, library_folders: Vec::new() }
+        Headless { session, fs: Filesystem::Workspace(workspace), gpu: None, gpu_graphs: false, background: DesktopPrefs::default().background, library_folders: Vec::new() }
     }
 
     /// The session, for the window to keep after [`Self::confined`].
@@ -241,6 +243,7 @@ impl Headless {
     /// Replace the project, keeping the viewport size and user libraries.
     fn replace(&mut self, next: Session) -> Value {
         self.session.switch_to(next);
+        self.attach_graph_gpu();
         self.inspect()
     }
 
@@ -260,7 +263,33 @@ impl Headless {
         } else {
             authorize_command(id, &params)?;
         }
-        Ok(texturecraft_engine::execute(&mut self.session, id, &params)?)
+        self.attach_graph_gpu();
+        let reply = texturecraft_engine::execute(&mut self.session, id, &params)?;
+        // the command may have made or opened another project, with a graph store of its own
+        self.attach_graph_gpu();
+        Ok(reply)
+    }
+
+    /// Cook material graphs on the GPU from now on, as the desktop app does at its GPU (Automatic) setting: every
+    /// project the session holds gets the GPU's graph accelerator. Returns the adapter, or `None` where graphs stay on
+    /// the CPU (no adapter, or one that composites layers on the CPU).
+    pub fn cook_graphs_on_gpu(&mut self) -> Option<&str> {
+        self.gpu_graphs = true;
+        self.attach_graph_gpu();
+        if self.session.doc.graphs.accelerator().is_some() { self.adapter() } else { None }
+    }
+
+    /// Give the project's graph store the GPU's accelerator ([`Self::cook_graphs_on_gpu`]). A new or opened project
+    /// brings a store of its own, so this runs around every command, as the app sets it every frame.
+    fn attach_graph_gpu(&mut self) {
+        if !self.gpu_graphs {
+            return;
+        }
+        let accelerator = match self.gpu.get_or_insert_with(Gpu::new) {
+            Ok(gpu) => gpu.graph_accelerator(),
+            Err(_) => None,
+        };
+        self.session.doc.graphs.set_accelerator(accelerator.map(|accelerator| accelerator as _));
     }
 
     /// Run `[{id, params?}]` in order, stopping at the first error (reported with its index).
@@ -415,6 +444,7 @@ impl Headless {
         use texturecraft_formats::export::StagedExport;
 
         self.require_project()?;
+        self.attach_graph_gpu();
         let dir = params.get("dir").and_then(Value::as_str).filter(|dir| !dir.is_empty()).ok_or_else(|| bad("`dir` is required"))?;
         let options = file_cmds::export_options(&self.session, params, "textures.export")?;
         let set_count = self.session.set_count();
@@ -478,6 +508,7 @@ impl Headless {
     /// runs on the GPU when it has compute shaders and falls back to the CPU.
     pub fn render_png(&mut self, options: &RenderOptions) -> Result<Rendered, AutomationError> {
         self.require_project()?;
+        self.attach_graph_gpu();
 
         let session = &self.session;
         let kind = match options.view.as_deref().unwrap_or("3d") {
@@ -637,6 +668,28 @@ mod tests {
         let error = client.render_png(&options).err().unwrap();
 
         assert!(error.to_string().contains("no project is open"), "{error}");
+    }
+
+    #[test]
+    fn graphs_cook_on_the_gpu_in_every_project_once_asked() {
+        let mesh = primitives::plane(2.0, 1);
+        let session = Session::new_project("Test", mesh, "plane", None, 128).unwrap();
+        let mut client = Headless::new(session, Filesystem::Denied);
+        let new_project = json!({"mesh": "cube", "resolution": 128, "name": "Next"});
+        client.command_run("project.new", new_project.clone()).unwrap();
+        assert!(client.session.doc.graphs.accelerator().is_none(), "graphs on the GPU before it was asked");
+        let gpu = match Gpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) if std::env::var_os("TC_CI_LAVAPIPE").is_some() => panic!("{error}"),
+            Err(_) => return,
+        };
+        client.gpu = Some(Ok(gpu));
+
+        let on_gpu = client.cook_graphs_on_gpu().is_some();
+        assert_eq!(client.session.doc.graphs.accelerator().is_some(), on_gpu);
+        client.command_run("project.new", new_project).unwrap();
+
+        assert_eq!(client.session.doc.graphs.accelerator().is_some(), on_gpu, "the new project's graphs left the GPU");
     }
 
     #[test]
