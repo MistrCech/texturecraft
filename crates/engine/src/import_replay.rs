@@ -501,82 +501,98 @@ fn through(set: &SetMesh, stroke: &ReplayStroke, stencil: &ViewStencil, canvas: 
     canvas.scale(|x, y| on.at(x, y).map_or(0.0, |p| stencil.at(p)));
 }
 
-/// Lays every step of `job` into its target.
+/// Lays every step of `job` into its target. A stroke's or a path's dabs do not depend on what earlier strokes painted,
+/// so a run of them is laid ahead on every thread and committed one by one in their order: the same pixels as laying
+/// each just before its commit. A smudge step reads the pixels, so it runs alone.
 fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) -> Result<ReplayedPixels, String> {
     let mut pixels = PixelStore::default();
     let id = job.target.id();
-    for (k, step) in job.steps.iter().enumerate() {
-        lay_images(&mut pixels, set, job, k)?;
-        let tip = Tip::of(&step.brush)?;
-        if step.mode == PaintMode::Smudge {
-            smudge_step(set, step, &tip, job.target, &mut pixels, stop)?;
-            continue;
+    // strokes laid ahead at once; each holds a canvas of the set's size until its commit
+    let ahead = rayon::current_num_threads().clamp(1, 16);
+    let pieces = |s: &ReplayStep| s.strokes.len() + s.paths.len();
+    let mut k = 0;
+    while k < job.steps.len() {
+        // the batch: steps k..end, up to `ahead` strokes (at least one step); a smudge step alone
+        let mut end = k + 1;
+        if job.steps[k].mode != PaintMode::Smudge {
+            let mut count = pieces(&job.steps[k]);
+            while let Some(next) = job.steps.get(end)
+                && next.mode != PaintMode::Smudge
+                && end - k < ahead
+                && count + pieces(next) <= ahead
+            {
+                count += pieces(next);
+                end += 1;
+            }
         }
-        let sources = Sources::of(step)?;
-        let stencil = step.stencil.as_ref().map(view_stencil).transpose()?;
-        let projection = step.projection.as_ref().map(view_stencil).transpose()?;
-        for stroke in &step.strokes {
-            if stop() {
-                return Err("cancelled".into());
-            }
-            let mut canvas = StrokeCanvas::new(set.width, set.height);
-            // a material with its own coverage is a stamp: read in the square of the last dab reaching the texel
-            let stamped = sources.stamps() && step.particles.is_none() && step.placed.is_none();
-            let places = match stamped.then(|| lay_stamped_stroke(set, &step.brush, &tip, stroke, &mut canvas)).flatten() {
-                Some(places) => places,
-                None => {
-                    lay_stroke(set, step, &tip, stroke, &mut canvas);
-                    HashMap::new()
+        let batch = &job.steps[k..end];
+        let ready: Vec<Result<Ready, String>> = batch.par_iter().map(Ready::of).collect();
+        // what to lay: the strokes, then the paths, of each step up to the first that is not ready
+        let todo: Vec<Piece> = batch
+            .iter()
+            .zip(&ready)
+            .map_while(|(step, r)| r.as_ref().ok().map(|r| (step, r)))
+            .filter_map(|(step, r)| r.paint.as_ref().map(|p| (step, &r.tip, p)))
+            .flat_map(|(step, tip, paint)| {
+                let strokes = step.strokes.iter().map(move |s| Piece { step, tip, paint, what: Laying::Stroke(s) });
+                strokes.chain(step.paths.iter().map(move |p| Piece { step, tip, paint, what: Laying::Path(p) }))
+            })
+            .collect();
+        let mut laid: std::collections::VecDeque<Laid> = std::collections::VecDeque::new();
+        let mut next = 0;
+        let mut take = |laid: &mut std::collections::VecDeque<Laid>| -> Result<Laid, String> {
+            if laid.is_empty() {
+                if stop() {
+                    return Err("cancelled".into());
                 }
-            };
-            if let Some(stencil) = &stencil {
-                through(set, stroke, stencil, &mut canvas);
+                let chunk = todo.get(next..(next + ahead).min(todo.len())).unwrap_or_default();
+                next += chunk.len();
+                laid.extend(chunk.par_iter().map(|piece| piece.lay(set)).collect::<Vec<_>>());
             }
-            if canvas.dirty.is_empty() {
+            laid.pop_front().ok_or_else(|| "a stroke was not laid".to_string())
+        };
+        for ((i, step), ready) in batch.iter().enumerate().zip(&ready) {
+            lay_images(&mut pixels, set, job, k + i)?;
+            let ready = ready.as_ref().map_err(Clone::clone)?;
+            let Some(paint) = &ready.paint else {
+                smudge_step(set, step, &ready.tip, job.target, &mut pixels, stop)?;
                 continue;
-            }
-            match (&projection, job.target) {
-                (Some(image), ReplayTarget::Mask(id)) => {
-                    let on = OnView::of(set, stroke);
-                    let grey = |x: u32, y: u32| Some((on.at(x, y).map_or(0.0, |p| image.at(p)), 1.0));
-                    commit_mask_texels(&mut pixels, id, set.size(), &grey, source(step, &canvas, 1.0));
+            };
+            for stroke in &step.strokes {
+                if stop() {
+                    return Err("cancelled".into());
                 }
-                _ => {
-                    // projection on content: each channel's image where the texel lies on the view; else texel for texel
-                    let reading = match step.placed {
-                        Some(m) => Reading::View(OnView::of(set, stroke), Mat3::from_cols_array(&m)),
-                        None => Reading::Places(places),
-                    };
-                    commit(&mut pixels, set, job.target, step, &canvas, &sources, &reading)
+                let Laid { canvas, places } = take(&mut laid)?;
+                if canvas.dirty.is_empty() {
+                    continue;
                 }
-            }
-        }
-        for path in &step.paths {
-            if stop() {
-                return Err("cancelled".into());
-            }
-            let mut canvas = StrokeCanvas::new(set.width, set.height);
-            // a source painted along the path is read at each texel's place on the band or in its last dab's square
-            let mut places = HashMap::new();
-            match &step.ribbon {
-                Some(ribbon) => {
-                    let laid = lay_ribbon(set, ribbon, &tip, path, &mut canvas);
-                    if !sources.is_empty() {
-                        places.extend(laid.into_iter().map(|(x, y, uv)| (set.index(x, y), Place { uv, footprint: 0.0 })));
+                match (&paint.projection, job.target) {
+                    (Some(image), ReplayTarget::Mask(id)) => {
+                        let on = OnView::of(set, stroke);
+                        let grey = |x: u32, y: u32| Some((on.at(x, y).map_or(0.0, |p| image.at(p)), 1.0));
+                        commit_mask_texels(&mut pixels, id, set.size(), &grey, source(step, &canvas, 1.0));
                     }
-                }
-                None => {
-                    let dabs = path_dabs(set, &step.brush, &tip, path);
-                    lay_dabs(set, &step.brush, &tip, 0, set.center, &dabs, &mut canvas);
-                    if !sources.is_empty() {
-                        places = dab_places(set, &step.brush, &tip, &dabs);
+                    _ => {
+                        // projection on content: each channel's image where the texel lies on the view; else texel for texel
+                        let reading = match step.placed {
+                            Some(m) => Reading::View(OnView::of(set, stroke), Mat3::from_cols_array(&m)),
+                            None => Reading::Places(places),
+                        };
+                        commit(&mut pixels, set, job.target, step, &canvas, &paint.sources, &reading)
                     }
                 }
             }
-            if !canvas.dirty.is_empty() {
-                commit(&mut pixels, set, job.target, step, &canvas, &sources, &Reading::Places(places));
+            for _ in &step.paths {
+                if stop() {
+                    return Err("cancelled".into());
+                }
+                let Laid { canvas, places } = take(&mut laid)?;
+                if !canvas.dirty.is_empty() {
+                    commit(&mut pixels, set, job.target, step, &canvas, &paint.sources, &Reading::Places(places));
+                }
             }
         }
+        k = end;
     }
     lay_images(&mut pixels, set, job, job.steps.len())?;
     Ok(match job.target {
@@ -588,6 +604,96 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
         }
         ReplayTarget::Mask(_) => ReplayedPixels::Mask(pixels.masks.remove(&id).unwrap_or_else(|| TileImage::new(set.width, set.height, 2))),
     })
+}
+
+/// A step ready to lay: its tip and, unless it smudges, what its strokes paint.
+struct Ready {
+    tip: Tip,
+    paint: Option<Paint>,
+}
+
+/// A painting step's sources, stencil and projected image.
+struct Paint {
+    sources: Sources,
+    stencil: Option<ViewStencil>,
+    projection: Option<ViewStencil>,
+}
+
+impl Ready {
+    /// `step` ready to lay; the first error of its tip, sources, stencil and projection, in that order.
+    fn of(step: &ReplayStep) -> Result<Ready, String> {
+        let tip = Tip::of(&step.brush)?;
+        if step.mode == PaintMode::Smudge {
+            return Ok(Ready { tip, paint: None });
+        }
+        let sources = Sources::of(step)?;
+        let stencil = step.stencil.as_ref().map(view_stencil).transpose()?;
+        let projection = step.projection.as_ref().map(view_stencil).transpose()?;
+        Ok(Ready { tip, paint: Some(Paint { sources, stencil, projection }) })
+    }
+}
+
+/// A stroke or a path of a step, to lay.
+struct Piece<'a> {
+    step: &'a ReplayStep,
+    tip: &'a Tip,
+    paint: &'a Paint,
+    what: Laying<'a>,
+}
+
+enum Laying<'a> {
+    Stroke(&'a ReplayStroke),
+    Path(&'a ReplayPath),
+}
+
+/// A laid stroke or path: its coverage, and where its texels read the step's sources (by texel index; empty: texel for
+/// texel).
+struct Laid {
+    canvas: StrokeCanvas,
+    places: HashMap<usize, Place>,
+}
+
+impl Piece<'_> {
+    fn lay(&self, set: &SetMesh) -> Laid {
+        let (step, tip, sources) = (self.step, self.tip, &self.paint.sources);
+        let mut canvas = StrokeCanvas::new(set.width, set.height);
+        let places = match self.what {
+            Laying::Stroke(stroke) => {
+                // a material with its own coverage is a stamp: read in the square of the last dab reaching the texel
+                let stamped = sources.stamps() && step.particles.is_none() && step.placed.is_none();
+                let places = match stamped.then(|| lay_stamped_stroke(set, &step.brush, tip, stroke, &mut canvas)).flatten() {
+                    Some(places) => places,
+                    None => {
+                        lay_stroke(set, step, tip, stroke, &mut canvas);
+                        HashMap::new()
+                    }
+                };
+                if let Some(stencil) = &self.paint.stencil {
+                    through(set, stroke, stencil, &mut canvas);
+                }
+                places
+            }
+            // a source painted along the path is read at each texel's place on the band or in its last dab's square
+            Laying::Path(path) => match &step.ribbon {
+                Some(ribbon) => {
+                    let laid = lay_ribbon(set, ribbon, tip, path, &mut canvas);
+                    match sources.is_empty() {
+                        true => HashMap::new(),
+                        false => laid.into_iter().map(|(x, y, uv)| (set.index(x, y), Place { uv, footprint: 0.0 })).collect(),
+                    }
+                }
+                None => {
+                    let dabs = path_dabs(set, &step.brush, tip, path);
+                    lay_dabs(set, &step.brush, tip, 0, set.center, &dabs, &mut canvas);
+                    match sources.is_empty() {
+                        true => HashMap::new(),
+                        false => dab_places(set, &step.brush, tip, &dabs),
+                    }
+                }
+            },
+        };
+        Laid { canvas, places }
+    }
 }
 
 /// Lays `job`'s images due before step `k` (`k` the step count: those over every step) over the mask pixels its earlier
