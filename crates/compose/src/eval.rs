@@ -79,7 +79,12 @@ thread_local! {
     /// Anchor buffers of the texels done on this thread, for the next ones: every texel records its anchors afresh,
     /// and growing a new buffer for each showed in profiles
     static ANCHOR_BUFFERS: std::cell::RefCell<Vec<Vec<(LayerId, Acc, bool)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The same for the channels texels put aside ([`Texel::saved`])
+    static SAVED_BUFFERS: std::cell::RefCell<Vec<Vec<Saved>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// A channel of the stack put aside: its index, value and coverage.
+type Saved = (usize, [f32; 3], f32);
 
 /// Coverage past which a symmetric fill's remaining copies would not show under the ones above
 const COVERED: f32 = 0.9999;
@@ -3731,6 +3736,8 @@ struct Node<'a> {
     has_anchor: bool,
     /// A hidden layer evaluated only for its anchor points: they record it applied, and the stack keeps what lay below
     hidden: bool,
+    /// A folder's channels that its mix or the layers in it change, each once (empty for a layer)
+    touched: Vec<usize>,
     /// Its base colour has an effect lit by the layer's material (see [`lights_material`])
     lights: bool,
     height_mask: HeightMask,
@@ -3945,6 +3952,7 @@ fn plan_node<'a>(
             anchors: Vec::new(),
             has_anchor: false,
             hidden: false,
+            touched: Vec::new(),
             lights: false,
             height_mask: HeightMask::default(),
             geometry: None,
@@ -3996,7 +4004,19 @@ fn plan_node<'a>(
     // The geometry mask is the layer's own (an instance in another set has other parts)
     let geometry = own.geometry_mask.as_ref().map(|mask| Geometry::of(inp, mask));
     let hidden = anchors_only && !layer.is_group();
-    Some(Node { draw: (id, place.instance), content, chans, mask, anchors, has_anchor, hidden, lights, height_mask: layer.height_mask, geometry })
+    let touched = match &content {
+        Content::Group(children) => {
+            let mut touched: Vec<usize> = chans.iter().map(|c| c.ch).collect();
+            for child in children {
+                touched.extend(child.chans.iter().map(|c| c.ch).chain(child.touched.iter().copied()));
+            }
+            touched.sort_unstable();
+            touched.dedup();
+            touched
+        }
+        _ => Vec::new(),
+    };
+    Some(Node { draw: (id, place.instance), content, chans, mask, anchors, has_anchor, hidden, touched, lights, height_mask: layer.height_mask, geometry })
 }
 
 /// Whether a base colour effect reads the layer's other channels as its material: Baked Lighting Stylized's highlights, Environment Lighting, PBR Validate's metal
@@ -4198,6 +4218,9 @@ struct Texel<'a, 'b> {
     stop: Option<(LayerId, usize)>,
     /// Stack values recorded by the anchor points evaluated so far; true marks a mask anchor (gray, not channel values).
     anchors: Vec<(LayerId, Acc, bool)>,
+    /// The stack outside the folders and hidden layers `eval` is in, on the channels they change: each puts its own
+    /// aside on top and takes them back when done.
+    saved: Vec<Saved>,
     /// The stack below the layer whose mask compares its channels (recorded by `eval` there, or where it stops)
     below: Option<Acc>,
     /// The material Baked Lighting Stylized reads its highlights from: the stack with the layer it lights (its other channels) laid on
@@ -4245,12 +4268,18 @@ impl<'t> Tape<'t> {
 type ChannelContents = [Option<([f32; 3], f32)>; NCH];
 
 impl Drop for Texel<'_, '_> {
-    /// Hands the anchor buffer, emptied, to the next texel on this thread ([`ANCHOR_BUFFERS`])
+    /// Hands the anchor and channel buffers, emptied, to the next texel on this thread ([`ANCHOR_BUFFERS`],
+    /// [`SAVED_BUFFERS`])
     fn drop(&mut self) {
         let mut anchors = std::mem::take(&mut self.anchors);
         if anchors.capacity() > 0 {
             anchors.clear();
             let _ = ANCHOR_BUFFERS.try_with(|b| b.borrow_mut().push(anchors));
+        }
+        let mut saved = std::mem::take(&mut self.saved);
+        if saved.capacity() > 0 {
+            saved.clear();
+            let _ = SAVED_BUFFERS.try_with(|b| b.borrow_mut().push(saved));
         }
     }
 }
@@ -4268,6 +4297,7 @@ impl<'a, 'b> Texel<'a, 'b> {
             stroke,
             stop: None,
             anchors: ANCHOR_BUFFERS.try_with(|b| b.borrow_mut().pop()).ok().flatten().unwrap_or_default(),
+            saved: SAVED_BUFFERS.try_with(|b| b.borrow_mut().pop()).ok().flatten().unwrap_or_default(),
             below: None,
             lit: None,
             tape: Tape::Off,
@@ -5572,6 +5602,24 @@ impl<'a, 'b> Texel<'a, 'b> {
         }
     }
 
+    /// Put `channels` of `acc` aside on top of [`Texel::saved`]; where they start there.
+    fn put_aside(&mut self, acc: &Acc, channels: impl Iterator<Item = usize>) -> usize {
+        let start = self.saved.len();
+        self.saved.extend(channels.filter_map(|ch| Some((ch, *acc.v.get(ch)?, *acc.cov.get(ch)?))));
+        start
+    }
+
+    /// Lay the channels put aside from `start` back into `acc`, in order, and drop them.
+    fn take_back(&mut self, acc: &mut Acc, start: usize) {
+        for &(ch, v, cov) in self.saved.get(start..).unwrap_or_default() {
+            if let (Some(slot), Some(slot_cov)) = (acc.v.get_mut(ch), acc.cov.get_mut(ch)) {
+                *slot = v;
+                *slot_cov = cov;
+            }
+        }
+        self.saved.truncate(start);
+    }
+
     /// Composite `nodes` over `acc`, recording anchors; true when it reached the `stop` layer (`acc` then holds the stack below it)
     fn eval(&mut self, nodes: &[Node], acc: &mut Acc) -> bool {
         for node in nodes {
@@ -5587,20 +5635,25 @@ impl<'a, 'b> Texel<'a, 'b> {
             match &node.content {
                 // Masked-out groups still run when they record anchors or hold the stop layer
                 Content::Group(children) if mask > 0.0 || node.has_anchor || self.stop.is_some() => {
-                    let mut inner = group_start(acc, &node.chans);
-                    if self.eval(children, &mut inner) {
+                    // The folder's stack is laid in `acc` itself, the stack outside it put aside on the channels the
+                    // folder changes (the others are the same inside and out)
+                    let aside = self.put_aside(acc, node.touched.iter().copied());
+                    group_reset(acc, &node.chans);
+                    if self.eval(children, acc) {
                         // stopped inside: the stack below the stop layer is the folder's inner stack
-                        *acc = inner;
+                        self.saved.truncate(aside);
                         return true;
                     }
 
                     if mask > 0.0 {
-                        mix_group(acc, &inner, &node.chans, mask);
+                        mix_group_aside(self.saved.get_mut(aside..).unwrap_or_default(), acc, &node.chans, mask);
                     }
+                    self.take_back(acc, aside);
                 }
                 Content::Fill { .. } | Content::Paint { .. } if mask > 0.0 => {
                     let before = if node.anchors.iter().any(|(_, cut)| cut.is_some()) { Some(*acc) } else { None };
-                    let shown = node.hidden.then_some(*acc);
+                    // a hidden layer changes its channels only: those are put aside and taken back
+                    let shown = node.hidden.then(|| self.put_aside(acc, node.chans.iter().map(|c| c.ch)));
 
                     // A layer lit by its material evaluates its other channels first (see `Texel::lit_content`)
                     if node.lights {
@@ -5631,8 +5684,8 @@ impl<'a, 'b> Texel<'a, 'b> {
                         };
                         self.anchors.push((*anchor, recorded, false));
                     }
-                    if let Some(shown) = shown {
-                        *acc = shown;
+                    if let Some(aside) = shown {
+                        self.take_back(acc, aside);
                     }
                     self.lit = None;
                     continue;
@@ -6072,17 +6125,15 @@ fn isolates(c: &ChanPlan) -> bool {
     c.rules.is_measured() && c.blend != BlendMode::Passthrough
 }
 
-/// The stack a folder's children start from: the stack below it, except on the channels the folder isolates
-/// ([`isolates`]), which start from nothing.
-fn group_start(acc: &Acc, chans: &[ChanPlan]) -> Acc {
-    let mut inner = *acc;
+/// Turn the stack below a folder into the stack its children start from: on the channels the folder isolates
+/// ([`isolates`]) nothing, elsewhere the same.
+fn group_reset(acc: &mut Acc, chans: &[ChanPlan]) {
     for c in chans.iter().filter(|c| isolates(c)) {
-        if let (Some(slot), Some(cov), Some(d)) = (inner.v.get_mut(c.ch), inner.cov.get_mut(c.ch), DEFAULTS.get(c.ch)) {
+        if let (Some(slot), Some(cov), Some(d)) = (acc.v.get_mut(c.ch), acc.cov.get_mut(c.ch), DEFAULTS.get(c.ch)) {
             *slot = *d;
             *cov = 0.0;
         }
     }
-    inner
 }
 
 /// Mix a folder's inner stack into the stack outside it by its opacity and mask `m`: a straight mix, or on the
@@ -6092,20 +6143,37 @@ fn mix_group(acc: &mut Acc, inner: &Acc, chans: &[ChanPlan], m: f32) {
         let (Some(a), Some(b), Some(&ac), Some(&bc)) = (acc.get(c.ch).copied(), inner.get(c.ch).copied(), acc.cov.get(c.ch), inner.cov.get(c.ch)) else {
             continue;
         };
-        let (v, cov) = if isolates(c) {
-            // The folder's composite over nothing at its coverage: straight for the blend, as it shows (over the
-            // channel default) for replace, which lays the whole composite.
-            let empty = DEFAULTS.get(c.ch).copied().unwrap_or([0.0; 3]);
-            let top = if c.blend == BlendMode::Replace || bc <= 0.0 { b } else { [0, 1, 2].map(|i| (b[i] - empty[i] * (1.0 - bc)) / bc) };
-            mix_over(c.blend, a, ac, top, bc, c.opacity * m, empty, c.unit, c.comps)
-        } else {
-            let w = c.opacity * m;
-            (mix3(a, b, w), ac + (bc - ac) * w)
-        };
+        let (v, cov) = mix_group_channel(c, (a, ac), (b, bc), m);
         if let (Some(slot), Some(slot_cov)) = (acc.v.get_mut(c.ch), acc.cov.get_mut(c.ch)) {
             *slot = v;
             *slot_cov = cov;
         }
+    }
+}
+
+/// [`mix_group`] into the stack outside the folder as [`Texel::put_aside`] left it (`outside`, its channels in any
+/// order), from the folder's stack `inner`.
+fn mix_group_aside(outside: &mut [Saved], inner: &Acc, chans: &[ChanPlan], m: f32) {
+    for c in chans {
+        let (Some((_, a, ac)), Some(b), Some(&bc)) = (outside.iter_mut().find(|(ch, ..)| *ch == c.ch), inner.get(c.ch).copied(), inner.cov.get(c.ch)) else {
+            continue;
+        };
+        (*a, *ac) = mix_group_channel(c, (*a, *ac), (b, bc), m);
+    }
+}
+
+/// Channel `c` of a folder's stack (`inner`, value and coverage) mixed into the stack outside it by mask `m`.
+#[inline]
+fn mix_group_channel(c: &ChanPlan, (a, ac): ([f32; 3], f32), (b, bc): ([f32; 3], f32), m: f32) -> ([f32; 3], f32) {
+    if isolates(c) {
+        // The folder's composite over nothing at its coverage: straight for the blend, as it shows (over the
+        // channel default) for replace, which lays the whole composite.
+        let empty = DEFAULTS.get(c.ch).copied().unwrap_or([0.0; 3]);
+        let top = if c.blend == BlendMode::Replace || bc <= 0.0 { b } else { [0, 1, 2].map(|i| (b[i] - empty[i] * (1.0 - bc)) / bc) };
+        mix_over(c.blend, a, ac, top, bc, c.opacity * m, empty, c.unit, c.comps)
+    } else {
+        let w = c.opacity * m;
+        (mix3(a, b, w), ac + (bc - ac) * w)
     }
 }
 
