@@ -1692,6 +1692,61 @@ fn below_plan<'a>(
     stack_plan_below(inp, draw, channels, (tile_x, tile_y), fields)
 }
 
+/// The channels of `channels` the stack below a draw evaluates for `job` and the anchor points `asked`: the job's
+/// own channel, the asked anchors' channels, and what those read across channels, closed over: a channel's fill or
+/// material source reading an anchor point on another channel adds it, and what masks, height masks, effects laid on
+/// every channel and their image inputs read is added whichever channel is evaluated. Every channel where a layer
+/// lights its base colour by its material. The others would come out of the stack unread, so leaving them out changes
+/// nothing.
+fn below_channels(project: &Project, ts: usize, channels: &[Channel], job: Job, asked: &[(LayerId, Channel)]) -> Vec<Channel> {
+    let Ok(set) = project.texture_set(ts) else { return channels.to_vec() };
+    let anchor_channel = |source: &Source| match source {
+        Source::Anchor { channel, .. } => Some(*channel),
+        _ => None,
+    };
+    let layers: Vec<&Layer> = project.render_tree(&set.stack).iter().filter_map(|id| project.layers.get(id)).collect();
+    if layers.iter().any(|layer| layer.content_effects.iter().any(|effect| lights_material(&effect.kind))) {
+        return channels.to_vec();
+    }
+
+    let mut wanted: Vec<Channel> = asked.iter().map(|(_, channel)| *channel).collect();
+    if let Job::Content(channel) = job {
+        wanted.push(channel);
+    }
+    let mut per_channel: Vec<(Channel, Channel)> = Vec::new();
+    for layer in &layers {
+        if layer.height_mask.enabled {
+            wanted.push(Channel::Height);
+        }
+        if let LayerKind::Fill(fill) = &layer.kind {
+            per_channel.extend(fill.sources.iter().filter_map(|(channel, source)| Some((*channel, anchor_channel(source)?))));
+        }
+        for effect in layer.mask.iter().flat_map(|mask| mask.effects.iter()).chain(&layer.content_effects) {
+            wanted.extend(effect.inputs.values().filter_map(anchor_channel));
+            match &effect.kind {
+                EffectKind::Material(fill) => {
+                    per_channel.extend(fill.sources.iter().filter_map(|(channel, source)| Some((*channel, anchor_channel(source)?))));
+                }
+                EffectKind::Compare { channel, .. } => wanted.push(*channel),
+                kind => {
+                    wanted.extend(kind.anchors_read().into_iter().map(|(_, channel)| channel));
+                    if let EffectKind::Generator(generator) = kind
+                        && generator.earlier_micro().is_some()
+                    {
+                        wanted.push(Channel::Height);
+                    }
+                }
+            }
+        }
+    }
+
+    // A channel evaluated reads its sources' anchor points on theirs, which may read on more
+    while let Some(read) = per_channel.iter().find(|(channel, read)| wanted.contains(channel) && !wanted.contains(read)).map(|(_, read)| *read) {
+        wanted.push(read);
+    }
+    channels.iter().copied().filter(|channel| wanted.contains(channel)).collect()
+}
+
 /// Plan the whole stack up to a draw, whatever the draw reads
 fn stack_plan_below<'a>(
     inp: &EvaluationInputs<'a>,
@@ -2157,13 +2212,14 @@ fn filter_region(
     let mut cover = vec![0.0f32; texel_count];
     let band = TILE as usize * width as usize;
 
+    let below_channels = below_channels(inputs.project, inputs.ts, channels, job, &[]);
     let sample_band = |row: usize, (values, coverage): (&mut [f32], &mut [f32]), grays: &mut [f32]| {
         let tile_y = region_y / TILE + row as u32;
         for tile_x in region_x / TILE..region_right.div_ceil(TILE) {
             let draw = (id, place.instance);
             let lit_layer =
                 if lit_prefix { plan_node(inputs, id, channels, tile_x, tile_y, 0, Some(below), false, place, None).filter(|node| node.lights) } else { None };
-            let anchor_nodes = below_plan(inputs, draw, channels, (tile_x, tile_y), Some(below), lit_layer.is_some() || from_below);
+            let anchor_nodes = below_plan(inputs, draw, &below_channels, (tile_x, tile_y), Some(below), lit_layer.is_some() || from_below);
             let preview_tile = inputs.preview.and_then(|preview| preview.alpha.tile(tile_x, tile_y));
             let height_nodes = if heights { plan_in(inputs, &[id], &[Channel::Height], tile_x, tile_y, 0, Some(below), place, None) } else { Vec::new() };
             let mut mask = None;
@@ -2468,6 +2524,7 @@ fn stack_region(
     // An effect layer starts from the whole stack below it; anchor readers record what they read there
     let from_below = matches!(job, Job::Content(channel) if inputs.project.content_layer(id).is_some_and(|layer| starts_from_below(layer, channel)));
     let plans_below = from_below || !asked.is_empty();
+    let below_channels = below_channels(inputs.project, inputs.ts, channels, job, asked);
 
     // Evaluate the stack up to the filter, tile by tile (content premultiplied by coverage)
     let (region_right, region_bottom) = (region_x + width, region_y + height);
@@ -2476,7 +2533,7 @@ fn stack_region(
     let parts: Vec<Vec<RegionTexel>> = region_tiles
         .par_iter()
         .map(|&(tile_x, tile_y)| {
-            let full = below_plan(inputs, draw, channels, (tile_x, tile_y), Some(below), plans_below);
+            let full = below_plan(inputs, draw, &below_channels, (tile_x, tile_y), Some(below), plans_below);
             let preview_tile = inputs.preview.and_then(|preview| preview.alpha.tile(tile_x, tile_y));
             let own_mask = own_mask.map(|mask| mask_plan(inputs, id, mask, tile_x, tile_y, Some(below), place));
             let mut mask = None;
@@ -10136,6 +10193,59 @@ soft {soft:?}"
         };
         let (smooth, rough) = (lit(0.15), lit(0.9));
         assert!(smooth[0] > rough[0] + 0.05, "smooth {smooth:?} rough {rough:?}");
+    }
+
+    #[test]
+    fn the_stack_below_a_filter_evaluates_the_channels_read_across_channels_only() {
+        use Channel::{BaseColor, Height, Metallic, Normal, Roughness};
+        let channels = [BaseColor, Roughness, Metallic, Height, Normal];
+        let mut f = fixture();
+        let low = fill_layer(&mut f.project, [0.5; 3], 0.8);
+        let wanted = |f: &Fixture, job: Job, asked: &[(LayerId, Channel)]| below_channels(&f.project, 0, &channels, job, asked);
+
+        // Nothing reads across channels: the job's own channel and the asked anchors' channels, in the set's order
+        assert_eq!(wanted(&f, Job::Content(Normal), &[]), [Normal]);
+        assert_eq!(wanted(&f, Job::Content(Normal), &[(low, Roughness)]), [Roughness, Normal]);
+        let mask = Mask::new(MaskBackground::White);
+        assert_eq!(wanted(&f, Job::Mask(&mask), &[(low, Height)]), [Height]);
+
+        // A fill's Roughness reading an anchor point on Base Color needs Base Color where Roughness is evaluated, and
+        // a Base Color reading Height then needs Height too
+        let anchor = content_fx(&mut f, low, EffectKind::Anchor);
+        let reader = f.project.alloc_id();
+        let mut fill = Fill::default();
+        fill.sources.insert(Roughness, Source::Anchor { anchor, channel: BaseColor, ramp: Vec::new() });
+        f.project.insert_layer(0, Layer::new(reader, "Reader", LayerKind::Fill(fill), &[Roughness]), None, false).unwrap();
+        assert_eq!(wanted(&f, Job::Content(Normal), &[]), [Normal]);
+        assert_eq!(wanted(&f, Job::Content(Roughness), &[]), [BaseColor, Roughness]);
+        let mut material = Fill::default();
+        material.sources.insert(BaseColor, Source::Anchor { anchor, channel: Height, ramp: Vec::new() });
+        content_fx(&mut f, low, EffectKind::Material(material));
+        assert_eq!(wanted(&f, Job::Content(Roughness), &[]), [BaseColor, Roughness, Height]);
+        assert_eq!(wanted(&f, Job::Content(Normal), &[(low, Roughness)]), [BaseColor, Roughness, Height, Normal]);
+
+        // A mask comparing a channel, and a height mask, add the channel they read
+        let mut compare = Mask::new(MaskBackground::Black);
+        compare.effects.push(Effect::new(
+            f.project.alloc_id(),
+            EffectKind::Compare {
+                op: CompareOp::GreaterThan,
+                value: 0.5,
+                tolerance: 0.0,
+                left: CompareSource::LayersBelow,
+                right: CompareSource::Constant,
+                channel: Metallic,
+                hardness: 1.0,
+            },
+        ));
+        f.project.layer_mut(reader).unwrap().mask = Some(compare);
+        assert_eq!(wanted(&f, Job::Content(Normal), &[]), [Metallic, Normal]);
+        f.project.layer_mut(low).unwrap().height_mask.enabled = true;
+        assert_eq!(wanted(&f, Job::Content(Normal), &[]), [Metallic, Height, Normal]);
+
+        // A layer lit by its material reads every channel
+        content_fx(&mut f, reader, EffectKind::Filter(Filter::PbrValidate(PbrValidate::LIBRARY)));
+        assert_eq!(wanted(&f, Job::Content(Normal), &[]), channels);
     }
 
     #[test]
