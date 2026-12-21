@@ -2615,10 +2615,18 @@ struct StackBatchKey {
     channel: Channel,
 }
 
+impl StackBatchKey {
+    fn new(below: &Fields, (id, place): (LayerId, DrawPlacement), index: usize, region: (u32, u32, u32, u32), channel: Channel) -> Self {
+        let offset = [place.offset.scale.to_bits(), place.offset.rotation.to_bits()];
+        Self { below: std::ptr::from_ref(below) as usize, id, instance: place.instance, offset, index, region, channel }
+    }
+}
+
 /// [`stack_region`] of channel `channel`'s content up to its first filter (nothing started from a field, no anchor point
 /// asked). The stack below the layer, its masks and what its anchor points record are the same on every channel, so
 /// the layer's channels still to come that reach the same filter over the same region ([`stack_batch`]) are evaluated
-/// with it, texel by texel, and kept for them; a channel kept by an earlier one is taken from there.
+/// with it, texel by texel, and kept for them; a channel kept by an earlier one is taken from there. Also gives the
+/// channels kept for now (none when it was kept itself).
 fn batched_stack_region(
     inputs: &EvaluationInputs,
     channels: &[Channel],
@@ -2627,32 +2635,25 @@ fn batched_stack_region(
     channel: Channel,
     index: usize,
     region: (u32, u32, u32, u32),
-) -> StackRegion {
-    let key = |channel| StackBatchKey {
-        below: std::ptr::from_ref(below) as usize,
-        id,
-        instance: place.instance,
-        offset: [place.offset.scale.to_bits(), place.offset.rotation.to_bits()],
-        index,
-        region,
-        channel,
-    };
+) -> (StackRegion, Vec<Channel>) {
+    let key = |channel| StackBatchKey::new(below, (id, place), index, region, channel);
     if let Some(kept) = inputs.stack_batches.lock().unwrap_or_else(PoisonError::into_inner).remove(&key(channel)) {
-        return kept;
+        return (kept, Vec::new());
     }
 
-    let batch = stack_batch(inputs, channels, below, (id, place), channel, region);
+    let mut batch = stack_batch(inputs, channels, below, (id, place), channel, region);
     if batch.len() < 2 {
-        return stack_region(inputs, channels, below, (id, place), Job::Content(channel), index, region, None, &[]);
+        return (stack_region(inputs, channels, below, (id, place), Job::Content(channel), index, region, None, &[]), Vec::new());
     }
 
     let mut regions = stack_regions(inputs, channels, below, (id, place), &batch, index, region).into_iter();
     let own = regions.next().unwrap_or_default();
+    batch.remove(0);
     let mut kept = inputs.stack_batches.lock().unwrap_or_else(PoisonError::into_inner);
-    for (channel, region) in batch.iter().skip(1).zip(regions) {
+    for (channel, region) in batch.iter().zip(regions) {
         kept.insert(key(*channel), region);
     }
-    own
+    (own, batch)
 }
 
 /// The channels [`batched_stack_region`] evaluates with `channel` (first): layer `id`'s channels after it in the order
@@ -3031,11 +3032,6 @@ fn graph_region(
         Job::Mask(_) => None,
         Job::Content(c) => Some(c),
     };
-    let trace = inp.graphs.cook_trace();
-    if let Some(emit) = &trace {
-        (emit.line)(format!("Preparing {w}×{h} stack inputs for graph {:?} ({})", graphs::trace_name(&graph.name), own.map_or("mask", Channel::label)));
-    }
-    let comps = if own.is_some() { 4 } else { 1 };
     let anchors: Vec<(LayerId, Channel)> = graph
         .inputs
         .values()
@@ -3044,184 +3040,220 @@ fn graph_region(
             _ => None,
         })
         .collect();
-    let (orig, cover, mut recorded) = match job {
-        Job::Content(channel) if start.is_none() && anchors.is_empty() => {
-            batched_stack_region(inp, channels, below, (id, place), channel, index, (rx0, ry0, w, h))
-        }
-        _ => stack_region(inp, channels, below, (id, place), job, index, (rx0, ry0, w, h), start, &anchors),
+    // A content stack evaluated with the layer's other channels ([`batched_stack_region`]): a channel after the first
+    // was cooked with it
+    let batched = match job {
+        Job::Content(channel) if start.is_none() && anchors.is_empty() => Some(channel),
+        _ => None,
     };
-    // the graph reads the stack outside the UV islands too, where the reference app's stack holds values: there it
-    // reads the nearest island texel's, not empty
-    let padding = outside_padding(inp, &cover, (rx0, ry0, w, h));
-    let given_orig = match job {
-        // under the measured rules a mask outside the islands holds what its fills and graphs give there (read at the
-        // nearest island texel's surface), and the nearest island texel's paint: a filter blurring a line painted
-        // along an island's border keeps it strongest at the border, as the reference does (measured on Mayu Tora's
-        // scleras, whose gradient is such a line blurred), not fading into an empty outside
-        Job::Mask(mask) if !padding.is_empty() && inp.project.rules.blend.is_measured() => {
-            let mut given = padded(&orig, comps, &padding);
-            mask_outside(inp, channels, below, (id, place), mask, index, (rx0, ry0, w, h), start, &padding, &mut given);
-            given
-        }
-        _ => padded(&orig, comps, &padding),
-    };
-    for image in &mut recorded {
-        *image = padded(image, 1, &padding);
+    let region = (rx0, ry0, w, h);
+    if let Some(channel) = batched
+        && let Some(kept) =
+            inp.graph_batches.lock().unwrap_or_else(PoisonError::into_inner).remove(&StackBatchKey::new(below, (id, place), index, region, channel))
+    {
+        return kept;
     }
-    let env = inp.render_env();
-    let side = env.side;
-    let working = inp.graphs.working_inputs(&graph.key);
-    let n = (w * h) as usize;
-    let at = |data: &[f32], i: usize, k: usize| data.get(i * comps + k).copied().unwrap_or(0.0);
-    // another channel's stack up to the filter, when the graph reads one
-    let mut others: BTreeMap<Channel, Vec<f32>> = BTreeMap::new();
-    for i in graph.inputs.values() {
-        if let GraphInput::Stack { channel: Some(c) } | GraphInput::StackAlpha { channel: Some(c) } = i
-            && Some(*c) != own
-            && own.is_some()
-            && !others.contains_key(c)
-        {
-            let (values, _, _) = stack_region(inp, channels, below, (id, place), Job::Content(*c), index, (rx0, ry0, w, h), None, &[]);
-            others.insert(*c, padded(&values, 4, &padding));
-        }
-    }
-    let to_side = |t: Tex| if (t.w, t.h) == (side, side) { t } else { Tex::from_fn(side, side, |u, v| t.sample(u, v)) };
-    let mut given: Vec<(u32, Tex)> = Vec::new();
-    let mut next_anchor = 0;
-    for (k, input) in &graph.inputs {
-        let linear = working.contains(k);
-        let image = match input {
-            GraphInput::Stack { channel } => {
-                let c = channel.or(own);
-                // the filter's own input (no channel named); an input named after the channel the filter runs on reads the
-                // same stack but as a named input: 0 where nothing is below, opaque
-                let is_own = channel.is_none();
-                let data = if c == own { Some(&given_orig) } else { c.and_then(|c| others.get(&c)) };
-                let Some(data) = data else { continue };
-                let px = (0..n)
-                    .map(|i| match c {
-                        // a mask reads its value
-                        None => {
-                            let m = at(data, i, 0);
-                            [m, m, m, 1.0]
-                        }
-                        Some(c) => {
-                            let cov = at(data, i, 3);
-                            // the filter's own input carries the stack's coverage as its alpha
-                            let alpha = if is_own { cov.clamp(0.0, 1.0) } else { 1.0 };
-                            if cov <= 0.0 {
-                                // nothing below: an input named after another channel reads 0; the filter's own reads the flat
-                                // surface on height and normal
-                                let empty = match c.kind() {
-                                    ChannelKind::Signed if is_own => [0.5; 3],
-                                    ChannelKind::NormalMap if is_own => [0.5, 0.5, 1.0],
-                                    _ => [0.0; 3],
-                                };
-                                [empty[0], empty[1], empty[2], alpha]
-                            } else {
-                                let straight = [at(data, i, 0) / cov, at(data, i, 1) / cov, at(data, i, 2) / cov];
-                                let g = graphs::channel_to_graph(c.kind(), straight, linear);
-                                [g[0], g[1], g[2], alpha]
-                            }
-                        }
-                    })
-                    .collect();
-                Tex { w: w as usize, h: h as usize, px }
-            }
-            GraphInput::StackAlpha { channel } => {
-                let c = channel.or(own);
-                let data = if c == own { Some(&given_orig) } else { c.and_then(|c| others.get(&c)) };
-                let Some(data) = data else { continue };
-                let px = (0..n).map(|i| if c.is_some() { at(data, i, 3) } else { 1.0 }).map(|a| [a, a, a, 1.0]).collect();
-                Tex { w: w as usize, h: h as usize, px }
-            }
-            GraphInput::Anchor { anchor, channel, levels } => {
-                // an anchor point inside a mask holds the mask's grey, whatever the channel
-                let read = if in_a_mask(inp.project, *anchor) { ChannelKind::Scalar } else { channel.or(own).unwrap_or(Channel::Height).kind() };
-                let Some(values) = recorded.get(next_anchor) else { continue };
-                next_anchor += 1;
-                let px = values
-                    .iter()
-                    .map(|v| {
-                        let v = levels.map_or(*v, |l| per_unit(read, *v, |x| l.apply(x)));
-                        let g = graphs::channel_to_graph(read, v, linear);
-                        [g[0], g[1], g[2], 1.0]
-                    })
-                    .collect();
-                Tex { w: w as usize, h: h as usize, px }
-            }
-            _ => continue,
-        };
-        given.push((*k, image));
-    }
-    let use_ = GraphUse { set: inp.ts, id: effect.id, channel: own };
+    let trace = inp.graphs.cook_trace();
     if let Some(emit) = &trace {
-        (emit.line)(format!("Stack inputs ready for graph {:?} ({})", graphs::trace_name(&graph.name), own.map_or("mask", Channel::label)));
+        (emit.line)(format!("Preparing {w}×{h} stack inputs for graph {:?} ({})", graphs::trace_name(&graph.name), own.map_or("mask", Channel::label)));
     }
-    let size = (inp.gbuf.width, inp.gbuf.height);
-    let cooked = match uv_tiles_in(inp, (rx0, ry0, w, h)) {
-        // a UV-tiled set: each tile cooked alone, on its share of the stack
-        Some(tiles) => {
-            let tiles: Vec<TileCook> = tiles.into_iter().map(|tile| tile_cook(inp, graph, &given, (rx0, ry0, w), tile)).collect();
-            inp.graphs.cook_tiles_for(use_.clone(), graph, &env, size, &tiles)
+    let comps = if own.is_some() { 4 } else { 1 };
+    let over_stack = |(orig, cover, mut recorded): StackRegion| {
+        // the graph reads the stack outside the UV islands too, where the reference app's stack holds values: there it
+        // reads the nearest island texel's, not empty
+        let padding = outside_padding(inp, &cover, (rx0, ry0, w, h));
+        let given_orig = match job {
+            // under the measured rules a mask outside the islands holds what its fills and graphs give there (read at the
+            // nearest island texel's surface), and the nearest island texel's paint: a filter blurring a line painted
+            // along an island's border keeps it strongest at the border, as the reference does (measured on Mayu Tora's
+            // scleras, whose gradient is such a line blurred), not fading into an empty outside
+            Job::Mask(mask) if !padding.is_empty() && inp.project.rules.blend.is_measured() => {
+                let mut given = padded(&orig, comps, &padding);
+                mask_outside(inp, channels, below, (id, place), mask, index, (rx0, ry0, w, h), start, &padding, &mut given);
+                given
+            }
+            _ => padded(&orig, comps, &padding),
+        };
+        for image in &mut recorded {
+            *image = padded(image, 1, &padding);
         }
-        None => {
-            let given: Vec<(u32, Tex)> = given.into_iter().map(|(k, image)| (k, to_side(image))).collect();
-            inp.graphs.cook_for(use_.clone(), graph, &env, &given)
+        let env = inp.render_env();
+        let side = env.side;
+        let working = inp.graphs.working_inputs(&graph.key);
+        let n = (w * h) as usize;
+        let at = |data: &[f32], i: usize, k: usize| data.get(i * comps + k).copied().unwrap_or(0.0);
+        // another channel's stack up to the filter, when the graph reads one
+        let mut others: BTreeMap<Channel, Vec<f32>> = BTreeMap::new();
+        for i in graph.inputs.values() {
+            if let GraphInput::Stack { channel: Some(c) } | GraphInput::StackAlpha { channel: Some(c) } = i
+                && Some(*c) != own
+                && own.is_some()
+                && !others.contains_key(c)
+            {
+                let (values, _, _) = stack_region(inp, channels, below, (id, place), Job::Content(*c), index, (rx0, ry0, w, h), None, &[]);
+                others.insert(*c, padded(&values, 4, &padding));
+            }
         }
+        let to_side = |t: Tex| if (t.w, t.h) == (side, side) { t } else { Tex::from_fn(side, side, |u, v| t.sample(u, v)) };
+        let mut given: Vec<(u32, Tex)> = Vec::new();
+        let mut next_anchor = 0;
+        for (k, input) in &graph.inputs {
+            let linear = working.contains(k);
+            let image = match input {
+                GraphInput::Stack { channel } => {
+                    let c = channel.or(own);
+                    // the filter's own input (no channel named); an input named after the channel the filter runs on reads the
+                    // same stack but as a named input: 0 where nothing is below, opaque
+                    let is_own = channel.is_none();
+                    let data = if c == own { Some(&given_orig) } else { c.and_then(|c| others.get(&c)) };
+                    let Some(data) = data else { continue };
+                    let px = (0..n)
+                        .map(|i| match c {
+                            // a mask reads its value
+                            None => {
+                                let m = at(data, i, 0);
+                                [m, m, m, 1.0]
+                            }
+                            Some(c) => {
+                                let cov = at(data, i, 3);
+                                // the filter's own input carries the stack's coverage as its alpha
+                                let alpha = if is_own { cov.clamp(0.0, 1.0) } else { 1.0 };
+                                if cov <= 0.0 {
+                                    // nothing below: an input named after another channel reads 0; the filter's own reads the flat
+                                    // surface on height and normal
+                                    let empty = match c.kind() {
+                                        ChannelKind::Signed if is_own => [0.5; 3],
+                                        ChannelKind::NormalMap if is_own => [0.5, 0.5, 1.0],
+                                        _ => [0.0; 3],
+                                    };
+                                    [empty[0], empty[1], empty[2], alpha]
+                                } else {
+                                    let straight = [at(data, i, 0) / cov, at(data, i, 1) / cov, at(data, i, 2) / cov];
+                                    let g = graphs::channel_to_graph(c.kind(), straight, linear);
+                                    [g[0], g[1], g[2], alpha]
+                                }
+                            }
+                        })
+                        .collect();
+                    Tex { w: w as usize, h: h as usize, px }
+                }
+                GraphInput::StackAlpha { channel } => {
+                    let c = channel.or(own);
+                    let data = if c == own { Some(&given_orig) } else { c.and_then(|c| others.get(&c)) };
+                    let Some(data) = data else { continue };
+                    let px = (0..n).map(|i| if c.is_some() { at(data, i, 3) } else { 1.0 }).map(|a| [a, a, a, 1.0]).collect();
+                    Tex { w: w as usize, h: h as usize, px }
+                }
+                GraphInput::Anchor { anchor, channel, levels } => {
+                    // an anchor point inside a mask holds the mask's grey, whatever the channel
+                    let read = if in_a_mask(inp.project, *anchor) { ChannelKind::Scalar } else { channel.or(own).unwrap_or(Channel::Height).kind() };
+                    let Some(values) = recorded.get(next_anchor) else { continue };
+                    next_anchor += 1;
+                    let px = values
+                        .iter()
+                        .map(|v| {
+                            let v = levels.map_or(*v, |l| per_unit(read, *v, |x| l.apply(x)));
+                            let g = graphs::channel_to_graph(read, v, linear);
+                            [g[0], g[1], g[2], 1.0]
+                        })
+                        .collect();
+                    Tex { w: w as usize, h: h as usize, px }
+                }
+                _ => continue,
+            };
+            given.push((*k, image));
+        }
+        let use_ = GraphUse { set: inp.ts, id: effect.id, channel: own };
+        if let Some(emit) = &trace {
+            (emit.line)(format!("Stack inputs ready for graph {:?} ({})", graphs::trace_name(&graph.name), own.map_or("mask", Channel::label)));
+        }
+        let size = (inp.gbuf.width, inp.gbuf.height);
+        let cooked = match uv_tiles_in(inp, (rx0, ry0, w, h)) {
+            // a UV-tiled set: each tile cooked alone, on its share of the stack
+            Some(tiles) => {
+                let tiles: Vec<TileCook> = tiles.into_iter().map(|tile| tile_cook(inp, graph, &given, (rx0, ry0, w), tile)).collect();
+                inp.graphs.cook_tiles_for(use_.clone(), graph, &env, size, &tiles)
+            }
+            None => {
+                let given: Vec<(u32, Tex)> = given.into_iter().map(|(k, image)| (k, to_side(image))).collect();
+                inp.graphs.cook_for(use_.clone(), graph, &env, &given)
+            }
+        };
+        // a cook that failed now (none, or the one the use read last) may be found later: not kept for other blocks
+        let exact = !inp.graphs.has_problem(&use_);
+        let Some(cooked) = cooked else { return Some((orig, exact)) };
+        // The effect's blend on the channel it runs on (a mask's shared one)
+        let blend = effect.applied_blend(own);
+        let opacity = blend.opacity.clamp(0.0, 1.0);
+        let mut data = orig.clone();
+        match own {
+            None => {
+                let Some(plane) = cooked.output(graph.output.as_deref()) else { return Some((orig, exact)) };
+                for i in 0..n {
+                    if cover.get(i).copied().unwrap_or(0.0) <= 0.0 {
+                        continue;
+                    }
+                    let (x, y) = (rx0 + i as u32 % w, ry0 + i as u32 / w);
+                    let m = at(&orig, i, 0);
+                    let g = graphs::at_texel(plane, x, y, size)[0];
+                    if let Some(slot) = data.get_mut(i) {
+                        *slot = m + (inp.project.rules.blend.blended1(blend.mode, m, g, true) - m) * opacity;
+                    }
+                }
+            }
+            Some(c) => {
+                // a filter naming outputs for other channels leaves this one as it is
+                let Some(output) = graph.output_for(c) else { return Some((orig, exact)) };
+                let Some(plane) = cooked.output(output) else { return Some((orig, exact)) };
+                let linear = cooked.is_linear(output);
+                let alpha_plane = graph.output_alphas.get(&c).and_then(|a| cooked.output(Some(a)));
+                let cover_rule = Cover::of(graph, c, output.or_else(|| cooked.outputs.keys().next().map(String::as_str)));
+                for i in 0..n {
+                    if cover.get(i).copied().unwrap_or(0.0) <= 0.0 {
+                        continue;
+                    }
+                    let (x, y) = (rx0 + i as u32 % w, ry0 + i as u32 / w);
+                    let cov = at(&orig, i, 3);
+                    let v_in = if cov > 0.0 { [at(&orig, i, 0) / cov, at(&orig, i, 1) / cov, at(&orig, i, 2) / cov] } else { [0.0; 3] };
+                    let g = graphs::at_texel(plane, x, y, size);
+                    let a = match cover_rule {
+                        Cover::Alpha => alpha_plane.map_or(1.0, |p| graphs::at_texel(p, x, y, size)[0].clamp(0.0, 1.0)),
+                        Cover::OutputAlpha => g[3].clamp(0.0, 1.0),
+                        Cover::Whole => 1.0,
+                        Cover::Below => cov,
+                    };
+                    let p = graphs::graph_to_channel(c.kind(), g, linear);
+                    let (v, nc) = over_comps(c.components(), inp.project.rules.blend, stores_unit(inp, c), blend.mode, v_in, cov, p, a * opacity);
+                    if let Some(px) = data.get_mut(i * 4..i * 4 + 4) {
+                        px.copy_from_slice(&[v[0] * nc, v[1] * nc, v[2] * nc, nc]);
+                    }
+                }
+            }
+        }
+        Some((data, exact))
     };
-    // a cook that failed now (none, or the one the use read last) may be found later: not kept for other blocks
-    let exact = !inp.graphs.has_problem(&use_);
-    let Some(cooked) = cooked else { return Some((orig, exact)) };
-    // The effect's blend on the channel it runs on (a mask's shared one)
-    let blend = effect.applied_blend(own);
-    let opacity = blend.opacity.clamp(0.0, 1.0);
-    let mut data = orig.clone();
-    match own {
-        None => {
-            let Some(plane) = cooked.output(graph.output.as_deref()) else { return Some((orig, exact)) };
-            for i in 0..n {
-                if cover.get(i).copied().unwrap_or(0.0) <= 0.0 {
-                    continue;
-                }
-                let (x, y) = (rx0 + i as u32 % w, ry0 + i as u32 / w);
-                let m = at(&orig, i, 0);
-                let g = graphs::at_texel(plane, x, y, size)[0];
-                if let Some(slot) = data.get_mut(i) {
-                    *slot = m + (inp.project.rules.blend.blended1(blend.mode, m, g, true) - m) * opacity;
-                }
-            }
-        }
-        Some(c) => {
-            // a filter naming outputs for other channels leaves this one as it is
-            let Some(output) = graph.output_for(c) else { return Some((orig, exact)) };
-            let Some(plane) = cooked.output(output) else { return Some((orig, exact)) };
-            let linear = cooked.is_linear(output);
-            let alpha_plane = graph.output_alphas.get(&c).and_then(|a| cooked.output(Some(a)));
-            let cover_rule = Cover::of(graph, c, output.or_else(|| cooked.outputs.keys().next().map(String::as_str)));
-            for i in 0..n {
-                if cover.get(i).copied().unwrap_or(0.0) <= 0.0 {
-                    continue;
-                }
-                let (x, y) = (rx0 + i as u32 % w, ry0 + i as u32 / w);
-                let cov = at(&orig, i, 3);
-                let v_in = if cov > 0.0 { [at(&orig, i, 0) / cov, at(&orig, i, 1) / cov, at(&orig, i, 2) / cov] } else { [0.0; 3] };
-                let g = graphs::at_texel(plane, x, y, size);
-                let a = match cover_rule {
-                    Cover::Alpha => alpha_plane.map_or(1.0, |p| graphs::at_texel(p, x, y, size)[0].clamp(0.0, 1.0)),
-                    Cover::OutputAlpha => g[3].clamp(0.0, 1.0),
-                    Cover::Whole => 1.0,
-                    Cover::Below => cov,
-                };
-                let p = graphs::graph_to_channel(c.kind(), g, linear);
-                let (v, nc) = over_comps(c.components(), inp.project.rules.blend, stores_unit(inp, c), blend.mode, v_in, cov, p, a * opacity);
-                if let Some(px) = data.get_mut(i * 4..i * 4 + 4) {
-                    px.copy_from_slice(&[v[0] * nc, v[1] * nc, v[2] * nc, nc]);
-                }
-            }
-        }
+    let Some(channel) = batched else {
+        return over_stack(stack_region(inp, channels, below, (id, place), job, index, region, start, &anchors));
+    };
+    let (stack, others) = batched_stack_region(inp, channels, below, (id, place), channel, index, region);
+    if others.is_empty() {
+        return over_stack(stack);
     }
-    Some((data, exact))
+    // The batch's other channels cook alongside, each on the stack kept for it, and keep what they give
+    let (result, kept) = rayon::join(
+        || over_stack(stack),
+        || {
+            others
+                .par_iter()
+                .map(|&other| (other, graph_region(inp, channels, below, (id, place), Job::Content(other), index, effect, region, None)))
+                .collect::<Vec<_>>()
+        },
+    );
+    let mut batches = inp.graph_batches.lock().unwrap_or_else(PoisonError::into_inner);
+    for (other, kept) in kept {
+        batches.insert(StackBatchKey::new(below, (id, place), index, region, other), kept);
+    }
+    result
 }
 
 /// Where working texel (`x`, `y`) of `inp` is, for pattern evaluation (as [`Texel::coords`] sees it outside a fill copy)
@@ -3675,8 +3707,9 @@ fn fields_of(
             insert_mask_field(inp, channels, &mut out, (id, place), mask, tiles, mask_margin, cache.as_deref_mut());
         }
 
-        // Stacks kept for channels whose fields came from the cache are not read again
+        // Stacks and cooks kept for channels whose fields came from the cache are not read again
         inp.stack_batches.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        inp.graph_batches.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     out
@@ -10460,11 +10493,10 @@ soft {soft:?}"
         assert_eq!(wanted(&f, Job::Content(Normal), &[]), channels);
     }
 
-    #[test]
-    fn a_layers_channels_evaluate_the_stack_below_a_graph_filter_together_as_each_alone() {
-        use Channel::{BaseColor, Height, Metallic, Normal, Roughness};
-        let channels = [BaseColor, Roughness, Metallic, Height, Normal];
-        let mut graphs = GraphStore::default();
+    /// A fill under a checker mask, with an anchor point the stack below records, and over it an empty layer on three
+    /// channels with levels and then an inverting graph filter reading the stack (its effect 1)
+    fn graph_filter_over_a_checker(graphs: &mut GraphStore) -> (Fixture, LayerId) {
+        use Channel::{BaseColor, Metallic, Roughness};
         let invert = graphs.add_text(crate::graphs::tests::INVERT);
         let mut f = fixture();
 
@@ -10498,6 +10530,14 @@ soft {soft:?}"
         let mut filter = GraphRef::new(invert, "invert");
         filter.inputs.insert(0, GraphInput::Stack { channel: None });
         content_fx(&mut f, top, EffectKind::Graph { graph: filter, projection: Projection::default() });
+        (f, top)
+    }
+
+    #[test]
+    fn a_layers_channels_evaluate_the_stack_below_a_graph_filter_together_as_each_alone() {
+        use Channel::{BaseColor, Height, Metallic, Normal, Roughness};
+        let channels = [BaseColor, Roughness, Metallic, Height, Normal];
+        let (mut f, top) = graph_filter_over_a_checker(&mut GraphStore::default());
 
         let images = ImageStore::default();
         let inp = inputs(&f, &images, None);
@@ -10544,6 +10584,61 @@ soft {soft:?}"
         let inp = inputs(&f, &images, None);
         let inp = EvaluationInputs::new(&inp, &projectors);
         assert_eq!(stack_batch(&inp, &channels, &below, (top, place), BaseColor, region), [BaseColor]);
+    }
+
+    #[test]
+    fn a_batchs_channels_cook_a_graph_filter_alongside_the_first_as_each_alone() {
+        use Channel::{BaseColor, Height, Metallic, Normal, Roughness};
+        let channels = [BaseColor, Roughness, Metallic, Height, Normal];
+        let region = (0, 0, 64, 64);
+        // Each run on a graph store of its own (nothing cooked before), the filter on `order`'s channels one after another:
+        // what each gives, and how many channels the first kept cooks for
+        let run = |order: &[Channel]| {
+            let mut graphs = GraphStore::default();
+            let (f, top) = graph_filter_over_a_checker(&mut graphs);
+            let images = ImageStore::default();
+            let inp = Inputs {
+                project: &f.project,
+                ts: 0,
+                mesh: &f.mesh,
+                gbuf: &f.gbuf,
+                pixels: &f.pixels,
+                baked: &f.baked,
+                block_scales: f.project.texture_sets[0].block_scales(),
+                preview: None,
+                images: &images,
+                graphs: &graphs,
+                bounds: f.mesh.bounds(),
+            };
+            let projectors = ProjectorDepthCache::default();
+            let inp = EvaluationInputs::new(&inp, &projectors);
+            let effect = &f.project.content_layer(top).unwrap().content_effects[1];
+            let (below, place) = (Fields::new(), DrawPlacement::default());
+            let mut kept = 0;
+            let mut given = Vec::new();
+            for (n, &channel) in order.iter().enumerate() {
+                let (values, exact) = graph_region(&inp, &channels, &below, (top, place), Job::Content(channel), 1, effect, region, None).unwrap();
+                assert!(exact, "{channel:?}");
+                if n == 0 {
+                    kept = inp.graph_batches.lock().unwrap().len();
+                }
+                // the graph ran: inverted, not the stack under it
+                let (stack, _, _) = stack_region(&inp, &channels, &below, (top, place), Job::Content(channel), 1, region, None, &[]);
+                assert_ne!(values, stack, "{channel:?}");
+                let distinct: std::collections::BTreeSet<u32> = values.chunks(4).map(|texel| texel[0].to_bits()).collect();
+                assert!(distinct.len() > 1, "{channel:?} reads the checker below: {distinct:?}");
+                given.push(values.iter().map(|value| value.to_bits()).collect::<Vec<_>>());
+            }
+            let left = inp.graph_batches.lock().unwrap().len();
+            (given, kept, left)
+        };
+
+        let (together, kept, left) = run(&[BaseColor, Roughness, Metallic]);
+        assert_eq!((kept, left), (2, 0), "Roughness and Metallic cooked with Base Color, and taken");
+        for (channel, given) in [BaseColor, Roughness, Metallic].into_iter().zip(&together) {
+            let (alone, _, _) = run(&[channel]);
+            assert_eq!(given, &alone[0], "{channel:?}: bit for bit what it gives alone");
+        }
     }
 
     #[test]

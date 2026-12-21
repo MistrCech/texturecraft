@@ -38,6 +38,8 @@ pub(super) struct EvaluationInputs<'a> {
     /// The stacks under a graph filter evaluated with an earlier channel of the same layer, kept for the channels still to
     /// come ([`super::batched_stack_region`])
     pub(super) stack_batches: Mutex<HashMap<super::StackBatchKey, super::StackRegion>>,
+    /// What a graph filter gave on those channels, cooked alongside the first ([`super::graph_region`])
+    pub(super) graph_batches: Mutex<HashMap<super::StackBatchKey, Option<(Vec<f32>, bool)>>>,
 }
 
 type StaticCooks = Mutex<HashMap<(LayerId, Option<Channel>, usize), Option<Arc<Cooked>>>>;
@@ -60,6 +62,7 @@ impl<'a> EvaluationInputs<'a> {
             static_cooks: Mutex::default(),
             session_stack: false,
             stack_batches: Mutex::default(),
+            graph_batches: Mutex::default(),
         }
     }
 
