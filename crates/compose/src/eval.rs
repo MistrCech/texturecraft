@@ -9,7 +9,7 @@ pub(crate) mod thumbnail;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rayon::prelude::*;
 use texturecraft_core::{
@@ -1891,7 +1891,7 @@ fn field(
     job: Job,
     tiles: &[(u32, u32)],
     (reader_margin, reader_wrap): (u32, bool),
-    mut cache: Option<&mut SetFieldCache>,
+    cache: Option<&Mutex<&mut SetFieldCache>>,
 ) -> Option<Arc<Field>> {
     let (effects, channel) = match job {
         Job::Mask(mask) => (&mask.effects, None),
@@ -1950,8 +1950,8 @@ fn field(
         let region = region_around(inp, tiles, reader_margin.saturating_add(margin), reader_wrap || wrap)?;
         let start_shared = previous.as_ref().is_none_or(|(_, field)| field.shared);
         let shareable = region == (0, 0, inp.gbuf.width, inp.gbuf.height) && start_shared;
-        let kept = match (&read, cache.as_deref_mut()) {
-            (Some((roots, tree)), Some(cache)) if shareable => cache.get(inp, (cache_slot, stage), roots, tree),
+        let kept = match (&read, cache) {
+            (Some((roots, tree)), Some(cache)) if shareable => cache.lock().unwrap_or_else(PoisonError::into_inner).get(inp, (cache_slot, stage), roots, tree),
             _ => None,
         };
         let filtered = match kept {
@@ -1976,10 +1976,10 @@ fn field(
                 }
 
                 let filtered = Arc::new(filtered);
-                if let (Some((roots, tree)), Some(cache)) = (&read, cache.as_deref_mut())
+                if let (Some((roots, tree)), Some(cache)) = (&read, cache)
                     && filtered.shared
                 {
-                    cache.put(inp, (cache_slot, stage), roots, tree, &filtered);
+                    cache.lock().unwrap_or_else(PoisonError::into_inner).put(inp, (cache_slot, stage), roots, tree, &filtered);
                 }
                 filtered
             }
@@ -3630,9 +3630,11 @@ fn fields_of(
     channels: &[Channel],
     (list, around): (&[LayerId], ContentsOffset),
     tiles: &[(u32, u32)],
-    mut cache: Option<&mut SetFieldCache>,
+    cache: Option<&mut SetFieldCache>,
 ) -> Fields {
     let mut out = Fields::new();
+    // shared by the masks built side by side
+    let cache = cache.map(Mutex::new);
     if tiles.is_empty() || inp.gbuf.width == 0 {
         return out;
     }
@@ -3671,14 +3673,49 @@ fn fields_of(
         })
         .collect();
 
+    // A mask reading nothing of the stack below is its layer's own (as the cache keeps it, see `fields_read`): those of
+    // layers drawn once are built side by side first, and the walk up the stack takes them
+    let mut drawn: HashMap<LayerId, usize> = HashMap::new();
+    for (id, _) in &order {
+        *drawn.entry(*id).or_default() += 1;
+    }
+    let own_masks: Vec<_> = order
+        .iter()
+        .zip(margins.iter().rev())
+        .filter(|((id, place), _)| place.instance == 0 && drawn.get(id) == Some(&1) && inp.project.content_layer(*id).is_some())
+        .filter_map(|(&(id, place), &(mask_margin, _))| {
+            let mask = field_mask(id, place).filter(|mask| neighbourhood(&mask.effects, working_width).is_some())?;
+            let compares_content = mask.effects.iter().any(|effect| effect.visible && compares_this_layer(&effect.kind));
+            (!compares_content && !reads_stack_below(inp, id, Job::Mask(mask))).then_some((id, place, mask, mask_margin))
+        })
+        .collect();
+    #[cfg(test)]
+    let one_by_one = tests::OWN_MASKS_ONE_BY_ONE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let one_by_one = false;
+    let mut own_mask_fields: HashMap<LayerId, Option<Arc<Field>>> = if one_by_one || own_masks.len() < 2 {
+        HashMap::new()
+    } else {
+        own_masks
+            .par_iter()
+            .map(|&(id, place, mask, margin)| (id, field(inp, channels, &Fields::new(), (id, place), Job::Mask(mask), tiles, margin, cache.as_ref())))
+            .collect()
+    };
+    #[cfg(test)]
+    tests::OWN_MASKS_SIDE_BY_SIDE.with(|count| count.set(count.get() + own_mask_fields.len()));
+
     for ((id, place), (mask_margin, content_margin)) in order.into_iter().zip(margins.into_iter().rev()) {
         let Some(layer) = inp.project.content_layer(id) else { continue };
         let mask = field_mask(id, place).filter(|mask| neighbourhood(&mask.effects, working_width).is_some());
 
         // A mask comparing its own layer needs that layer's filtered content first
         let compares_content = mask.is_some_and(|mask| mask.effects.iter().any(|effect| effect.visible && compares_this_layer(&effect.kind)));
-        if !compares_content {
-            insert_mask_field(inp, channels, &mut out, (id, place), mask, tiles, mask_margin, cache.as_deref_mut());
+        if let Some(built) = own_mask_fields.remove(&id) {
+            if let Some(built) = built {
+                out.insert(FieldKey::mask(id, place.offset), built);
+            }
+        } else if !compares_content {
+            insert_mask_field(inp, channels, &mut out, (id, place), mask, tiles, mask_margin, cache.as_ref());
         }
 
         if !layer.is_group() && neighbourhood(&layer.content_effects, working_width).is_some() {
@@ -3696,7 +3733,7 @@ fn fields_of(
                 }
 
                 if !out.contains_key(&key)
-                    && let Some(filtered) = field(inp, channels, &out, (id, place), Job::Content(*channel), tiles, content_margin, cache.as_deref_mut())
+                    && let Some(filtered) = field(inp, channels, &out, (id, place), Job::Content(*channel), tiles, content_margin, cache.as_ref())
                 {
                     out.insert(key, filtered);
                 }
@@ -3704,7 +3741,7 @@ fn fields_of(
         }
 
         if compares_content {
-            insert_mask_field(inp, channels, &mut out, (id, place), mask, tiles, mask_margin, cache.as_deref_mut());
+            insert_mask_field(inp, channels, &mut out, (id, place), mask, tiles, mask_margin, cache.as_ref());
         }
 
         // Stacks and cooks kept for channels whose fields came from the cache are not read again
@@ -3813,7 +3850,7 @@ fn insert_mask_field(
     mask: Option<&Mask>,
     tiles: &[(u32, u32)],
     margin: (u32, bool),
-    cache: Option<&mut SetFieldCache>,
+    cache: Option<&Mutex<&mut SetFieldCache>>,
 ) {
     let Some(mask) = mask else { return };
     let mut key = FieldKey::mask(id, place.offset);
@@ -8748,6 +8785,11 @@ mod tests {
         pub(super) static COORDS_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// How many times a texel worked out how much of it a fill covers on this thread
         pub(super) static COVER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Whether the fields of a stack build the masks reading nothing below it one by one on this thread, as the walk
+        /// up the stack meets them
+        pub(super) static OWN_MASKS_ONE_BY_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// How many masks the fields of a stack built side by side before the walk up the stack on this thread
+        pub(super) static OWN_MASKS_SIDE_BY_SIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// What `counter` counts while `fixture` composites, on one thread so the count sees every texel
@@ -10724,6 +10766,93 @@ soft {soft:?}"
             shared.is_some_and(|fields| fields.contains_key(&FieldKey::content(id, Channel::BaseColor, ContentsOffset::NONE))),
             "every sampled tile reads one field"
         );
+    }
+
+    #[test]
+    fn masks_reading_nothing_below_built_side_by_side_are_those_built_one_by_one() {
+        let mut f = fixture();
+        // Fields for one tile at the middle of many: each mask's reach (and the reader's above it) sizes its region
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, 8 * TILE, 8 * TILE);
+        let filtered_checker = |f: &mut Fixture, filter: EffectKind| {
+            let mut mask = Mask::new(MaskBackground::Black);
+            let pattern = Procedural::new(ProceduralKind::Checker);
+            let source = Source::Procedural { pattern, low: [0.0; 3], high: [1.0; 3], ramp: Vec::new() };
+            mask.effects.push(Effect::new(f.project.alloc_id(), EffectKind::Fill { source, projection: Projection::default(), sampling: Default::default() }));
+            mask.effects.push(Effect::new(f.project.alloc_id(), filter));
+            mask
+        };
+        let mut own = Vec::new();
+        let bottom = fill_layer(&mut f.project, [0.2; 3], 0.3);
+        f.project.layer_mut(bottom).unwrap().mask = Some(filtered_checker(&mut f, EffectKind::Filter(Filter::Blur { radius: 16.0, wrap: false })));
+        own.push(bottom);
+        // Reads the roughness below it, blurred: built on the walk, and the masks under it are built wider for it
+        let reader = fill_layer(&mut f.project, [0.6; 3], 0.6);
+        let compare = EffectKind::Compare {
+            op: CompareOp::GreaterThan,
+            value: 0.4,
+            tolerance: 0.0,
+            left: CompareSource::LayersBelow,
+            right: CompareSource::Constant,
+            channel: Channel::Roughness,
+            hardness: 1.0,
+        };
+        let mut mask = Mask::new(MaskBackground::Black);
+        mask.effects.push(Effect::new(f.project.alloc_id(), compare));
+        mask.effects.push(Effect::new(f.project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 24.0, wrap: false })));
+        f.project.layer_mut(reader).unwrap().mask = Some(mask);
+        for (radius, rough) in [(32.0, 0.9), (64.0, 0.1)] {
+            let id = fill_layer(&mut f.project, [rough; 3], rough);
+            f.project.layer_mut(id).unwrap().mask = Some(filtered_checker(&mut f, EffectKind::Filter(Filter::Blur { radius, wrap: false })));
+            own.push(id);
+        }
+
+        // Every field's region and values (bits), as the stack's fields come one way or the other
+        let fields = |one_by_one: bool| {
+            let images = ImageStore::default();
+            let graphs = GraphStore::default();
+            let inp = Inputs {
+                project: &f.project,
+                ts: 0,
+                mesh: &f.mesh,
+                gbuf: &f.gbuf,
+                pixels: &f.pixels,
+                baked: &f.baked,
+                block_scales: f.project.texture_sets[0].block_scales(),
+                preview: None,
+                images: &images,
+                graphs: &graphs,
+                bounds: f.mesh.bounds(),
+            };
+            OWN_MASKS_ONE_BY_ONE.with(|switch| switch.set(one_by_one));
+            OWN_MASKS_SIDE_BY_SIDE.with(|count| count.set(0));
+            let fields = neighbourhood_fields(&inp, &[Channel::BaseColor, Channel::Roughness], &[(3, 3)]);
+            OWN_MASKS_ONE_BY_ONE.with(|switch| switch.set(false));
+            let built = OWN_MASKS_SIDE_BY_SIDE.with(std::cell::Cell::get);
+            let bits: std::collections::BTreeMap<String, (u32, u32, u32, u32, Vec<u32>)> = fields
+                .iter()
+                .map(|(key, field)| {
+                    let values = (field.y0..field.y0 + field.h)
+                        .flat_map(|y| (field.x0..field.x0 + field.w).map(move |x| (x, y)))
+                        .flat_map(|(x, y)| field.get(x, y).unwrap_or([f32::NAN; 4]))
+                        .map(f32::to_bits)
+                        .collect();
+                    (format!("{key:?}"), (field.x0, field.y0, field.w, field.h, values))
+                })
+                .collect();
+            (bits, built)
+        };
+        let (side_by_side, built) = fields(false);
+        let (one_by_one, none) = fields(true);
+
+        assert_eq!((built, none), (own.len(), 0));
+        assert_eq!(side_by_side.len(), 4, "{:?}", side_by_side.keys());
+        for id in own {
+            let key = format!("{:?}", FieldKey::mask(id, ContentsOffset::NONE));
+            let (.., values) = &side_by_side[&key];
+            let distinct: std::collections::BTreeSet<&u32> = values.iter().collect();
+            assert!(distinct.len() > 8, "{key}: the blurred checker");
+        }
+        assert!(side_by_side == one_by_one);
     }
 
     #[test]
