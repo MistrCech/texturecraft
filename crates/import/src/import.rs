@@ -196,14 +196,16 @@ pub fn import(file: &ProjectFile, file_name: &str, options: &ImportOptions, hook
     report.add("mesh", Fidelity::Exact, format!("{} parts, {} triangles, at the file's normalised scale", mesh.submeshes.len(), mesh.triangle_count()));
     hooks.check()?;
     (hooks.progress)(0.05, Step::ReadingFile);
-    let records = file.document_materials().unwrap_or_else(|e| {
+    // Each reads the whole document (hundreds of MB in a large project), and none needs another
+    let (records, (settings, model)) = rayon::join(|| file.document_materials(), || rayon::join(|| file.document_settings(), || file.model()));
+    let records = records.unwrap_or_else(|e| {
         report.add("texture sets", Fidelity::Approximated, format!("the document's texture set list could not be read ({e}); sets named after the mesh"));
         Vec::new()
     });
-    let settings = file.document_settings().ok();
+    let settings = settings.ok();
     let syscoord = settings.as_ref().and_then(|s| s.normal_map_syscoord);
     let mut project_cameras = Vec::new();
-    let model = match file.model() {
+    let model = match model {
         Ok((document, _)) => Some(document),
         Err(e) => {
             report.add("layer document", Fidelity::Approximated, format!("the layer document could not be read ({e}); stacks stay flattened"));
