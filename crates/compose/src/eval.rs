@@ -3677,7 +3677,9 @@ fn fields_of(
         .collect();
 
     // A mask reading nothing of the stack below is its layer's own (as the cache keeps it, see `fields_read`): those of
-    // layers drawn once are built side by side first, and the walk up the stack takes them
+    // layers drawn once are built side by side first, and the walk up the stack takes them. A mask whose graphs nest
+    // another is left to the walk: a render holding a graph's slot while it waits for the render budget could wait on
+    // one nesting that graph (as brush graphs render, see `texturecraft_engine::import_replay`).
     let mut drawn: HashMap<LayerId, usize> = HashMap::new();
     for (id, _) in &order {
         *drawn.entry(*id).or_default() += 1;
@@ -3689,7 +3691,13 @@ fn fields_of(
         .filter_map(|(&(id, place), &(mask_margin, _))| {
             let mask = field_mask(id, place).filter(|mask| neighbourhood(&mask.effects, working_width).is_some())?;
             let compares_content = mask.effects.iter().any(|effect| effect.visible && compares_this_layer(&effect.kind));
-            (!compares_content && !reads_stack_below(inp, id, Job::Mask(mask))).then_some((id, place, mask, mask_margin))
+            let nests = mask
+                .effects
+                .iter()
+                .filter(|effect| effect.visible)
+                .flat_map(|effect| effect.kind.graphs())
+                .any(|graph| graph.inputs.values().any(|input| matches!(input, GraphInput::Nested(_))));
+            (!compares_content && !nests && !reads_stack_below(inp, id, Job::Mask(mask))).then_some((id, place, mask, mask_margin))
         })
         .collect();
     #[cfg(test)]
@@ -10808,11 +10816,22 @@ soft {soft:?}"
             f.project.layer_mut(id).unwrap().mask = Some(filtered_checker(&mut f, EffectKind::Filter(Filter::Blur { radius, wrap: false })));
             own.push(id);
         }
+        // Reads nothing below, but its graph filter nests another: built on the walk
+        let invert = crate::graphs::tests::INVERT;
+        let mut inner = GraphRef::new(texturecraft_core::text_key(invert), "invert");
+        inner.inputs.insert(0, GraphInput::Stack { channel: None });
+        let mut outer = GraphRef::new(texturecraft_core::text_key(invert), "invert");
+        outer.inputs.insert(0, GraphInput::Nested(Box::new(inner)));
+        let nesting = fill_layer(&mut f.project, [0.4; 3], 0.4);
+        let mut mask = filtered_checker(&mut f, EffectKind::Filter(Filter::Blur { radius: 16.0, wrap: false }));
+        mask.effects.push(Effect::new(f.project.alloc_id(), EffectKind::Graph { graph: outer, projection: Projection::default() }));
+        f.project.layer_mut(nesting).unwrap().mask = Some(mask);
 
         // Every field's region and values (bits), as the stack's fields come one way or the other
         let fields = |one_by_one: bool| {
             let images = ImageStore::default();
-            let graphs = GraphStore::default();
+            let mut graphs = GraphStore::default();
+            graphs.add_text(invert);
             let inp = Inputs {
                 project: &f.project,
                 ts: 0,
@@ -10848,8 +10867,8 @@ soft {soft:?}"
         let (one_by_one, none) = fields(true);
 
         assert_eq!((built, none), (own.len(), 0));
-        assert_eq!(side_by_side.len(), 4, "{:?}", side_by_side.keys());
-        for id in own {
+        assert_eq!(side_by_side.len(), 5, "{:?}", side_by_side.keys());
+        for id in own.into_iter().chain([nesting]) {
             let key = format!("{:?}", FieldKey::mask(id, ContentsOffset::NONE));
             let (.., values) = &side_by_side[&key];
             let distinct: std::collections::BTreeSet<&u32> = values.iter().collect();
