@@ -35,6 +35,9 @@ pub(super) struct EvaluationInputs<'a> {
     static_cooks: StaticCooks,
     /// The project is the session's own stack as the viewport composites it, not one cut down (a histogram's, a thumbnail's, a solo layer's)
     session_stack: bool,
+    /// The stacks under a graph filter evaluated with an earlier channel of the same layer, kept for the channels still to
+    /// come ([`super::batched_stack_region`])
+    pub(super) stack_batches: Mutex<HashMap<super::StackBatchKey, super::StackRegion>>,
 }
 
 type StaticCooks = Mutex<HashMap<(LayerId, Option<Channel>, usize), Option<Arc<Cooked>>>>;
@@ -56,6 +59,7 @@ impl<'a> EvaluationInputs<'a> {
             field_geometry: OnceLock::new(),
             static_cooks: Mutex::default(),
             session_stack: false,
+            stack_batches: Mutex::default(),
         }
     }
 

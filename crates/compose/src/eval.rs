@@ -9,7 +9,7 @@ pub(crate) mod thumbnail;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use rayon::prelude::*;
 use texturecraft_core::{
@@ -2599,6 +2599,210 @@ fn stack_region(
     (stack_values, cover, recorded)
 }
 
+/// Most bytes [`batched_stack_region`] keeps for the channels still to come (values and coverage, as `f32`).
+const STACK_BATCH_BUDGET: usize = 2 << 30;
+
+/// What a stack kept by [`batched_stack_region`] was evaluated for: the fields below (by address: the fields of one
+/// [`fields_of`]), the layer's draw, the filter, the region and the channel.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StackBatchKey {
+    below: usize,
+    id: LayerId,
+    instance: usize,
+    offset: [u32; 2],
+    index: usize,
+    region: (u32, u32, u32, u32),
+    channel: Channel,
+}
+
+/// [`stack_region`] of channel `channel`'s content up to its first filter (nothing started from a field, no anchor point
+/// asked). The stack below the layer, its masks and what its anchor points record are the same on every channel, so
+/// the layer's channels still to come that reach the same filter over the same region ([`stack_batch`]) are evaluated
+/// with it, texel by texel, and kept for them; a channel kept by an earlier one is taken from there.
+fn batched_stack_region(
+    inputs: &EvaluationInputs,
+    channels: &[Channel],
+    below: &Fields,
+    (id, place): (LayerId, DrawPlacement),
+    channel: Channel,
+    index: usize,
+    region: (u32, u32, u32, u32),
+) -> StackRegion {
+    let key = |channel| StackBatchKey {
+        below: std::ptr::from_ref(below) as usize,
+        id,
+        instance: place.instance,
+        offset: [place.offset.scale.to_bits(), place.offset.rotation.to_bits()],
+        index,
+        region,
+        channel,
+    };
+    if let Some(kept) = inputs.stack_batches.lock().unwrap_or_else(PoisonError::into_inner).remove(&key(channel)) {
+        return kept;
+    }
+
+    let batch = stack_batch(inputs, channels, below, (id, place), channel, region);
+    if batch.len() < 2 {
+        return stack_region(inputs, channels, below, (id, place), Job::Content(channel), index, region, None, &[]);
+    }
+
+    let mut regions = stack_regions(inputs, channels, below, (id, place), &batch, index, region).into_iter();
+    let own = regions.next().unwrap_or_default();
+    let mut kept = inputs.stack_batches.lock().unwrap_or_else(PoisonError::into_inner);
+    for (channel, region) in batch.iter().skip(1).zip(regions) {
+        kept.insert(key(*channel), region);
+    }
+    own
+}
+
+/// The channels [`batched_stack_region`] evaluates with `channel` (first): layer `id`'s channels after it in the order
+/// their fields are built ([`field_channel_order`]) and not built yet, whose neighbourhood filters are the same stages
+/// (the same effects reaching as far: their first is the same filter over the same region) and which start from the
+/// stack below the layer as it does, as many as [`STACK_BATCH_BUDGET`] keeps. `channel` alone where a channel reads
+/// another one's field (Height To Normal reads the Height's, lighting by the material the other channels'), and over a
+/// region not starting on a tile (the batch writes whole tile rows).
+fn stack_batch(
+    inputs: &EvaluationInputs,
+    channels: &[Channel],
+    below: &Fields,
+    (id, place): (LayerId, DrawPlacement),
+    channel: Channel,
+    (x0, y0, width, height): (u32, u32, u32, u32),
+) -> Vec<Channel> {
+    let mut batch = vec![channel];
+    let Some(layer) = inputs.project.content_layer(id).filter(|_| x0 % TILE == 0 && y0 % TILE == 0) else { return batch };
+    let effects = &layer.content_effects;
+    let crossed =
+        effects.iter().any(|effect| effect.visible && (lights_material(&effect.kind) || matches!(effect.kind, EffectKind::Filter(Filter::HeightToNormal(_)))));
+    if crossed {
+        return batch;
+    }
+
+    let stages = |channel| -> Vec<(usize, u32, bool)> {
+        neighbourhood_filters(effects, inputs.tile_res(), Some(channel))
+            .map(|(index, radius, op)| (index, filter_extent(radius, op, inputs).1, wraps(effects, index)))
+            .collect()
+    };
+    let own = stages(channel);
+    let from_below = starts_from_below(layer, channel);
+    let built = |channel| {
+        let key = FieldKey::content(id, channel, place.offset);
+        below.contains_key(&key) || below.contains_key(&key.in_instance(place.instance))
+    };
+    let room = STACK_BATCH_BUDGET / (width as usize * height as usize * 5 * size_of::<f32>()).max(1);
+    let order = field_channel_order(layer, channels);
+    let after = order.into_iter().skip_while(|other| *other != channel).skip(1);
+    batch.extend(
+        after
+            .filter(|other| layer.channels.contains_key(other) && !built(*other) && starts_from_below(layer, *other) == from_below && stages(*other) == own)
+            .take(room),
+    );
+    batch
+}
+
+/// A tile row of [`stack_regions`]: its index, its coverage and each channel's values.
+type RowSlices<'v> = (usize, &'v mut [f32], Vec<&'v mut [f32]>);
+
+/// The texels of a tile [`stack_regions`] evaluated, and their values on each channel in turn.
+type TileValues = (Vec<(u32, u32)>, Vec<[f32; 4]>);
+
+/// [`stack_region`] of the content of each of `batch` (channels of layer `id`, none started from a field or asked for
+/// anchors) evaluated together: each texel evaluates the stack below the layer once, on every channel they read, and
+/// the layer's content on each channel over it.
+fn stack_regions(
+    inputs: &EvaluationInputs,
+    channels: &[Channel],
+    below: &Fields,
+    (id, place): (LayerId, DrawPlacement),
+    batch: &[Channel],
+    index: usize,
+    (region_x, region_y, width, height): (u32, u32, u32, u32),
+) -> Vec<StackRegion> {
+    let draw = (id, place.instance);
+    let from_below = inputs.project.content_layer(id).is_some_and(|layer| batch.iter().any(|channel| starts_from_below(layer, *channel)));
+    let mut wanted: Vec<Channel> = Vec::new();
+    for channel in batch {
+        for read in below_channels(inputs.project, inputs.ts, channels, Job::Content(*channel), &[]) {
+            if !wanted.contains(&read) {
+                wanted.push(read);
+            }
+        }
+    }
+    let below_channels: Vec<Channel> = channels.iter().copied().filter(|channel| wanted.contains(channel)).collect();
+
+    // Each tile row writes its own rows of every channel, its tiles evaluated in parallel
+    let texel_count = width as usize * height as usize;
+    let band = TILE as usize * width as usize;
+    let mut values: Vec<Vec<f32>> = batch.iter().map(|_| vec![0.0f32; texel_count * 4]).collect();
+    let mut cover = vec![0.0f32; texel_count];
+    let mut rows: Vec<RowSlices> = cover.chunks_mut(band).enumerate().map(|(row, cover)| (row, cover, Vec::new())).collect();
+    for channel_values in &mut values {
+        for (row, chunk) in rows.iter_mut().zip(channel_values.chunks_mut(band * 4)) {
+            row.2.push(chunk);
+        }
+    }
+    let region_right = region_x + width;
+    rows.into_par_iter().for_each(|(row, cover, mut row_values)| {
+        let tile_y = region_y / TILE + row as u32;
+        let tiles: Vec<TileValues> = (region_x / TILE..region_right.div_ceil(TILE))
+            .into_par_iter()
+            .map(|tile_x| {
+                let full = below_plan(inputs, draw, &below_channels, (tile_x, tile_y), Some(below), from_below);
+                let preview_tile = inputs.preview.and_then(|preview| preview.alpha.tile(tile_x, tile_y));
+                let plans: Vec<Vec<Node>> = batch
+                    .iter()
+                    .map(|channel| {
+                        let mut nodes = plan_in(inputs, &[id], &[*channel], tile_x, tile_y, 0, Some(below), place, None);
+                        if let Some(channel_plan) = nodes.first_mut().and_then(|node| node.chans.first_mut()) {
+                            channel_plan.effects.truncate(index);
+                            channel_plan.start = None;
+                        }
+                        nodes
+                    })
+                    .collect();
+                let mut at = Vec::new();
+                let mut texel_values = Vec::new();
+                for (x, y, offset) in tile_texels(inputs.gbuf, tile_x, tile_y) {
+                    let mut texel = Texel::new(inputs, x, y, offset, stroke_at(preview_tile, offset));
+                    let stack_below = if full.is_empty() { None } else { Some(texel.anchors_below(&full, draw)) };
+                    let recorded = texel.anchors.len();
+                    for nodes in &plans {
+                        // each channel reads the anchors recorded below the layer, as evaluated alone
+                        texel.anchors.truncate(recorded);
+                        let content =
+                            nodes.first().and_then(|node| node.chans.first().map(|channel_plan| (node, channel_plan))).and_then(|(node, channel_plan)| {
+                                let below = stack_below.and_then(|acc| acc.below(channel_plan));
+                                texel.content_over(&node.content, channel_plan, usize::MAX, below)
+                            });
+                        texel_values.push(match content {
+                            Some((color, coverage)) => [color[0] * coverage, color[1] * coverage, color[2] * coverage, coverage],
+                            None => [0.0; 4],
+                        });
+                    }
+                    at.push((x, y));
+                }
+                (at, texel_values)
+            })
+            .collect();
+
+        // Scatter into the row
+        for (at, texel_values) in &tiles {
+            for (k, &(x, y)) in at.iter().enumerate() {
+                let texel = ((y - tile_y * TILE) * width + (x - region_x)) as usize;
+                if let Some(covered) = cover.get_mut(texel) {
+                    *covered = 1.0;
+                }
+                for (channel, channel_values) in row_values.iter_mut().enumerate() {
+                    if let (Some(value), Some(pixel)) = (texel_values.get(k * batch.len() + channel), channel_values.get_mut(texel * 4..(texel + 1) * 4)) {
+                        pixel.copy_from_slice(value);
+                    }
+                }
+            }
+        }
+    });
+    values.into_iter().map(|values| (values, cover.clone(), Vec::new())).collect()
+}
+
 /// Whether anchor point `anchor` sits inside a layer's mask (imported projects only).
 fn in_a_mask(p: &Project, anchor: LayerId) -> bool {
     p.layers.values().any(|l| l.mask.as_ref().is_some_and(|m| m.effects.iter().any(|e| e.id == anchor)))
@@ -2840,7 +3044,12 @@ fn graph_region(
             _ => None,
         })
         .collect();
-    let (orig, cover, mut recorded) = stack_region(inp, channels, below, (id, place), job, index, (rx0, ry0, w, h), start, &anchors);
+    let (orig, cover, mut recorded) = match job {
+        Job::Content(channel) if start.is_none() && anchors.is_empty() => {
+            batched_stack_region(inp, channels, below, (id, place), channel, index, (rx0, ry0, w, h))
+        }
+        _ => stack_region(inp, channels, below, (id, place), job, index, (rx0, ry0, w, h), start, &anchors),
+    };
     // the graph reads the stack outside the UV islands too, where the reference app's stack holds values: there it
     // reads the nearest island texel's, not empty
     let padding = outside_padding(inp, &cover, (rx0, ry0, w, h));
@@ -3465,6 +3674,9 @@ fn fields_of(
         if compares_content {
             insert_mask_field(inp, channels, &mut out, (id, place), mask, tiles, mask_margin, cache.as_deref_mut());
         }
+
+        // Stacks kept for channels whose fields came from the cache are not read again
+        inp.stack_batches.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     out
@@ -10246,6 +10458,92 @@ soft {soft:?}"
         // A layer lit by its material reads every channel
         content_fx(&mut f, reader, EffectKind::Filter(Filter::PbrValidate(PbrValidate::LIBRARY)));
         assert_eq!(wanted(&f, Job::Content(Normal), &[]), channels);
+    }
+
+    #[test]
+    fn a_layers_channels_evaluate_the_stack_below_a_graph_filter_together_as_each_alone() {
+        use Channel::{BaseColor, Height, Metallic, Normal, Roughness};
+        let channels = [BaseColor, Roughness, Metallic, Height, Normal];
+        let mut graphs = GraphStore::default();
+        let invert = graphs.add_text(crate::graphs::tests::INVERT);
+        let mut f = fixture();
+
+        // Below: a fill under a checker mask, with an anchor point the stack below records
+        let low = fill_layer(&mut f.project, [0.2, 0.4, 0.6], 0.7);
+        let layer = f.project.layer_mut(low).unwrap();
+        layer.channels.insert(Metallic, ChannelBlend { mode: BlendMode::Normal, opacity: 1.0 });
+        if let LayerKind::Fill(fill) = &mut layer.kind {
+            fill.sources.insert(Metallic, Source::Uniform([0.6; 3]));
+        }
+        let mut mask = Mask::new(MaskBackground::Black);
+        mask.effects.push(Effect::new(
+            f.project.alloc_id(),
+            EffectKind::Fill {
+                source: Source::Procedural { pattern: Procedural::new(ProceduralKind::Checker), low: [0.25; 3], high: [1.0; 3], ramp: Vec::new() },
+                projection: Projection::default(),
+                sampling: Default::default(),
+            },
+        ));
+        f.project.layer_mut(low).unwrap().mask = Some(mask);
+        content_fx(&mut f, low, EffectKind::Anchor);
+
+        // The layer: an empty effect layer on three channels, levels and then a graph filter reading the stack
+        let top = f.project.alloc_id();
+        let mut layer = Layer::new(top, "Filter", LayerKind::Paint, &[BaseColor, Roughness, Metallic]);
+        for channel in [BaseColor, Roughness, Metallic] {
+            layer.channels.insert(channel, ChannelBlend { mode: BlendMode::Passthrough, opacity: 0.75 });
+        }
+        let top = f.project.insert_layer(0, layer, None, false).unwrap();
+        content_fx(&mut f, top, EffectKind::Levels(Levels { out_low: 0.2, ..Levels::default() }));
+        let mut filter = GraphRef::new(invert, "invert");
+        filter.inputs.insert(0, GraphInput::Stack { channel: None });
+        content_fx(&mut f, top, EffectKind::Graph { graph: filter, projection: Projection::default() });
+
+        let images = ImageStore::default();
+        let inp = inputs(&f, &images, None);
+        let projectors = ProjectorDepthCache::default();
+        let inp = EvaluationInputs::new(&inp, &projectors);
+        let (below, place, region) = (Fields::new(), DrawPlacement::default(), (0, 0, 64, 64));
+        let batch = stack_batch(&inp, &channels, &below, (top, place), BaseColor, region);
+        assert_eq!(batch, [BaseColor, Roughness, Metallic], "the channels after it reaching the same filter");
+        assert_eq!(stack_batch(&inp, &channels, &below, (top, place), Roughness, region), [Roughness, Metallic], "not the ones before");
+
+        // Bit for bit what each channel evaluated alone gives, the stack below read on each
+        let together = stack_regions(&inp, &channels, &below, (top, place), &batch, 1, region);
+        assert_eq!(together.len(), batch.len());
+        for (channel, (values, cover, recorded)) in batch.iter().zip(&together) {
+            let (alone, alone_cover, _) = stack_region(&inp, &channels, &below, (top, place), Job::Content(*channel), 1, region, None, &[]);
+            let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(values), bits(&alone), "{channel:?}");
+            assert_eq!(bits(cover), bits(&alone_cover), "{channel:?}");
+            assert!(recorded.is_empty());
+            let distinct: std::collections::BTreeSet<u32> = values.chunks(4).map(|texel| texel[0].to_bits()).collect();
+            assert!(distinct.len() > 1, "{channel:?} reads the checker below: {distinct:?}");
+        }
+
+        // A channel built already, or one whose filters reach further, is not evaluated with it
+        let key = FieldKey::content(top, Roughness, place.offset);
+        let built: Fields = [(
+            key,
+            Arc::new(Field { x0: 0, y0: 0, w: 1, h: 1, comps: 4, data: FieldData::F32(vec![0.0; 4]), grey: false, anchor_stages: Vec::new(), shared: false }),
+        )]
+        .into();
+        assert_eq!(stack_batch(&inp, &channels, &built, (top, place), BaseColor, region), [BaseColor, Metallic]);
+        drop(inp);
+        let blur = f.project.alloc_id();
+        let mut blurred = Effect::new(blur, EffectKind::Filter(Filter::Blur { radius: 4.0, wrap: false }));
+        blurred.off_channels = [BaseColor, Roughness].into();
+        f.project.layer_mut(top).unwrap().content_effects.push(blurred);
+        let inp = inputs(&f, &images, None);
+        let inp = EvaluationInputs::new(&inp, &projectors);
+        assert_eq!(stack_batch(&inp, &channels, &below, (top, place), BaseColor, region), [BaseColor, Roughness]);
+
+        // Height To Normal reads the Height's field: every channel alone
+        drop(inp);
+        content_fx(&mut f, top, EffectKind::Filter(Filter::HeightToNormal(HeightToNormal::LIBRARY)));
+        let inp = inputs(&f, &images, None);
+        let inp = EvaluationInputs::new(&inp, &projectors);
+        assert_eq!(stack_batch(&inp, &channels, &below, (top, place), BaseColor, region), [BaseColor]);
     }
 
     #[test]
