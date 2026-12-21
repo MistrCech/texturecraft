@@ -2707,6 +2707,9 @@ type RowSlices<'v> = (usize, &'v mut [f32], Vec<&'v mut [f32]>);
 /// The texels of a tile [`stack_regions`] evaluated, and their values on each channel in turn.
 type TileValues = (Vec<(u32, u32)>, Vec<[f32; 4]>);
 
+/// What [`graph_region`] gives: the region's values, and whether they are exact (the graph was cooked).
+pub(super) type GraphRegion = Option<(Vec<f32>, bool)>;
+
 /// [`stack_region`] of the content of each of `batch` (channels of layer `id`, none started from a field or asked for
 /// anchors) evaluated together: each texel evaluates the stack below the layer once, on every channel they read, and
 /// the layer's content on each channel over it.
@@ -3026,7 +3029,7 @@ fn graph_region(
     effect: &Effect,
     (rx0, ry0, w, h): (u32, u32, u32, u32),
     start: Option<(usize, &Field)>,
-) -> Option<(Vec<f32>, bool)> {
+) -> GraphRegion {
     let EffectKind::Graph { graph, .. } = &effect.kind else { return None };
     let own = match job {
         Job::Mask(_) => None,
