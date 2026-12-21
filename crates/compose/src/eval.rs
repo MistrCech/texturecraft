@@ -3764,8 +3764,11 @@ fn fields_of(
 }
 
 /// Cook the graphs of `layers` that read nothing of the stack, once, before tiles composite in parallel (the tiles then
-/// find them; renders run on the graph runtime's own pool).
+/// find them; renders run on the graph runtime's own pool). They cook side by side, but a graph nesting another cooks
+/// afterwards, alone: a render holding a graph's slot while it waits for the render budget could wait on one nesting that
+/// graph (as brush graphs render, see `texturecraft_engine::import_replay`).
 fn prepare_graphs(inp: &EvaluationInputs, channels: &[Channel], layers: &[LayerId]) {
+    let mut cooks: Vec<(LayerId, Option<Channel>, &GraphRef, &Projection)> = Vec::new();
     for id in layers {
         let (Some(own), Some(layer)) = (inp.project.layers.get(id), inp.project.content_layer(*id)) else { continue };
         if !own.visible {
@@ -3775,7 +3778,7 @@ fn prepare_graphs(inp: &EvaluationInputs, channels: &[Channel], layers: &[LayerI
         if let LayerKind::Fill(f) = &layer.kind {
             for c in &used {
                 if let Some(g) = f.sources.get(c).and_then(Source::graph) {
-                    inp.static_cook(layer.id, Some(*c), g, &f.projection);
+                    cooks.push((layer.id, Some(*c), g, &f.projection));
                 }
             }
         }
@@ -3786,7 +3789,7 @@ fn prepare_graphs(inp: &EvaluationInputs, channels: &[Channel], layers: &[LayerI
                     _ => continue,
                 };
                 for g in e.kind.graphs() {
-                    inp.static_cook(e.id, None, g, projection);
+                    cooks.push((e.id, None, g, projection));
                 }
             }
         }
@@ -3798,10 +3801,18 @@ fn prepare_graphs(inp: &EvaluationInputs, channels: &[Channel], layers: &[LayerI
                     _ => None,
                 };
                 if let Some((g, projection)) = g {
-                    inp.static_cook(e.id, Some(*c), g, projection);
+                    cooks.push((e.id, Some(*c), g, projection));
                 }
             }
         }
+    }
+    let nests = |g: &GraphRef| g.inputs.values().any(|input| matches!(input, GraphInput::Nested(_)));
+    let (alone, side_by_side): (Vec<_>, Vec<_>) = cooks.into_iter().partition(|(_, _, g, _)| nests(g));
+    side_by_side.par_iter().for_each(|&(id, channel, g, projection)| {
+        inp.static_cook(id, channel, g, projection);
+    });
+    for (id, channel, g, projection) in alone {
+        inp.static_cook(id, channel, g, projection);
     }
 }
 
