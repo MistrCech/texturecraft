@@ -68,7 +68,7 @@ impl OrbMaterial {
                 let source = match fill.sources.get(&channel) {
                     Some(Source::ImageTiles { tiles, normal_format }) => tiles
                         .values()
-                        .find(|name| images.contains_key(*name))
+                        .find(|name| images.contains_key(name))
                         .map_or_else(|| Source::uniform_of(channel), |name| Source::Image { name: name.clone(), normal_format: *normal_format }),
                     Some(source) => source.clone(),
                     None => Source::uniform_of(channel),

@@ -622,6 +622,7 @@ impl CompositeProgram {
 
     /// The draws of the stack from `first_layer`; with `draw_neutral`, also fills that only
     /// reset a channel to its default before anything wrote it
+    #[allow(clippy::too_many_arguments)]
     fn compile_draws(
         project: &Project,
         pixels: &PixelStore,

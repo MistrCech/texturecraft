@@ -3019,6 +3019,7 @@ fn tile_cook(inp: &Inputs, graph: &GraphRef, given: &[(u32, Tex)], (rx0, ry0, w)
     TileCook { origin: (x0, y0), side, given: cropped }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn graph_region(
     inp: &EvaluationInputs,
     channels: &[Channel],
