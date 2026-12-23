@@ -233,7 +233,7 @@ fn p1_level_texel(level: P1ImageLevel, pixel: vec2<i32>, clamps: vec2<bool>) -> 
 fn p1_texel_index(t: vec2<f32>, size: vec2<i32>, clamps: vec2<bool>) -> vec2<i32> {
     let period = vec2<f32>(size);
     var base = floor(t);
-    base = select(base, base % period, abs(base) >= vec2(P1_LARGEST_TEXEL_INDEX) & !clamps);
+    base = select(base, base % period, (abs(base) >= vec2(P1_LARGEST_TEXEL_INDEX)) & !clamps);
     base = select(base, clamp(base, vec2(-1.0), period), clamps);
     return vec2<i32>(base);
 }
@@ -710,7 +710,7 @@ fn p1_warp_cover(op: Operation, world: vec3<f32>) -> vec4<f32> {
         return vec4(uv.xy, 1.0, 1.0);
     }
 
-    let inside = all(uv.xy >= vec2(0.0) & uv.xy <= vec2(1.0));
+    let inside = all((uv.xy >= vec2(0.0)) & (uv.xy <= vec2(1.0)));
     return vec4(uv.xy, select(0.0, p1_depth_fade(local.z, param(op, P1_FRAME_DEPTH)), inside), 1.0);
 }
 
@@ -893,7 +893,7 @@ fn p1_tile_cover(op: Operation, uv: vec2<f32>) -> f32 {
         return 1.0;
     }
 
-    let inside = uv >= vec2(0.0) & uv < vec2(1.0);
+    let inside = (uv >= vec2(0.0)) & (uv < vec2(1.0));
     let repeats = (vec2(op.ext.y) & vec2(P1_CLAMP_U, P1_CLAMP_V)) == vec2(0u);
     return select(0.0, 1.0, all(inside | repeats));
 }

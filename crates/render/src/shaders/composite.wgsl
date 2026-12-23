@@ -1537,7 +1537,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         let content = evaluated;
         let blend_weight = weight;
         let passthrough = (layer.constraints.y & PASSTHROUGH_STACK) != 0u;
-        weight *= select(content.a, 1.0, mode == 2u && content.a > 0.0 || measured_blend && passthrough);
+        weight *= select(content.a, 1.0, (mode == 2u && content.a > 0.0) || (measured_blend && passthrough));
         if weight <= 0.0 {
             continue;
         }
