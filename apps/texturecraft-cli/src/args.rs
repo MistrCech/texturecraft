@@ -84,7 +84,8 @@ pub(crate) enum Command {
     ///
     /// Per texture set and channel on the mesh's texels, with a grade per channel. Without
     /// IMPORTED.TCRAFT the file is imported first (the import flags apply). --table prints a table
-    /// instead of JSON. Fails when a counted channel is below the pass bar.
+    /// instead of JSON. Fails when a counted channel is below the pass bar, and when a texture set
+    /// was not compared (a set without a stored result, or a stored result without a set).
     Verify(VerifyArgs),
     /// Render a graph text file on the CPU: one PNG per output (<OUT DIR>/<output>.png)
     ///

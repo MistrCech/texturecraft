@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Verify against the original...",
         [],
         None,
-        "{path?: the project file the open project was imported from (native only) | bytes?: that file as base64 (any target), name?: file name for the report (with bytes), set?: only the texture set of this name, border?: texels left out next to island borders (0-16; default 0)} → {source, border, sets: [{name, size, storedSize?, texels, grade, channels: [{channel, metrics: {mean, max, within1, within2, psnr, texels, samples, fit}, grade, outlier, safetyNetOnly, note}], notes}], totals: {exact, passes, near, off, safetyNetOnly, notCompared}, passes, text (the same as a table)}. Compares the open project's composite (its \"Original result\" layers hidden) with the results stored in the file, per set and channel, on the mesh's texels; differences in 8-bit steps of the stored encoding. Grades: exact (mean <= 0.5, >= 99 % within 1 step), passes (mean <= 0.5, >= 95 %), near (mean <= 2), off. Normal is a safety net only. Reads the file; changes nothing",
+        "{path?: the project file the open project was imported from (native only) | bytes?: that file as base64 (any target), name?: file name for the report (with bytes), set?: only the texture set of this name, border?: texels left out next to island borders (0-16; default 0)} → {source, border, sets: [{name, size, storedSize?, texels, grade, notCompared?: why the whole set was not compared, channels: [{channel, metrics: {mean, max, within1, within2, psnr, texels, samples, fit}, grade, outlier, safetyNetOnly, note}], notes}], totals: {exact, passes, near, off, safetyNetOnly, notCompared, setsNotCompared}, passes, result: passes|fails|incomplete, text (the same as a table)}. Compares the open project's composite (its \"Original result\" layers hidden) with the results stored in the file, per set and channel, on the mesh's texels; differences in 8-bit steps of the stored encoding. Grades: exact (mean <= 0.5, >= 99 % within 1 step), passes (mean <= 0.5, >= 95 %), near (mean <= 2), off. Normal is a safety net only. A set of the project without a stored result, a stored result without a set (unless `set` is given) or a set not ready to composite is listed as not compared and makes the result incomplete: `passes` is true only when every set was compared and passes. Reads the file; changes nothing",
         always,
         verify
     )]
@@ -49,6 +49,7 @@ fn verify(s: &mut Session, p: &Value) -> Result<Value> {
     let mut v = serde_json::to_value(&report).map_err(|e| bad(ID, e.to_string()))?;
     if let Some(o) = v.as_object_mut() {
         o.insert("passes".into(), Value::Bool(passes));
+        o.insert("result".into(), Value::String(report.outcome().id().into()));
         o.insert("text".into(), Value::String(report.to_string()));
     }
     Ok(v)
@@ -101,18 +102,23 @@ impl Session {
             if only.is_some_and(|o| o != set.name) {
                 continue;
             }
+            let (w, h) = set.size();
             let Some(stored) = results.set_mut(&set.name) else {
-                report.notes.push(format!("texture set \"{}\": no stored result of that name in the file; not compared", set.name));
+                report.push(SetReport::not_compared(&set.name, [w, h], "no stored result of that name in the file"));
                 continue;
             };
             match self.verify_set(&project, ts, stored, border) {
                 Some(r) => report.push(r),
-                None => report.notes.push(format!("texture set \"{}\": not ready to composite; not compared", set.name)),
+                None => report.push(SetReport::not_compared(&set.name, [w, h], "not ready to composite")),
             }
         }
         for s in &results.sets {
             if !project.texture_sets.iter().any(|t| t.name == s.name) && only.is_none() {
-                report.notes.push(format!("stored result of \"{}\": no texture set of that name in the project", s.name));
+                let size = s.channels.first().map_or([0, 0], |c| {
+                    let (w, h) = c.size();
+                    [w, h]
+                });
+                report.push(SetReport::not_compared(&s.name, size, "a stored result with no texture set of that name in the project"));
             }
         }
         report
@@ -191,7 +197,7 @@ mod tests {
     use texturecraft_import::image::Rgba;
     use texturecraft_import::resources::CacheImage;
     use texturecraft_import::stored::StoredChannel;
-    use texturecraft_import_verify::Grade;
+    use texturecraft_import_verify::{Grade, Outcome};
 
     fn session() -> Session {
         Session::new_project("t", texturecraft_geom::primitives::builtin("plane").unwrap(), "builtin:plane", None, 128).unwrap()
@@ -248,10 +254,34 @@ mod tests {
     }
 
     #[test]
+    fn a_passing_set_beside_a_set_without_a_stored_result_is_incomplete_not_passing() {
+        let mut s = session();
+        fill(&mut s, "rough", 0.3);
+        let first = s.doc.project.texture_sets[0].name.clone();
+        let mut second = s.doc.project.texture_sets[0].clone();
+        second.name = "Second".into();
+        s.doc.project.texture_sets.push(second);
+        let r = s.verify_against(stored(&first, 0.3, 128), "t", 0, None);
+        assert_eq!(r.sets.len(), 2, "{r}");
+        assert_eq!((r.sets[0].grade, r.sets[0].not_compared.as_deref()), (Some(Grade::Exact), None), "{r}");
+        assert_eq!((r.sets[1].name.as_str(), r.sets[1].not_compared.as_deref()), ("Second", Some("no stored result of that name in the file")));
+        assert_eq!((r.totals.exact, r.totals.sets_not_compared), (1, 1));
+        assert_eq!((r.outcome(), r.passes()), (Outcome::Incomplete, false), "{r}");
+        // asking for the compared set alone passes
+        let only = s.verify_against(stored(&first, 0.3, 128), "t", 0, Some(&first));
+        assert_eq!((only.sets.len(), only.outcome()), (1, Outcome::Passes), "{only}");
+        // and a failing set stays failing with the other one missing
+        let off = s.verify_against(stored(&first, 0.9, 128), "t", 0, None);
+        assert_eq!((off.outcome(), off.totals.sets_not_compared), (Outcome::Fails, 1), "{off}");
+    }
+
+    #[test]
     fn sets_and_channels_without_a_counterpart_are_reported_not_compared() {
         let mut s = session();
         let r = s.verify_against(stored("Elsewhere", 0.3, 128), "t", 0, None);
-        assert!(r.sets.is_empty() && r.notes.iter().any(|n| n.contains("Elsewhere")) && !r.passes());
+        let skipped: Vec<_> = r.sets.iter().map(|x| (x.name.as_str(), x.not_compared.is_some())).collect();
+        assert_eq!(skipped, [(s.doc.project.texture_sets[0].name.as_str(), true), ("Elsewhere", true)], "{r}");
+        assert_eq!((r.totals.sets_not_compared, r.outcome(), r.passes()), (2, Outcome::Incomplete, false), "{r}");
         let set = s.doc.project.texture_sets[0].name.clone();
         let mut results = stored(&set, 0.3, 128);
         results.sets[0].channels[0].channel = Channel::SheenColor;

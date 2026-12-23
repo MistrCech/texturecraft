@@ -20,4 +20,4 @@ pub mod report;
 pub use grade::{Grade, OUTLIER_STEPS, safety_net_only};
 pub use islands::IslandMask;
 pub use metrics::{Fit, Metrics, Tally};
-pub use report::{ChannelReport, GradeCounts, SetReport, VerifyReport};
+pub use report::{ChannelReport, GradeCounts, Outcome, SetReport, VerifyReport};

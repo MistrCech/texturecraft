@@ -474,6 +474,7 @@ fn verify(a: &VerifyArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> Result<(
     }
     let mut reply = h.command_run("import.verify", p)?;
     let passes = reply.get("passes").and_then(Value::as_bool).unwrap_or(false);
+    let fails = reply.get("result").and_then(Value::as_str) == Some("fails");
     if a.table {
         let _ = write!(out, "{}", reply.get("text").and_then(Value::as_str).unwrap_or_default());
     } else {
@@ -482,7 +483,11 @@ fn verify(a: &VerifyArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> Result<(
         }
         print(out, &reply);
     }
-    if passes { Ok(()) } else { Err(CliError::Message("below the pass bar (or nothing compared)".into())) }
+    match (passes, fails) {
+        (true, _) => Ok(()),
+        (false, true) => Err(CliError::Message("below the pass bar".into())),
+        (false, false) => Err(CliError::Message("incomplete: a texture set was not compared, or no channel was".into())),
+    }
 }
 
 fn render(args: &RenderArgs, prefs: &DesktopPrefs, err: &mut dyn Write) -> Result<(), CliError> {
