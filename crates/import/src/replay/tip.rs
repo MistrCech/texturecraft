@@ -21,6 +21,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
+use rayon::prelude::*;
+
 use texturecraft_import_reader::blockers::{Blocker, BlockerKey, BlockerKind};
 use texturecraft_import_reader::format_names::LEGACY_ALPHA_SUFFIX;
 use texturecraft_import_reader::model::{Procedural, ProjectSource, STROKE_WIRE_RANDOM_START, STROKE_WIRE_SEED, Tweak, TweakValue};
@@ -150,7 +152,7 @@ pub fn cycle(alpha: &[ProjectSource], images: &ProjectImages, graphs: Option<&Gr
         n => n.min(MAX_CYCLE) as i32,
     }
     .clamp(1, MAX_CYCLE as i32);
-    let mut out = Vec::with_capacity(count as usize);
+    let mut stamps = Vec::with_capacity(count as usize);
     for i in 0..count {
         let mut stamp = q.clone();
         let mut set = |id: &str, v: i32| match stamp.tweaks.iter_mut().find(|t| t.identifier == id) {
@@ -164,9 +166,13 @@ pub fn cycle(alpha: &[ProjectSource], images: &ProjectImages, graphs: Option<&Gr
         if seeded {
             set(SEED, i);
         }
-        let Some(values) = crate::graph_uses::render_grey(lib, &stamp, TIP_SIDE, images) else { return (Vec::new(), false) };
-        out.push(ReplayTip::Image { width: TIP_SIDE, height: TIP_SIDE, values });
+        stamps.push(stamp);
     }
+
+    // Each stamp is a small graph that keeps few cores busy: render them side by side
+    let rendered: Option<Vec<_>> = stamps.par_iter().map(|stamp| crate::graph_uses::render_grey(lib, stamp, TIP_SIDE, images)).collect();
+    let Some(rendered) = rendered else { return (Vec::new(), false) };
+    let out = rendered.into_iter().map(|values| ReplayTip::Image { width: TIP_SIDE, height: TIP_SIDE, values }).collect();
     (out, p.stroke_wires & STROKE_WIRE_RANDOM_START != 0)
 }
 
