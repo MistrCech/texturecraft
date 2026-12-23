@@ -71,7 +71,8 @@ fn uv_clicks_and_rectangles_grow_by_granularity() {
     assert_eq!(list(&click([0.4, 0.1], HitGranularity::Triangle)), [(0, vec![0])]);
     assert_eq!(list(&click([0.4, 0.1], HitGranularity::Polygon)), [(0, vec![0, 1])]);
     assert_eq!(list(&click([0.6, 0.9], HitGranularity::UvIsland)), [(1, vec![0, 1])]);
-    assert_eq!(list(&click([0.6, 0.9], HitGranularity::Mesh)), [(1, vec![0, 1])]);
+    // the quads touch along x = 1 in 3D, so the piece of mesh runs on into the other part
+    assert_eq!(list(&click([0.6, 0.9], HitGranularity::Mesh)), [(0, vec![0, 1]), (1, vec![0, 1])]);
     let rect = pick(&g, &hit(HitShape::Rect([1.0, 0.0], [0.3, 0.5]), HitGranularity::Triangle, StrokeView::Uv, [0.0; 16])).unwrap();
     assert_eq!(list(&rect), [(0, vec![0]), (1, vec![0, 1])]);
     let other = pick(&g, &hit(HitShape::Point([0.1, 0.1]), HitGranularity::Other(9), StrokeView::Uv, [0.0; 16]));
@@ -168,6 +169,32 @@ fn symmetry_copies_of_culled_rectangles_pick_the_mirror_image() {
     // with the centre test neither quad's centre (x 1.5, mirrored 0.5 -> 1.5) falls in the rectangle
     h.collision = Some(0);
     assert_eq!(list(&pick(&g, &h).unwrap()), []);
+}
+
+#[test]
+fn mesh_picks_run_into_parts_that_share_an_edge() {
+    // part 0 folds along the edge x = 1 (a flat quad and an upright one), part 1 folds the other way along the same
+    // edge (four triangles on it, two of each part), part 2 lies apart
+    let upright = |z: f32| [[1.0, 0.0, 0.0], [1.0, 0.0, z], [1.0, 1.0, z], [1.0, 1.0, 0.0]];
+    let mut m =
+        quads(&[("a", quad(0.0, 0.0), 0.0), ("a", upright(1.0), 0.5), ("b", quad(1.0, 0.0), 1.0), ("b", upright(-1.0), 1.5), ("c", quad(3.0, 0.0), 2.0)]);
+    m.submeshes = vec![
+        SubMesh { name: "a".into(), material: 0, start: 0, count: 12 },
+        SubMesh { name: "b".into(), material: 0, start: 12, count: 12 },
+        SubMesh { name: "c".into(), material: 0, start: 24, count: 6 },
+    ];
+    let g = SetGeometry::new(&m, 0, &[]);
+    let click = |q, gr| list(&pick(&g, &hit(HitShape::Point(q), gr, StrokeView::Uv, [0.0; 16])).unwrap());
+    let both = vec![(0, vec![0, 1, 2, 3]), (1, vec![0, 1, 2, 3])];
+    assert_eq!(click([0.25, 0.5], HitGranularity::Mesh), both);
+    assert_eq!(click([1.75, 0.5], HitGranularity::Mesh), both);
+    assert_eq!(click([2.25, 0.5], HitGranularity::Mesh), [(2, vec![0, 1])]);
+    // UV islands stay in their part (the fold has the same UVs on both sides, the other part does not)
+    assert_eq!(click([0.25, 0.5], HitGranularity::UvIsland), [(0, vec![0, 1, 2, 3])]);
+    // a set of one part has its own pieces only
+    let single = quads(&[("q0", quad(0.0, 0.0), 0.0)]);
+    let g1 = SetGeometry::new(&single, 0, &[]);
+    assert_eq!(list(&pick(&g1, &hit(HitShape::Point([0.25, 0.5]), HitGranularity::Mesh, StrokeView::Uv, [0.0; 16])).unwrap()), [(0, vec![0, 1])]);
 }
 
 #[test]

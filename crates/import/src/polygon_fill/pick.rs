@@ -17,8 +17,8 @@
 //! - Older files store neither and pick as "Intersection" with hidden units (fitted on a real project's mask groups).
 //! - A rectangle of zero width or height picks nothing.
 //!
-//! Each picked unit then grows by the hit's granularity: to its source polygon, its connected piece of mesh or its UV
-//! island.
+//! Each picked unit then grows by the hit's granularity: to its source polygon, its connected piece of mesh (which runs
+//! on into the set's other parts where they share an edge, see [`SetGeometry`]) or its UV island.
 //!
 //! Symmetry copies (`duplicateCount`, `duplicateMatrix`, 3D view): the k-th copy picks as the hit would through the k-th
 //! power of the matrix, in the space of the stored mesh: a click casts the mirrored or rotated camera ray and takes the
@@ -398,19 +398,38 @@ fn contains(t: [[f32; 2]; 3], q: [f32; 2]) -> bool {
 
 /// Every picked triangle grown by `granularity`.
 fn grow(geometry: &SetGeometry, granularity: HitGranularity, picked: Picked) -> Result<Picked, PickProblem> {
+    match granularity {
+        HitGranularity::Mesh => return Ok(pieces(geometry, &picked)),
+        HitGranularity::Other(v) => return Err(PickProblem::Unknown(format!("granularity {v}"))),
+        HitGranularity::Triangle | HitGranularity::Polygon | HitGranularity::UvIsland => {}
+    }
     let mut out = Picked::new();
     for (p, tris) in picked {
         let Some(part) = geometry.parts.get(p) else { continue };
         let grown = match granularity {
-            HitGranularity::Triangle => tris,
             HitGranularity::Polygon => polygons(part, &tris),
-            HitGranularity::Mesh => components(part, &tris, |t| geometry.topology(part).piece_of(t)),
             HitGranularity::UvIsland => components(part, &tris, |t| geometry.topology(part).island_of(t)),
-            HitGranularity::Other(v) => return Err(PickProblem::Unknown(format!("granularity {v}"))),
+            _ => tris,
         };
         out.insert(p, grown);
     }
     Ok(out)
+}
+
+/// Every connected piece a picked triangle lies on, in every part of the set it runs into.
+fn pieces(geometry: &SetGeometry, picked: &Picked) -> Picked {
+    let groups: BTreeSet<u32> = picked.iter().flat_map(|(p, tris)| tris.iter().filter_map(|t| geometry.set_piece_of(*p, *t as usize))).collect();
+    let mut out = Picked::new();
+    if groups.is_empty() {
+        return out;
+    }
+    for (p, ids) in geometry.set_pieces().iter().enumerate() {
+        let tris: BTreeSet<u32> = ids.iter().enumerate().filter(|(_, g)| groups.contains(g)).map(|(t, _)| t as u32).collect();
+        if !tris.is_empty() {
+            out.insert(p, tris);
+        }
+    }
+    out
 }
 
 fn polygons(part: &GeometryPart, tris: &BTreeSet<u32>) -> BTreeSet<u32> {

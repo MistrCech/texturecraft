@@ -5,7 +5,13 @@
 //! Vertices are welded by exact position, so UV seams and hard edges (where vertices are split) still connect in 3D;
 //! two triangles join across an edge only when exactly two triangles share it. A UV island joins them only where both
 //! sides have the same UVs at the edge's ends.
+//!
+//! A connected piece also runs on into the other parts of the set: parts join where they share an edge (welded by exact
+//! position), however many triangles use it. Measured on a real project's shield: a mesh pick of twelve clicks, one on
+//! each of twelve parts, also filled the two parts glued to two of them along a seam (one seam with two triangles of
+//! each part on every edge), and no part that shares nothing with a picked one.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -123,6 +129,8 @@ pub struct SetGeometry<'m> {
     bvh: OnceLock<Bvh>,
     /// Every triangle's centroid with its part and local index, sorted by x.
     centroids: OnceLock<Vec<(Vec3, usize, usize)>>,
+    /// Per part, the set-wide connected piece of each triangle.
+    set_pieces: OnceLock<Vec<Vec<u32>>>,
 }
 
 impl<'m> SetGeometry<'m> {
@@ -140,7 +148,7 @@ impl<'m> SetGeometry<'m> {
                 GeometryPart { name: s.name.clone(), first: (s.start / 3) as usize, count, faces, topology: OnceLock::new() }
             })
             .collect();
-        SetGeometry { mesh, parts, bvh: OnceLock::new(), centroids: OnceLock::new() }
+        SetGeometry { mesh, parts, bvh: OnceLock::new(), centroids: OnceLock::new(), set_pieces: OnceLock::new() }
     }
 
     /// The corner positions of triangle `t` of part `p`.
@@ -167,6 +175,74 @@ impl<'m> SetGeometry<'m> {
     /// The topology of part `p`.
     pub fn topology<'p>(&self, p: &'p GeometryPart) -> &'p Topology {
         p.topology.get_or_init(|| self.build_topology(p))
+    }
+
+    /// The connected piece of triangle `t` of part `p` across the whole set (an id shared by every part it runs into).
+    pub fn set_piece_of(&self, p: usize, t: usize) -> Option<u32> {
+        self.set_pieces().get(p)?.get(t).copied()
+    }
+
+    /// Per part, the set-wide connected piece of each triangle.
+    pub fn set_pieces(&self) -> &[Vec<u32>] {
+        self.set_pieces.get_or_init(|| self.build_set_pieces())
+    }
+
+    fn build_set_pieces(&self) -> Vec<Vec<u32>> {
+        let offsets: Vec<usize> = self
+            .parts
+            .iter()
+            .scan(0usize, |next, p| {
+                let first = *next;
+                *next += p.count;
+                Some(first)
+            })
+            .collect();
+        let total: usize = self.parts.iter().map(|p| p.count).sum();
+        let mut parent: Vec<u32> = (0..total as u32).collect();
+        // each part's own pieces
+        for (p, first) in self.parts.iter().zip(&offsets) {
+            let topology = self.topology(p);
+            for t in 0..p.count {
+                if let Some(root) = topology.piece_of(t) {
+                    join(&mut parent, (first + t) as u32, (first + root as usize) as u32);
+                }
+            }
+        }
+        // edges shared by more than one part (welded across the set): every user from another part joins the edge's
+        // first user; a union's root is its lowest triangle, so the order edges come in does not change the ids
+        if self.parts.len() > 1 {
+            let mut weld: HashMap<[u32; 3], u32> = HashMap::new();
+            let mut edges: HashMap<[u32; 2], (usize, u32)> = HashMap::new();
+            for (pi, (p, first)) in self.parts.iter().zip(&offsets).enumerate() {
+                for t in 0..p.count {
+                    let Some(corners) = self.corners(p, t) else { continue };
+                    let w = corners.map(|c| {
+                        let next = weld.len() as u32;
+                        *weld.entry(c.to_array().map(f32::to_bits)).or_insert(next)
+                    });
+                    let g = (first + t) as u32;
+                    for k in 0..3usize {
+                        let (a, b) = (w[k], w[(k + 1) % 3]);
+                        if a == b {
+                            continue;
+                        }
+                        match edges.entry([a.min(b), a.max(b)]) {
+                            Entry::Vacant(e) => {
+                                e.insert((pi, g));
+                            }
+                            Entry::Occupied(e) => {
+                                let (owner, user) = *e.get();
+                                if owner != pi {
+                                    join(&mut parent, user, g);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let roots = roots(parent);
+        offsets.iter().zip(&self.parts).map(|(first, p)| roots.get(*first..first + p.count).map_or_else(Vec::new, <[u32]>::to_vec)).collect()
     }
 
     fn build_topology(&self, p: &GeometryPart) -> Topology {
