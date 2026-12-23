@@ -11,7 +11,7 @@
 //! | `projection` 3, 4 (spherical, cylindrical) | [`PlacedMode::Spherical`], [`PlacedMode::Cylindrical`] (`cylinderCullingAngle` × 360°, `cylinderHideCaps`) | approximated: the modes are not measured |
 //! | `projection` 7 (warp) + `dddGrid` | [`PlacedMode::Warp`]: the volume as above, `gridSize` (columns, rows), the vertices row by row with `position3D` as grid positions, `positionUV` (v up) as the image coordinate (u, 1 − v), the four tangents as handles; `depth` the projection depth, `depthCulling*` its falloff | approximated: TextureCraft's own Bézier warp, not measured |
 //! | `projection` 7 with a malformed grid, anything else | UV, identity | approximated |
-//! | `filtering` 2, 0 | prefiltered, bilinear ([`bilinear`]) | exact; other values approximated as prefiltered |
+//! | `filtering` 2, 0 | graphs prefiltered or read bilinearly ([`bilinear`]); images read on the level of their footprint or bilinearly from the full image ([`sampling`]) | exact; other values approximated as prefiltered |
 //!
 //! The volume of the volume modes, measured with tri-planar fills on an off-centre box (each plane's image
 //! coordinates read back from ramps, exact to the texel): its frame is the whole mesh's bounding box, one scene unit its
@@ -24,12 +24,14 @@
 //! Warp volume positions refer to the stored scene mesh's normalised coordinates, with a unit of two for the size.
 //! Convert that frame into TextureCraft's bounding-box frame, which can have a different centre and extent.
 
-use texturecraft_core::{FacingFalloff, Falloff, ImagePlacement, PlacedMode, PlacedProjection, Projection, Repeat, Volume, WarpGrid, WarpPoint};
+use texturecraft_core::{
+    FacingFalloff, Falloff, Filtering, ImagePlacement, PlacedMode, PlacedProjection, Projection, Repeat, Sampling, Volume, WarpGrid, WarpPoint,
+};
 use texturecraft_geom::{
     Mesh,
     glam::{Mat3, Vec3},
 };
-use texturecraft_import_reader::model::{FillEffect, FillPlacement, GridDeformation, UvTransform};
+use texturecraft_import_reader::model::{FillEffect, FillPlacement, GridDeformation, ProjectSource, UvTransform};
 
 use crate::status::Status;
 
@@ -92,6 +94,17 @@ fn uv_placement(t: &UvTransform, wrap: bool) -> ([f32; 2], f32, [f32; 2]) {
 /// default, smooth, prefilters a minified image).
 pub fn bilinear(fill: &FillEffect) -> bool {
     fill.filtering == FILTERING_BILINEAR
+}
+
+/// How the fill reads its images: filtering 0 bilinearly from the full image, 2 (and anything else) on the image level
+/// that matches each texel's footprint. Measured on a project whose masks project 4K and 8K speck images tri-planar
+/// onto a 2048 set: read from the full image, their specks came out about twice as strong in fine detail as the
+/// original's. A text fill keeps the full image: TextureCraft draws the text into an image for the import, which the
+/// original does not shrink as a resource (two projects with a text mask came out closer read from the full image).
+pub fn sampling(fill: &FillEffect) -> Sampling {
+    let text = fill.sources.iter().any(|source| matches!(source, ProjectSource::Text(_)));
+    let filtering = if bilinear(fill) || text { Filtering::BilinearSharp } else { Filtering::BilinearHq };
+    Sampling { filtering, ..Sampling::SAVED_BEFORE }
 }
 
 /// The rotation turning by `radians` about z, then y, then x (the original's order), as TextureCraft's degrees about x,
@@ -274,7 +287,7 @@ mod tests {
     use super::*;
     use texturecraft_compose::placed::{self, Point};
     use texturecraft_geom::glam::{Vec2, Vec3};
-    use texturecraft_import_reader::model::{EffectHeader, FillPlacement, UvTransform};
+    use texturecraft_import_reader::model::{EffectHeader, FillPlacement, TextSource, UvTransform};
 
     fn fill(projection: u64, uv: Option<UvTransform>) -> FillEffect {
         FillEffect { header: EffectHeader::default(), sources: Vec::new(), projection, filtering: 2, uv_transform: uv, placement: FillPlacement::default() }
@@ -287,6 +300,36 @@ mod tests {
     fn placed_of(m: &MappedProjection) -> &PlacedProjection {
         let Projection::Placed(p) = &m.projection else { panic!("placed: {:?}", m.projection) };
         p
+    }
+
+    #[test]
+    fn images_read_by_the_files_filtering() {
+        assert_eq!(sampling(&fill(0, None)).filtering, Filtering::BilinearHq, "smooth, the default: the footprint's level");
+        assert_eq!(sampling(&FillEffect { filtering: 0, ..fill(0, None) }).filtering, Filtering::BilinearSharp);
+        assert_eq!(sampling(&FillEffect { filtering: 1, ..fill(0, None) }).filtering, Filtering::BilinearHq, "unknown: as smooth");
+        assert_eq!(sampling(&fill(2, None)), Sampling { filtering: Filtering::BilinearHq, ..Sampling::SAVED_BEFORE }, "the rest as before");
+        let drawn = TextSource {
+            uid: None,
+            channels: Default::default(),
+            text: "A".into(),
+            font_url: String::new(),
+            size: 0.5,
+            auto_size: true,
+            auto_padding: [0.0; 2],
+            letter_spacing: 0.0,
+            line_spacing: 1.0,
+            horizontal_alignment: 0,
+            vertical_alignment: 0,
+            offset: [0.0; 2],
+            foreground: [1.0; 3],
+            background: [0.0; 3],
+            background_opacity: 0.0,
+            opacity: 1.0,
+            resolution_override: 0,
+            manual_resolution: [0; 2],
+        };
+        let text = FillEffect { sources: vec![ProjectSource::Text(drawn)], ..fill(2, None) };
+        assert_eq!(sampling(&text), Sampling::SAVED_BEFORE, "drawn text reads the full image");
     }
 
     #[test]

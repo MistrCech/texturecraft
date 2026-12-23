@@ -13,7 +13,7 @@
 
 use std::collections::BTreeSet;
 
-use texturecraft_core::{BakedMap, BlendMode, ColorSelection, Effect, EffectKind, Mask, MaskBackground, Sampling, Source};
+use texturecraft_core::{BakedMap, BlendMode, ColorSelection, Effect, EffectKind, Mask, MaskBackground, Source};
 use texturecraft_import_reader::blockers::{Blocker, BlockerKey, BlockerKind};
 use texturecraft_import_reader::model::{
     BitmapSource, ColorSelectionEffect, EffectGroup, EffectHeader, FillEffect, MaskInitial, MeshMapRef, PaintTool, PolygonFillEffect, ProjectEffect,
@@ -458,7 +458,7 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
                 if projection::shapes_coverage(fill) {
                     self.note(counts, &mapped.status);
                 }
-                self.push(Some(&fill.header), EffectKind::Fill { source: Source::Uniform([v; 3]), projection, sampling: Sampling::SAVED_BEFORE }, on);
+                self.push(Some(&fill.header), EffectKind::Fill { source: Source::Uniform([v; 3]), projection, sampling: projection::sampling(fill) }, on);
             }
             ProjectSource::Bitmap(b) => self.bitmap(fill, b, counts, on, mapped),
             ProjectSource::Text(t) => match text_source::load(self.input.images, t, text_source::Ink::Mask, self.input.text) {
@@ -466,7 +466,7 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
                     self.note(counts, &mapped.status);
                     self.note(counts, &drawn.status);
                     let source = Source::image(drawn.loaded.name);
-                    self.push(Some(&fill.header), EffectKind::Fill { source, projection, sampling: Sampling::SAVED_BEFORE }, on);
+                    self.push(Some(&fill.header), EffectKind::Fill { source, projection, sampling: projection::sampling(fill) }, on);
                 }
                 Err(why) => {
                     let why = Status::not_computable(Blocker::feature("unreadable-text", why));
@@ -492,12 +492,12 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
             // before the content, so the anchor would read its default grey: full coverage instead.
             ProjectSource::Reference(r) if r.alpha_matte != 0 && r.anchor_uid.is_some_and(|u| self.own_content.contains(&u)) => {
                 self.note(counts, &Status::approximated(OWN_ANCHOR_MATTE));
-                self.push(Some(&fill.header), EffectKind::Fill { source: Source::Uniform([1.0; 3]), projection, sampling: Sampling::SAVED_BEFORE }, on);
+                self.push(Some(&fill.header), EffectKind::Fill { source: Source::Uniform([1.0; 3]), projection, sampling: projection::sampling(fill) }, on);
             }
             ProjectSource::Reference(r) => match reference(self.anchors, r, texturecraft_core::Channel::Height) {
                 Ok(Some((source, status))) => {
                     self.note(counts, &status);
-                    self.push(Some(&fill.header), EffectKind::Fill { source, projection, sampling: Sampling::SAVED_BEFORE }, on);
+                    self.push(Some(&fill.header), EffectKind::Fill { source, projection, sampling: projection::sampling(fill) }, on);
                 }
                 Ok(None) => {}
                 Err(why) => self.placeholder(Some(&fill.header), "reference to an anchor", "what the anchor holds is not computed", on, why),
@@ -516,7 +516,7 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
                 self.note(counts, &Status::approximated(format!("mask bitmap of the empty mesh map slot \"{name}\" read as black")));
                 self.push(
                     Some(&fill.header),
-                    EffectKind::Fill { source: Source::Uniform([0.0; 3]), projection: mapped.projection, sampling: Sampling::SAVED_BEFORE },
+                    EffectKind::Fill { source: Source::Uniform([0.0; 3]), projection: mapped.projection, sampling: projection::sampling(fill) },
                     on,
                 );
                 return;
@@ -536,7 +536,7 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
         match self.input.images.load(url) {
             Ok(loaded) => self.push(
                 Some(&fill.header),
-                EffectKind::Fill { source: Source::image(loaded.name), projection: mapped.projection, sampling: Sampling::SAVED_BEFORE },
+                EffectKind::Fill { source: Source::image(loaded.name), projection: mapped.projection, sampling: projection::sampling(fill) },
                 on,
             ),
             Err(why) => {

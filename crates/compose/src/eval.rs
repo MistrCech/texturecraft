@@ -5017,7 +5017,7 @@ impl<'a, 'b> Texel<'a, 'b> {
         };
 
         // A graph source's alpha output, or an image's own alpha, limits where the fill lays
-        (value, cover * self.content_alpha(source, cooked, projection))
+        (value, cover * self.content_alpha(source, cooked, projection, sampling))
     }
 
     /// How much a fill projected by `proj` covers this texel: [`Texel::shape_cover`], then depth culling through the projector's `depth` map
@@ -5236,10 +5236,20 @@ impl<'a, 'b> Texel<'a, 'b> {
         }))
     }
 
-    /// An image through placed projection `p` (bilinear per tap).
-    fn placed_image(&mut self, p: &PlacedProjection, image: &crate::store::ImageRes) -> [f32; 4] {
+    /// An image through placed projection `p`: with [`Filtering::BilinearHq`] each tap prefiltered by its own footprint
+    /// and probes (`linear_color`: in linear light, an sRGB colour image's values come back linear); otherwise one
+    /// bilinear read of the full image per tap, as stored. Unlike a graph's output, an image reads the level of its
+    /// footprint as it is under the measured rules too: on a project of tri-planar speck masks the original came
+    /// closest at 1× the footprint (0.3×, 0.54×, 1.5× and 2× all further off).
+    fn placed_image(&mut self, p: &PlacedProjection, image: &crate::store::ImageRes, sampling: Sampling, linear_color: bool) -> [f32; 4] {
         let wrap = p.sampling_repeat().axes();
-        self.placed_read(p, |tap| image.sample_wrapped(tap.uv.x, tap.uv.y, wrap))
+        if sampling.filtering != Filtering::BilinearHq {
+            return self.placed_read(p, |tap| image.sample_wrapped(tap.uv.x, tap.uv.y, wrap));
+        }
+        let side = image.width.max(image.height);
+        self.placed_read(p, |tap| {
+            placed::filtered(tap, side, false, |uv, footprint| image.sample_filtered_wrapped(uv.x, uv.y, footprint * side as f32, wrap, linear_color))
+        })
     }
 
     /// The coverage of a fill source: 1, or a graph source's alpha output. A source reading its alpha output itself (a
@@ -5257,14 +5267,14 @@ impl<'a, 'b> Texel<'a, 'b> {
     /// A layer content source's coverage: [`Self::source_alpha`], and an image's own alpha (a fill laid with a
     /// partly transparent image covers only where the image is opaque; a framed one's comes through [`Self::cover`]). Masks
     /// read images by their value alone.
-    fn content_alpha(&mut self, source: Option<&Source>, cooked: Option<&Cooked>, projection: &Projection) -> f32 {
+    fn content_alpha(&mut self, source: Option<&Source>, cooked: Option<&Cooked>, projection: &Projection, sampling: Sampling) -> f32 {
         match source {
             Some(Source::Image { name, .. })
                 if matches!(projection, Projection::Placed(_)) || self.inp.project.rules.blend.is_measured() && projection.frame().is_none() =>
             {
                 let Some(image) = self.inp.images.get(name) else { return 1.0 };
                 if let Projection::Placed(p) = projection {
-                    let alpha = self.placed_image(p, image)[3];
+                    let alpha = self.placed_image(p, image, sampling, false)[3];
                     return if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 0.0 };
                 }
                 let (coords, _) = self.projected(projection);
@@ -5378,10 +5388,11 @@ impl<'a, 'b> Texel<'a, 'b> {
 
         // A placed projection reads each of its taps
         if let Projection::Placed(placed) = projection {
-            let [red, green, blue, alpha] = self.placed_image(placed, image);
+            let linear = kind == ChannelKind::Color && image.srgb && sampling.filtering == Filtering::BilinearHq;
+            let [red, green, blue, alpha] = self.placed_image(placed, image, sampling, linear);
             let rgb = [red, green, blue];
             let value = match kind {
-                ChannelKind::Color if image.srgb => rgb.map(texturecraft_texel::srgb_to_linear),
+                ChannelKind::Color if image.srgb && !linear => rgb.map(texturecraft_texel::srgb_to_linear),
                 ChannelKind::NormalMap if normal_format == NormalFormat::DirectX => [rgb[0], 1.0 - rgb[1], rgb[2]],
                 ChannelKind::Color | ChannelKind::NormalMap | ChannelKind::Data => rgb,
                 ChannelKind::Scalar => [lum(rgb); 3],
@@ -12560,6 +12571,35 @@ soft {soft:?}"
         assert!((filtered - 0.5).abs() < 0.03, "a texel spanning the whole image reads its mean: {filtered}");
         let unfiltered = read(true);
         assert!(unfiltered > 0.98, "bilinear at the texel's centre: {unfiltered}");
+    }
+
+    #[test]
+    fn placed_tri_planar_images_read_their_footprints_level_when_high_quality() {
+        use texturecraft_core::{ImagePlacement, PlacedMode, PlacedProjection, Repeat, Volume};
+        // white on the left half of the image, black on the right
+        const SIDE: u32 = 64;
+        let read = |filtering: Filtering, channel: Channel, bright: f32, srgb: bool| {
+            let halves = (0..SIDE * SIDE).map(|i| if i % SIDE < SIDE / 2 { [bright, bright, bright, 1.0] } else { [0.0, 0.0, 0.0, 1.0] }).collect();
+            let images = ImageStore::from([("halves".to_owned(), Arc::new(ImageRes::new(SIDE, SIDE, halves, srgb)))]);
+            let mut f = fixture();
+            let id = fill_layer(&mut f.project, [0.0; 3], 0.0);
+            if let Some(LayerKind::Fill(fill)) = f.project.layers.get_mut(&id).map(|l| &mut l.kind) {
+                fill.sources.insert(channel, Source::image("halves"));
+                // the image once per texel (64 repetitions over the plane), each texel's centre a quarter into the white half
+                let image = ImagePlacement { tiling: [64.0, 64.0], rotation: 0.0, offset: [-0.25 / 64.0, 0.0] };
+                let placed = PlacedProjection { mode: PlacedMode::TriPlanar { hardness: 0.5 }, volume: Volume::default(), image, repeat: Repeat::Both };
+                fill.projection = Projection::Placed(Box::new(placed));
+                fill.sampling.filtering = filtering;
+            }
+            run_with_images(&f, None, &images).value(channel, 10, 10)[0]
+        };
+        let hq = read(Filtering::BilinearHq, Channel::Roughness, 1.0, false);
+        assert!((hq - 0.5).abs() < 0.03, "a texel spanning the whole image reads its mean: {hq}");
+        let sharp = read(Filtering::BilinearSharp, Channel::Roughness, 1.0, false);
+        assert!(sharp > 0.98, "bilinear at the texel's centre of the full image: {sharp}");
+        let color = read(Filtering::BilinearHq, Channel::BaseColor, 0.8, true);
+        let linear = texturecraft_texel::srgb_to_linear(0.8) * 0.5;
+        assert!((color - linear).abs() < 0.02, "an sRGB colour averages in linear light: {color} against {linear}");
     }
 
     #[test]

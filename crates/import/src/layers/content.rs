@@ -84,6 +84,8 @@ struct FillParts {
     graph_names: Vec<String>,
     status: BTreeMap<Channel, Status>,
     projection: Projection,
+    /// How the fill reads its images ([`projection::sampling`]).
+    sampling: Sampling,
 }
 
 impl<'a, 'i> ContentMapper<'a, 'i> {
@@ -562,7 +564,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
                     projection: parts.projection.clone(),
                     link: None,
                     material: None,
-                    sampling: Sampling::SAVED_BEFORE,
+                    sampling: parts.sampling,
                 }),
                 on,
             );
@@ -583,8 +585,14 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
     fn fill_parts(&mut self, fill: &FillEffect) -> FillParts {
         let ch = self.input.channels;
         let mapped = projection::map(fill, self.input.geometry.map(|geometry| geometry.mesh));
-        let mut parts =
-            FillParts { groups: Vec::new(), graphs: Vec::new(), graph_names: Vec::new(), status: BTreeMap::new(), projection: mapped.projection.clone() };
+        let mut parts = FillParts {
+            groups: Vec::new(),
+            graphs: Vec::new(),
+            graph_names: Vec::new(),
+            status: BTreeMap::new(),
+            projection: mapped.projection.clone(),
+            sampling: projection::sampling(fill),
+        };
         // per fill source: its channels, each with its own blending
         let mut graph_channels: Vec<(usize, Vec<(Channel, ResolvedBlend)>)> = Vec::new();
         for c in self.writes(&fill.header, Holder::Layer) {
@@ -725,13 +733,7 @@ fn as_base(parts: &FillParts) -> Option<Fill> {
     let [(blend, sources)] = parts.groups.as_slice() else { return None };
     let full = matches!(blend.mode(), BlendMode::Normal | BlendMode::Replace) && blend.opacity >= 1.0;
     let computed = parts.graphs.is_empty() && parts.status.values().all(Status::is_computable);
-    (full && computed).then(|| Fill {
-        sources: sources.clone(),
-        projection: parts.projection.clone(),
-        link: None,
-        material: None,
-        sampling: Sampling::SAVED_BEFORE,
-    })
+    (full && computed).then(|| Fill { sources: sources.clone(), projection: parts.projection.clone(), link: None, material: None, sampling: parts.sampling })
 }
 
 /// Limits `effect` to `channels`: it leaves the other content channels as they are

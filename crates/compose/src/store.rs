@@ -5,7 +5,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
-use texturecraft_core::{Channel, ChannelKind, Filtering, LayerId, Sampling};
+use texturecraft_core::{Channel, ChannelKind, Filtering, LayerId, Sampling, UvWrap};
 use texturecraft_texel::{TileImage, from_u16, from_u16_signed, srgb_to_linear};
 
 use crate::mip_level::MipLevel;
@@ -402,6 +402,23 @@ impl ImageRes {
                 [0, 1, 2, 3].map(|component| finer[component] + (coarser[component] - finer[component]) * toward_coarser)
             }
         }
+    }
+
+    /// [`ImageRes::sample_wrapped`] on the image level of `footprint` (image texels per surface texel), as
+    /// [`Filtering::BilinearHq`] reads a shrunk image; `linear_color`: colour averaged and returned in linear light, as
+    /// [`ImageRes::sample_srgb_color`] reads it.
+    pub fn sample_filtered_wrapped(&self, u: f32, v: f32, footprint: f32, wrap: [bool; 2], linear_color: bool) -> Option<[f32; 4]> {
+        if !u.is_finite() || !v.is_finite() || !(wrap[0] || (0.0..=1.0).contains(&u)) || !(wrap[1] || (0.0..=1.0).contains(&v)) {
+            return None;
+        }
+        let wrap = match wrap {
+            [true, true] => UvWrap::Repeat,
+            [true, false] => UvWrap::RepeatHorizontally,
+            [false, true] => UvWrap::RepeatVertically,
+            [false, false] => UvWrap::None,
+        };
+        let sampling = Sampling { filtering: Filtering::BilinearHq, wrap, ..Sampling::SAVED_BEFORE };
+        Some(if linear_color { self.sample_srgb_color(u, v, sampling, footprint) } else { self.sample_filtered(u, v, sampling, footprint) })
     }
 
     /// [`ImageRes::sample`] repeating only along the axes `wrap` names (u, v): along the others the edge texels extend
