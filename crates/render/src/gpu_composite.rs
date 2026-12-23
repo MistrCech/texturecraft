@@ -15,8 +15,8 @@ use texturecraft_compose::{BakedMaps, Cooked, DisplayKind, GraphStore, GraphUse,
 use texturecraft_core::project::DisplaySettings;
 use texturecraft_core::{
     BakedMap, BlendMode, Channel, ChannelFormat, ChannelKind, ColorSelection, CompareOp, CompareSource, ContentsOffset, CurvatureDetail, CurvatureMode, Effect,
-    EffectKind, Filter, Generator, GeneratorKind, GraphRef, LayerId, LayerKind, Mask, MaskBackground, NormalFormat, PlacedMode, ProceduralKind, Project,
-    Projection, Sampling, Source, ThresholdMode,
+    EffectKind, Filter, Filtering, Generator, GeneratorKind, GraphRef, LayerId, LayerKind, Mask, MaskBackground, NormalFormat, PlacedMode, ProceduralKind,
+    Project, Projection, Sampling, Source, ThresholdMode,
 };
 use texturecraft_geom::{Mesh, NO_TRI, UvGBuffer, glam::Vec3};
 use texturecraft_texel::{TILE, TileImage};
@@ -921,6 +921,14 @@ fn placed_uv_projection(op: &mut Operation, scale: &[f32; 2], rotation: f32, off
     op.procedural[3] = PLACED_UV_PROJECTION;
 }
 
+/// `ext[0]` of an authored image read Bilinear HQ through a placed projection: each tap reads the
+/// level of its footprint, as the CPU's placed reads do (compose `eval::placed_image`). 2 marks an
+/// sRGB colour read, whose halved levels are linear (`ImageUse::MipmappedColor`), 1 any other read.
+/// A graph's prefilter word is 1 too; WGSL `placed_image_read` tells the two apart by the image kind.
+fn placed_image_levels(channel: ChannelKind) -> u32 {
+    if channel == ChannelKind::Color { 2 } else { 1 }
+}
+
 fn placed_image_projection(op: &mut Operation, placed: &texturecraft_core::PlacedProjection, inputs: &mut ProceduralInputs<'_>) -> Option<()> {
     match &placed.mode {
         PlacedMode::Uv { scale, rotation, offset } => placed_uv_projection(op, scale, *rotation, offset, placed.sampling_repeat().axes()),
@@ -1111,6 +1119,9 @@ fn source_operation(
         // Placed projections of imported fills: uniform and image sources on their own paths
         if !matches!(source, None | Some(Source::Uniform(_) | Source::Image { .. })) {
             return None;
+        }
+        if op.ids[1] == IMAGE_SOURCE_OPCODE && sampling.filtering == Filtering::BilinearHq {
+            op.ext[0] = placed_image_levels(channel);
         }
         placed_image_projection(&mut op, placed, inputs)?;
     } else {
@@ -3963,6 +3974,109 @@ mod procedural_tests {
             for (expected, &[r, g, b, a]) in expected.into_iter().zip(actual.as_chunks::<4>().0) {
                 assert!(r.abs_diff(expected) <= 2 && r == g && r == b && a == 255, "{projection:?} mask: GPU {r} vs CPU {expected}");
             }
+        }
+    }
+
+    #[test]
+    fn placed_images_read_bilinear_hq_take_their_footprints_level_as_on_the_cpu() {
+        use texturecraft_compose::{
+            BakedMaps, ImageRes,
+            display::tile_bytes,
+            eval::{Composite, Inputs, composite_tiles, mask_image},
+        };
+        use texturecraft_core::{ImagePlacement, PlacedProjection, Volume};
+
+        const SIZE: u32 = TILE;
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SIZE, SIZE), 0)], 1);
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, SIZE, SIZE));
+
+        // A checker of single texels: read whole each texel picks a light or a dark one, any halved level is one even mix
+        let checker = |light: [f32; 4], dark: [f32; 4]| (0..64 * 64).map(|index| if (index % 64 + index / 64) % 2 == 0 { light } else { dark }).collect();
+        let images = ImageStore::from([
+            ("color".into(), Arc::new(ImageRes::new(64, 64, checker([0.8, 0.6, 0.3, 1.0], [0.1, 0.2, 0.05, 1.0]), true))),
+            ("gray".into(), Arc::new(ImageRes::new(64, 64, checker([0.9, 0.9, 0.9, 1.0], [0.15, 0.15, 0.15, 1.0]), false))),
+        ]);
+
+        // About 8 image texels per surface texel (a UV projection takes its own scale, not the image placement)
+        let tiling = SIZE as f32 / 8.0;
+        let placed = |mode| {
+            Projection::Placed(Box::new(PlacedProjection {
+                mode,
+                volume: Volume::default(),
+                image: ImagePlacement { tiling: [tiling; 2], rotation: 7.0, offset: [0.013, 0.021] },
+                repeat: Default::default(),
+            }))
+        };
+        let projections =
+            [placed(PlacedMode::TriPlanar { hardness: 0.5 }), placed(PlacedMode::Uv { scale: [tiling; 2], rotation: 7.0, offset: [0.013, 0.021] })];
+        let channels = [Channel::BaseColor, Channel::Roughness];
+        for projection in projections {
+            let mut spreads = Vec::new();
+            for filtering in [Filtering::BilinearHq, Filtering::BilinearSharp] {
+                let sampling = Sampling { filtering, ..Sampling::SAVED_BEFORE };
+                let mut project = Project::new("Placed image levels", "builtin:plane");
+                project.texture_sets.push(TextureSet::new("Plane", 0, SIZE));
+                let fill = Fill {
+                    sources: BTreeMap::from([(Channel::BaseColor, Source::image("color")), (Channel::Roughness, Source::image("gray"))]),
+                    projection: projection.clone(),
+                    sampling,
+                    ..Fill::default()
+                };
+                let owner = project.alloc_id();
+                let mut layer = Layer::new(owner, "Placed images", LayerKind::Fill(fill), &channels);
+                let mut mask = Mask::new(MaskBackground::Black);
+                let source = Source::image("gray");
+                mask.effects.push(Effect::new(project.alloc_id(), EffectKind::Fill { source, projection: projection.clone(), sampling }));
+                layer.mask = Some(mask);
+                project.insert_layer(0, layer, None, false).unwrap();
+                let pixels = PixelStore::default();
+                let baked = BakedMaps::default();
+                let inputs = Inputs {
+                    project: &project,
+                    ts: 0,
+                    mesh: &mesh,
+                    gbuf: &gbuf,
+                    pixels: &pixels,
+                    baked: &baked,
+                    block_scales: project.texture_sets[0].block_scales(),
+                    preview: None,
+                    images: &images,
+                    graphs: texturecraft_compose::GraphStore::empty(),
+                    bounds: mesh.bounds(),
+                };
+                let mut cpu = Composite::new(&channels, SIZE);
+                composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
+                let mut program = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
+                program.set_tile_images(&images);
+                program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+                gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+                for kind in [DisplayKind::BaseColor, DisplayKind::Orm] {
+                    let expected = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, kind, 0, 0);
+                    let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][kind as usize]).unwrap();
+                    assert_eq!(actual.len(), expected.len());
+                    for (index, (gpu, cpu)) in actual.iter().zip(&expected).enumerate() {
+                        assert!(gpu.abs_diff(*cpu) <= 2, "{projection:?} {filtering:?} {kind:?} sample {index}: GPU {gpu}, CPU {cpu}");
+                    }
+                    if kind == DisplayKind::Orm {
+                        let roughness = expected.as_chunks::<4>().0.iter().map(|texel| texel[1]);
+                        spreads.push(roughness.clone().max().unwrap() - roughness.min().unwrap());
+                    }
+                }
+                let expected = mask_image(&inputs, owner, SIZE).unwrap();
+                let mut mask = CompositeProgram::try_compile_mask_preview(&project, &pixels, 0, owner, None, None).unwrap();
+                mask.set_tile_images(&images);
+                mask.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+                gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &mask).unwrap();
+                let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.aux_texture(0).unwrap()).unwrap();
+                assert_eq!(actual.len(), expected.len() * 4);
+                for (expected, &[r, ..]) in expected.into_iter().zip(actual.as_chunks::<4>().0) {
+                    assert!(r.abs_diff(expected) <= 2, "{projection:?} {filtering:?} mask: GPU {r} vs CPU {expected}");
+                }
+            }
+            // Bilinear HQ evens the checker out, the full image keeps its texels apart
+            assert!(spreads[0] <= 3 && spreads[1] > 60, "{projection:?}: roughness spreads {spreads:?}");
         }
     }
 }

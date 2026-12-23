@@ -67,7 +67,8 @@ fn decode_image_sample(layer: Operation, rgb: vec3<f32>) -> vec3<f32> {
             return vec3(rgb.r, 1.0 - rgb.g, 0.5 + 0.5 * sqrt(max(1.0 - dot(xy, xy), 0.0)));
         }
         case 0u, 8u: {
-            if (srgb[layer.ids.z + 2u] & 256u) != 0u {
+            // A colour read on linear levels (placed_image_read 2) is linear already
+            if (srgb[layer.ids.z + 2u] & 256u) != 0u && placed_image_read(layer) != 2u {
                 let encoded = clamp(rgb, vec3(0.0), vec3(1.0));
                 return select(pow((encoded + 0.055) / 1.055, vec3(2.4)), encoded / 12.92, encoded <= vec3(0.04045));
             }
@@ -101,7 +102,7 @@ fn image_projection(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f
         for (var plane = 0u; plane < 3u; plane++) {
             if w[plane] > 0.0 {
                 let tap = GraphTap(points[plane], footprint, vec2(0.0), 1u);
-                sampled += w[plane] * graph_image_sample(image, tap, vec2(true));
+                sampled += w[plane] * graph_image_sample(image, tap, vec2(true), placed_image_read(layer));
             }
         }
         return sampled;
@@ -127,7 +128,7 @@ fn image_projection(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f
         case UV_TILE_PROJECTION: { point = fract(uv); }
         default: { point = transformed_uv(layer, uv); }
     }
-    return graph_image_sample(image, GraphTap(point, footprint, vec2(0.0), 1u), vec2(true));
+    return graph_image_sample(image, GraphTap(point, footprint, vec2(0.0), 1u), vec2(true), placed_image_read(layer));
 }
 
 fn placed_image_coord(frame: u32, p: vec2<f32>) -> vec2<f32> {
@@ -137,7 +138,7 @@ fn placed_image_coord(frame: u32, p: vec2<f32>) -> vec2<f32> {
     return vec2(dot(centered, image_x), dot(centered, image_y)) + 0.5;
 }
 
-fn triplanar_sample(image: u32, frame: u32, p: vec3<f32>, n: vec3<f32>, weights: vec3<f32>, axes: GraphSurfaceAxes, prefilter: bool) -> vec4<f32> {
+fn triplanar_sample(image: u32, frame: u32, p: vec3<f32>, n: vec3<f32>, weights: vec3<f32>, axes: GraphSurfaceAxes, prefilter: bool, read: u32) -> vec4<f32> {
     let side = select(vec3(1.0), vec3(-1.0), n < vec3(0.0));
     // The three planes through one material_image_at call (the driver inlines each call site)
     let points = array<vec2<f32>, 3>(vec2(-p.z * side.x, -p.y), vec2(p.x, p.z * side.y), vec2(p.x * side.z, -p.y));
@@ -149,7 +150,7 @@ fn triplanar_sample(image: u32, frame: u32, p: vec3<f32>, n: vec3<f32>, weights:
             if prefilter {
                 tap = graph_plane_tap(frame, plane, side, axes, point);
             }
-            result += weights[plane] * graph_image_sample(image, tap, vec2(true));
+            result += weights[plane] * graph_image_sample(image, tap, vec2(true), read);
         }
     }
     return result;
@@ -234,7 +235,7 @@ fn authored_image_triplanar(layer: Operation, surface: Surface, with_alpha: bool
         axes = graph_triplanar_axes(frame, surface);
     }
     for (var read = 0u; read < select(1u, 2u, matte); read++) {
-        let sampled = triplanar_sample(select(image, layer.procedural.y - 1u, read == 1u), frame, p, n, weights, axes, prefilter);
+        let sampled = triplanar_sample(select(image, layer.procedural.y - 1u, read == 1u), frame, p, n, weights, axes, prefilter, placed_image_read(layer));
         if read == 0u {
             sample = sampled;
             if with_alpha && !is_graph_image(layer.ids.w) { alpha = sampled.a; }
@@ -329,7 +330,7 @@ fn authored_image_placed(layer: Operation, uv: vec2<f32>, repeat: vec2<bool>, fo
     var alpha = 1.0;
     for (var read = 0u; read < select(1u, 2u, matte); read++) {
         let image = select(layer.ids.z, layer.procedural.y - 1u, read == 1u);
-        let read_sample = graph_image_sample(image, GraphTap(uv, footprint, vec2(0.0), 1u), repeat);
+        let read_sample = graph_image_sample(image, GraphTap(uv, footprint, vec2(0.0), 1u), repeat, placed_image_read(layer));
         if read == 0u {
             sampled = read_sample;
             alpha = select(read_sample.a, 1.0, is_graph_image(layer.ids.w));

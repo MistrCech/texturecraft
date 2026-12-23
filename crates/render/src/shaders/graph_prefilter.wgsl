@@ -6,8 +6,21 @@ fn graph_finite(value: f32) -> bool {
 // texturecraft_core::rules::MEASURED_GRAPH_FOOTPRINT: under the measured rules a graph fill reads a sharper mip level
 const MEASURED_GRAPH_FOOTPRINT: f32 = 0.5358867;
 
+// A graph's cooked output read through its mip chain (ext.x 1), or an authored image read Bilinear HQ through a placed
+// projection (ext.x 1, or 2 for an sRGB colour read on its linear levels; gpu_composite.rs placed_image_levels)
 fn graph_prefilters(layer: Operation) -> bool {
-    return layer.ids.y == IMAGE_SOURCE_OPCODE && is_graph_image(layer.ids.w) && layer.ext.x != 0u;
+    return layer.ids.y == IMAGE_SOURCE_OPCODE && layer.ext.x != 0u;
+}
+
+// How graph_image_sample reads `layer`'s image: 0 a graph's output (the measured rules sharpen its footprint), 1 an
+// authored image's stored levels, 2 an authored sRGB colour image's linear levels, its own texels linearized to match
+fn placed_image_read(layer: Operation) -> u32 {
+    return select(layer.ext.x, 0u, is_graph_image(layer.ids.w));
+}
+
+// The planes an atlas image of `encoding` keeps per texel (gpu_tile_pattern RgbaEncoding::planes)
+fn image_plane_count(encoding: u32) -> u32 {
+    return select(encoding, 1u, encoding >= 5u);
 }
 
 fn graph_uv_footprint(layer: Operation) -> f32 {
@@ -115,24 +128,24 @@ fn graph_plane_tap(frame: u32, plane: u32, side: vec3<f32>, axes: GraphSurfaceAx
     return GraphTap(point, footprint, major * max((longer - footprint) / longer, 0.0), u32(probes));
 }
 
-fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>) -> vec4<f32> {
+fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>, read: u32) -> vec4<f32> {
     var table = 0u;
     var detail = 0.0;
     var probes = 1u;
+    let flags = srgb[image + 2u];
     if tap.footprint > 0.0 {
         let side = f32(max(srgb[image], srgb[image + 1u]));
-        let footprint = tap.footprint * side * select(1.0, MEASURED_GRAPH_FOOTPRINT, measured_blend);
-        let flags = srgb[image + 2u];
+        let footprint = tap.footprint * side * select(1.0, MEASURED_GRAPH_FOOTPRINT, measured_blend && read == 0u);
         if footprint > 1.0 && graph_finite(footprint) {
             probes = tap.probes;
             if (flags & 512u) != 0u {
-                // The graph's base image has one gray plane or two planes of 16-bit RGBA
-                let planes = select(2u, 1u, (flags & 255u) == 5u);
-                table = image + 3u + 3u * planes;
+                // The level table follows the base image's planes
+                table = image + 3u + 3u * image_plane_count(flags & 255u);
                 detail = min(log2(footprint), f32(srgb[table]));
             }
         }
     }
+    let linearize = read == 2u && (flags & 256u) != 0u;
 
     let fine = u32(floor(detail));
     let blend = detail - f32(fine);
@@ -149,6 +162,10 @@ fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>) -> vec4<f32
             var descriptor = image;
             if index > 0u { descriptor = srgb[table + index]; }
             samples[level] = material_image_at_with_repeat(descriptor, uv, repeat);
+            if linearize && index == 0u {
+                let encoded = clamp(samples[level].rgb, vec3(0.0), vec3(1.0));
+                samples[level] = vec4(select(pow((encoded + 0.055) / 1.055, vec3(2.4)), encoded / 12.92, encoded <= vec3(0.04045)), samples[level].a);
+            }
         }
         rgba += samples[0] + (samples[1] - samples[0]) * blend;
         count += 1u;

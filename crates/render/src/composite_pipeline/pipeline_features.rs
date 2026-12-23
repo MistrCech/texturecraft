@@ -1,7 +1,6 @@
 use super::super::packages::{self, ShaderFlags};
 use super::super::{
-    ANCHOR_PUBLISH_LAYER, ANCHOR_SOURCE, COLOR_SELECTION_OPCODE, CompositeProgram, FIRST_EXTENDED_PATTERN, FIRST_GENERATOR, GRAPH_IMAGE_COLOR,
-    GRAPH_IMAGE_DATA, TILE_GENERATOR_OPCODE,
+    ANCHOR_PUBLISH_LAYER, ANCHOR_SOURCE, COLOR_SELECTION_OPCODE, CompositeProgram, FIRST_EXTENDED_PATTERN, FIRST_GENERATOR, TILE_GENERATOR_OPCODE,
 };
 use crate::gpu_image_source::{DECAL_PROJECTION, IMAGE_SOURCE_OPCODE, PLACED_UV_PROJECTION};
 
@@ -83,7 +82,8 @@ impl PipelineFeatures {
                 features.authored_images && op.ext[1] == 0 && (kind == IMAGE_SOURCE_OPCODE || op.procedural[3] == DECAL_PROJECTION);
             features.extended_blend_modes |= op.balance[2] > 8.0;
             features.placed_uv |= op.procedural[3] == PLACED_UV_PROJECTION;
-            features.graph_prefilter |= kind == IMAGE_SOURCE_OPCODE && (GRAPH_IMAGE_COLOR..=GRAPH_IMAGE_DATA).contains(&op.ids[3]) && op.ext[0] != 0;
+            // A graph's output read through its mip chain, or an authored image read by footprint through a placed projection
+            features.graph_prefilter |= kind == IMAGE_SOURCE_OPCODE && op.ext[0] != 0;
             features.anchors |= kind == ANCHOR_SOURCE;
             features.color_selection |= kind == COLOR_SELECTION_OPCODE;
             features.p3b_fields |= super::super::p3b::reads_field(op);
@@ -151,12 +151,13 @@ impl PipelineFeatures {
                 self.graph_prefilter,
                 include_str!("../shaders/graph_prefilter.wgsl"),
                 "fn graph_prefilters(layer: Operation) -> bool { return false; }
+                 fn placed_image_read(layer: Operation) -> u32 { return 0u; }
                  fn graph_uv_footprint(layer: Operation) -> f32 { return 0.0; }
                  fn graph_projection_footprint(layer: Operation, surface: Surface) -> f32 { return 0.0; }
                  fn graph_warp_footprint(frame: u32, surface: Surface, image_per_grid: f32) -> f32 { return 0.0; }
                  fn graph_triplanar_axes(frame: u32, surface: Surface) -> GraphSurfaceAxes { return GraphSurfaceAxes(vec3(0.0), vec3(0.0), 0.0); }
                  fn graph_plane_tap(frame: u32, plane: u32, side: vec3<f32>, axes: GraphSurfaceAxes, point: vec2<f32>) -> GraphTap { return GraphTap(point, 0.0, vec2(0.0), 1u); }
-                 fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>) -> vec4<f32> { return material_image_at_with_repeat(image, tap.uv, repeat); }",
+                 fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>, read: u32) -> vec4<f32> { return material_image_at_with_repeat(image, tap.uv, repeat); }",
             ),
             include(
                 self.curved_warp,
