@@ -251,7 +251,7 @@ pub fn atlas_image(set: &TextureSet, tiles: impl Iterator<Item = (u32, CacheImag
     for (udim, tile) in tiles {
         let Some((bx, by)) = grid.block(udim) else { continue };
         let side = set.tile_resolution(udim).clamp(1, block);
-        let tile = crate::import::resized_cache_image(tile, side);
+        let tile = crate::import::resized_cache_image(tile, (side, side));
         let atlas = out.get_or_insert_with(|| CacheImage { bit: tile.bit, image: Rgba::solid(w, h, [0.0; 4]), srgb: tile.srgb, missing_bytes: 0 });
         atlas.missing_bytes += tile.missing_bytes;
         let (x0, y0) = ((bx * block) as usize, (by * block) as usize);

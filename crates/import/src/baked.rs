@@ -79,37 +79,37 @@ pub fn sources(project: &ProjectFile, set_name: &str, refs: &[BitmapRef]) -> Vec
         .collect()
 }
 
-/// One map read and laid out as TextureCraft holds it at `resolution` (resampled bilinearly when the bake has another
+/// One map read and laid out as TextureCraft holds it at `size` (texels across and down; resampled bilinearly when the bake has another
 /// size), the normal map in OpenGL convention. Returns the dense values and how many bytes the stored block was short.
 pub fn read(
     project: &ProjectFile,
     source: &BakedSource,
     kind: BakedMap,
-    resolution: u32,
+    size: (u32, u32),
     syscoord: Option<NormalMapSyscoord>,
 ) -> Result<(Vec<f32>, usize), String> {
     let read = read_image(project, &source.resource).map_err(|e| e.to_string())?;
     let flip_green = kind == BakedMap::Normal && syscoord == Some(NormalMapSyscoord::DirectX);
-    Ok((dense(&read.image, kind, resolution, flip_green), read.missing_bytes))
+    Ok((dense(&read.image, kind, size, flip_green), read.missing_bytes))
 }
 
-/// `image` as `kind.components()` floats per texel at `resolution` square. A bake of another size is resampled
+/// `image` as `kind.components()` floats per texel at `size` texels across and down. A bake of another size is resampled
 /// bilinearly at texel centres, wrapping at the edges: the way the graph runtime samples an image of another size, and
 /// so the way a graph reads a mesh map baked smaller or larger than its set (nearest sampling turned each texel of a
 /// half-size bake into a 2×2 block, and graphs reading it, ambient-occlusion masks among them, steps off along edges).
-pub fn dense(image: &Rgba, kind: BakedMap, resolution: u32, flip_green: bool) -> Vec<f32> {
+pub fn dense(image: &Rgba, kind: BakedMap, size: (u32, u32), flip_green: bool) -> Vec<f32> {
     let comps = kind.components();
-    let r = resolution.max(1) as usize;
-    let same = image.width as usize == r && image.height as usize == r;
+    let (w, h) = (size.0.max(1) as usize, size.1.max(1) as usize);
+    let same = image.width as usize == w && image.height as usize == h;
     let resampled = (!same && image.width > 0 && image.height > 0).then(|| {
         let src = Tex { w: image.width as usize, h: image.height as usize, px: image.px.clone() };
-        Tex::from_fn(r, r, |u, v| src.sample(u, v))
+        Tex::from_fn(w, h, |u, v| src.sample(u, v))
     });
-    let mut out = Vec::with_capacity(r * r * comps);
-    for y in 0..r {
-        for x in 0..r {
+    let mut out = Vec::with_capacity(w * h * comps);
+    for y in 0..h {
+        for x in 0..w {
             let p = match &resampled {
-                Some(t) => t.px.get(y * r + x).copied().unwrap_or([0.0; 4]),
+                Some(t) => t.px.get(y * w + x).copied().unwrap_or([0.0; 4]),
                 None => image.get(x as u32, y as u32),
             };
             let p = p.map(|v| if v.is_finite() { v } else { 0.0 });
@@ -123,9 +123,9 @@ pub fn dense(image: &Rgba, kind: BakedMap, resolution: u32, flip_green: bool) ->
     out
 }
 
-/// Collects a set's maps.
-pub fn maps(resolution: u32, maps: BTreeMap<BakedMap, Texels>) -> BakedMaps {
-    BakedMaps { resolution, maps: maps.into_iter().map(|(k, v)| (k, Arc::new(v))).collect() }
+/// Collects a set's maps, `width` texels across.
+pub fn maps(width: u32, maps: BTreeMap<BakedMap, Texels>) -> BakedMaps {
+    BakedMaps { resolution: width, maps: maps.into_iter().map(|(k, v)| (k, Arc::new(v))).collect() }
 }
 
 #[cfg(test)]
@@ -144,12 +144,12 @@ mod tests {
     #[test]
     fn maps_are_resampled_and_normals_flipped() {
         let img = Rgba { width: 2, height: 1, px: vec![[0.2, 0.3, 1.0, 1.0], [0.8, 0.9, 1.0, 1.0]] };
-        let ao = dense(&img, BakedMap::AmbientOcclusion, 4, false);
+        let ao = dense(&img, BakedMap::AmbientOcclusion, (4, 4), false);
         assert_eq!(ao.len(), 16);
         // texel centres 1/8 and 3/8 of the way across: bilinear between the two texels, wrapping at the left edge
         assert!((ao[0] - 0.35).abs() < 1e-6 && (ao[1] - 0.35).abs() < 1e-6, "{ao:?}");
         assert!((ao[2] - 0.65).abs() < 1e-6 && (ao[3] - 0.65).abs() < 1e-6, "{ao:?}");
-        let n = dense(&img, BakedMap::Normal, 2, true);
+        let n = dense(&img, BakedMap::Normal, (2, 2), true);
         assert!((n[1] - 0.7).abs() < 1e-6, "green flipped: {n:?}");
         let m = maps(2, [(BakedMap::Normal, n.into())].into());
         assert_eq!(m.height(BakedMap::Normal), 2);
@@ -159,7 +159,7 @@ mod tests {
     fn a_bake_of_the_set_size_is_copied() {
         let px: Vec<[f32; 4]> = (0..9).map(|i| [i as f32 / 8.0, 0.0, 0.0, 1.0]).collect();
         let img = Rgba { width: 3, height: 3, px: px.clone() };
-        let ao = dense(&img, BakedMap::AmbientOcclusion, 3, false);
+        let ao = dense(&img, BakedMap::AmbientOcclusion, (3, 3), false);
         assert_eq!(ao, px.iter().map(|p| p[0]).collect::<Vec<_>>());
     }
 
@@ -167,7 +167,7 @@ mod tests {
     fn a_half_size_bake_is_smooth_not_blocky() {
         // a horizontal ramp baked at 8 texels, read by a 16-texel set: nearest sampling repeated every value twice
         let img = Rgba { width: 8, height: 8, px: (0..64).map(|i| [(i % 8) as f32 / 7.0, 0.0, 0.0, 1.0]).collect() };
-        let ao = dense(&img, BakedMap::AmbientOcclusion, 16, false);
+        let ao = dense(&img, BakedMap::AmbientOcclusion, (16, 16), false);
         let row: Vec<f32> = ao[16 * 5..16 * 6].to_vec();
         for x in 1..14 {
             assert!(row[x + 1] > row[x], "strictly rising inside the ramp at {x}: {row:?}");
@@ -179,7 +179,16 @@ mod tests {
     #[test]
     fn a_double_size_bake_averages_texel_pairs() {
         let img = Rgba { width: 4, height: 4, px: (0..16).map(|i| [if i % 2 == 0 { 0.0 } else { 1.0 }, 0.0, 0.0, 1.0]).collect() };
-        let ao = dense(&img, BakedMap::AmbientOcclusion, 2, false);
+        let ao = dense(&img, BakedMap::AmbientOcclusion, (2, 2), false);
         assert!(ao.iter().all(|v| (v - 0.5).abs() < 1e-6), "{ao:?}");
+    }
+
+    #[test]
+    fn a_set_wider_than_tall_reads_a_map_of_its_shape() {
+        let px: Vec<[f32; 4]> = (0..8).map(|i| [i as f32 / 8.0, 0.0, 0.0, 1.0]).collect();
+        let img = Rgba { width: 4, height: 2, px: px.clone() };
+        let ao = dense(&img, BakedMap::AmbientOcclusion, (4, 2), false);
+        assert_eq!(ao, px.iter().map(|p| p[0]).collect::<Vec<_>>());
+        assert_eq!(maps(4, [(BakedMap::AmbientOcclusion, ao.into())].into()).height(BakedMap::AmbientOcclusion), 2);
     }
 }

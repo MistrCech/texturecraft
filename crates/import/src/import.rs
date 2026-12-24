@@ -348,7 +348,7 @@ pub fn import(file: &ProjectFile, file_name: &str, options: &ImportOptions, hook
     for (i, mut ctx) in sets().enumerate() {
         hooks.check()?;
         (hooks.progress)(ctx.span.0, Step::ConvertingSet { set: i + 1, of: count });
-        let StoredChannels { cache, resolution, tiles, composite } = match early.take_if(|(index, _)| *index == i) {
+        let StoredChannels { cache, size, tiles, composite } = match early.take_if(|(index, _)| *index == i) {
             Some((_, stored)) => stored,
             None => read_stored_channels(&ctx, &mut report, preview.is_some())?,
         };
@@ -358,7 +358,7 @@ pub fn import(file: &ProjectFile, file_name: &str, options: &ImportOptions, hook
             publish(i, composite);
         }
         ctx.graphs = library.as_ref();
-        let summary = build_set(&ctx, &mut project, &mut imported, &mut report, cache, resolution, tiles)?;
+        let summary = build_set(&ctx, &mut project, &mut imported, &mut report, cache, size, tiles)?;
         imported.sets.push(summary);
         // the set's cooks out of memory (read back when a composite or the save needs them), so that the sets do not
         // all hold theirs at once; the last set's stay, the project opens with them
@@ -449,10 +449,10 @@ struct StoredChannel<'e> {
     prepared: Option<texturecraft_texel::TileImage>,
 }
 
-/// How a set's texture is laid out: one square of `resolution` texels a side, or a per-tile set's atlas (as the set).
+/// How a set's texture is laid out: one image of texels across and down, or a per-tile set's atlas (as the set).
 #[derive(Clone, Copy)]
 enum Layout<'s> {
-    Square(u32),
+    Single(u32, u32),
     Atlas(&'s TextureSet),
 }
 
@@ -460,16 +460,16 @@ impl Layout<'_> {
     /// Texels across and down.
     fn size(self) -> (u32, u32) {
         match self {
-            Layout::Square(r) => (r, r),
+            Layout::Single(w, h) => (w, h),
             Layout::Atlas(set) => set.size(),
         }
     }
 
-    /// Texels a side of the texture's square, or of an atlas block.
-    fn block(self) -> u32 {
+    /// Texels across and down of the texture, or of an atlas block.
+    fn block(self) -> (u32, u32) {
         match self {
-            Layout::Square(r) => r,
-            Layout::Atlas(set) => set.block_resolution(),
+            Layout::Single(w, h) => (w, h),
+            Layout::Atlas(set) => set.block_size(),
         }
     }
 }
@@ -478,7 +478,7 @@ impl StoredChannel<'_> {
     /// The channel read from the file, laid out as `layout`: at its size, a per-tile set's tiles in their blocks.
     fn read(&self, file: &ProjectFile, layout: Layout) -> Option<CacheImage> {
         match layout {
-            Layout::Square(resolution) => read_cache(file, self.entries.first()?.1).ok().map(|img| resized_cache_image(img, resolution)),
+            Layout::Single(w, h) => read_cache(file, self.entries.first()?.1).ok().map(|img| resized_cache_image(img, (w, h))),
             Layout::Atlas(set) => {
                 let tiles = self.entries.iter().filter_map(|(udim, e)| Some((*udim, read_cache(file, e).ok()?)));
                 uv_tiles::atlas_image(set, tiles)
@@ -494,9 +494,9 @@ struct SetTiles {
     folders: Vec<uv_tiles::FolderMatch>,
 }
 
-pub(crate) fn resized_cache_image(mut image: CacheImage, resolution: u32) -> CacheImage {
-    if (image.image.width, image.image.height) != (resolution, resolution) {
-        image.image = resample(&image.image, resolution);
+pub(crate) fn resized_cache_image(mut image: CacheImage, size: (u32, u32)) -> CacheImage {
+    if (image.image.width, image.image.height) != size {
+        image.image = resample_to(&image.image, size.0, size.1);
     }
     image
 }
@@ -533,7 +533,8 @@ fn distinct_graphs(layers: &[Layer]) -> usize {
 
 struct StoredChannels<'a> {
     cache: Vec<StoredChannel<'a>>,
-    resolution: u32,
+    /// Texels across and down of the set (of a tile, square, of a per-tile set).
+    size: (u32, u32),
     tiles: Option<SetTiles>,
     composite: Option<Composite>,
 }
@@ -548,12 +549,12 @@ fn read_stored_channels<'a>(ctx: &SetContext<'a, '_>, report: &mut ImportReport,
     let mut cache: Vec<StoredChannel> = Vec::new();
     let only = ctx.options.translate_only;
     let prepare_reference = !ctx.options.measure;
-    let mut cached_resolution = None;
+    let mut set_size = None;
     let mut preview = (preview && ctx.project_set.is_none_or(|set| !set.uses_uv_tiles)).then(|| Composite::new(&[], 256));
     // a per-tile set: the resolution the document records (a tile's stored result may have its own) and its atlas
     let per_tile = ctx.project_set.and_then(|set| uv_tiles::set_tiles(set, &uv_tiles::mesh_tiles(ctx.mesh, ctx.source.slot)));
     if let Some((tiles, own)) = per_tile {
-        let resolution = resolve_resolution(record, None, ctx.options, name, report);
+        let (resolution, _) = resolve_size(record, None, true, ctx.options, name, report);
         let cap = ctx.options.max_resolution.unwrap_or(MAX_RESOLUTION).clamp(MIN_RESOLUTION, MAX_RESOLUTION);
         let layout = uv_tiles::layout(ctx.source.slot, resolution, recorded_resolution(record), cap, tiles, own);
         let folders = match ctx.source.cache_set.as_ref().filter(|_| !only) {
@@ -563,7 +564,7 @@ fn read_stored_channels<'a>(ctx: &SetContext<'a, '_>, report: &mut ImportReport,
         if ctx.source.cache_set.is_none() && !only {
             report.add(item("stored result"), Fidelity::Approximated, "no stored result (the original never rendered this set)");
         }
-        return Ok(StoredChannels { cache, resolution, tiles: Some(SetTiles { layout, folders }), composite: None });
+        return Ok(StoredChannels { cache, size: (resolution, resolution), tiles: Some(SetTiles { layout, folders }), composite: None });
     }
     match ctx.source.cache_set.as_ref().filter(|_| !only) {
         None if only => {}
@@ -603,8 +604,8 @@ fn read_stored_channels<'a>(ctx: &SetContext<'a, '_>, report: &mut ImportReport,
                 }
                 let prepared = if prepare_reference {
                     ctx.hooks.check()?;
-                    let resolution = *cached_resolution.get_or_insert_with(|| resolve_resolution(record, Some(size), ctx.options, name, report));
-                    Some(resized_cache_image(img, resolution).image.layer_tiles(channel))
+                    let set_size = *set_size.get_or_insert_with(|| resolve_size(record, Some(size), false, ctx.options, name, report));
+                    Some(resized_cache_image(img, set_size).image.layer_tiles(channel))
                 } else {
                     None
                 };
@@ -612,8 +613,8 @@ fn read_stored_channels<'a>(ctx: &SetContext<'a, '_>, report: &mut ImportReport,
             }
         }
     }
-    let resolution = cached_resolution.unwrap_or_else(|| resolve_resolution(record, cache.first().map(|s| s.size), ctx.options, name, report));
-    Ok(StoredChannels { cache, resolution, tiles: None, composite: preview.filter(|image| !image.channels.is_empty()) })
+    let size = set_size.unwrap_or_else(|| resolve_size(record, cache.first().map(|s| s.size), false, ctx.options, name, report));
+    Ok(StoredChannels { cache, size, tiles: None, composite: preview.filter(|image| !image.channels.is_empty()) })
 }
 
 /// Reads a per-tile set's stored result from its cache `folder`: finds which UV tile each tile folder holds and pushes
@@ -683,14 +684,15 @@ fn build_set(
     out: &mut Imported,
     report: &mut ImportReport,
     cache: Vec<StoredChannel>,
-    resolution: u32,
+    set_size: (u32, u32),
     tiles: Option<SetTiles>,
 ) -> Result<SetSummary, ImportError> {
     let record = &ctx.source.record;
     let name = record.name.clone();
     let item = |what: &str| format!("texture set \"{name}\" / {what}");
     let only = ctx.options.translate_only;
-    let mut set = TextureSet::new(name.clone(), ctx.source.slot, resolution);
+    let mut set = TextureSet::new(name.clone(), ctx.source.slot, set_size.0);
+    set.set_size(set_size.0, set_size.1);
     let layout = match &tiles {
         Some(t) => {
             set.uv_tiles = t.layout.uv_tiles.clone();
@@ -705,7 +707,7 @@ fn build_set(
             report.add(item("UV tiles"), if exact { Fidelity::Exact } else { Fidelity::Approximated }, note);
             Layout::Atlas(&t.layout)
         }
-        None => Layout::Square(resolution),
+        None => Layout::Single(set_size.0, set_size.1),
     };
     // the mesh as the set's texture lays it out: a per-tile set's UVs in its atlas
     let atlas_mesh = match layout {
@@ -714,7 +716,7 @@ fn build_set(
             m.map_material_uvs_with(ctx.source.slot, |c, uv| texturecraft_geom::glam::Vec2::from(l.to_atlas(&grid, c.to_array(), uv.to_array())));
             m
         }),
-        Layout::Square(_) => None,
+        Layout::Single(..) => None,
     };
     let set_mesh = atlas_mesh.as_ref().unwrap_or(ctx.mesh);
     let size = layout.size();
@@ -777,7 +779,7 @@ fn build_set(
             report.add(item(&format!("baked map \"{}\"", b.name)), Fidelity::Approximated, format!("usage {:?} has no counterpart; not imported", b.usage));
             continue;
         };
-        match baked::read(ctx.file, &b, kind, resolution, ctx.syscoord) {
+        match baked::read(ctx.file, &b, kind, set_size, ctx.syscoord) {
             Ok((values, missing)) => {
                 let fidelity = if missing > 0 { Fidelity::Approximated } else { Fidelity::Exact };
                 let note = if missing > 0 { format!("stored data {missing} bytes short (zeros)") } else { String::new() };
@@ -793,7 +795,7 @@ fn build_set(
     // bake settings
     let uid = ctx.project_set.and_then(|s| s.uid);
     let bake = ctx.bake.and_then(|b| b.for_material(uid));
-    let mapped = bake_settings::map(bake, resolution);
+    let mapped = bake_settings::map(bake, set_size);
     set.bake = mapped.settings;
     if !mapped.unmapped.is_empty() {
         report.add(item("bake settings"), Fidelity::Approximated, format!("not taken over: {}", mapped.unmapped.join("; ")));
@@ -818,7 +820,7 @@ fn build_set(
                 replay,
                 graphs: ctx.graphs,
                 geometry: Some(&geometry),
-                resolution,
+                resolution: set_size.0.max(set_size.1),
                 layers_done: Some(&done),
                 text: ctx.hooks.text,
             };
@@ -871,7 +873,7 @@ fn build_set(
         ctx.hooks.check()?;
         let atlas = match layout {
             Layout::Atlas(l) => Some(l),
-            Layout::Square(_) => None,
+            Layout::Single(..) => None,
         };
         let scene = ReplayScene { mesh: set_mesh, material: ctx.source.slot, size, tiles: atlas };
         let (base, strokes) = (replayer.strokes_done(), stack.jobs.iter().map(ReplayJob::strokes).sum::<usize>() as f32);
@@ -1117,7 +1119,7 @@ fn render_brush_sources(
     graphs: &texturecraft_compose::GraphStore,
     baked: &texturecraft_compose::BakedMaps,
     images: &ProjectImages,
-    resolution: u32,
+    size: (u32, u32),
 ) {
     let keys = crate::replay::source::text_keys(&stack.jobs);
     if keys.is_empty() {
@@ -1131,7 +1133,7 @@ fn render_brush_sources(
     }
     let images = images.store();
     // a brush's stamp is square, whatever the set
-    let size = texturecraft_compose::graphs::RenderEnv::size_for((resolution, resolution), true);
+    let size = texturecraft_compose::graphs::RenderEnv::size_for(size, true);
     let env = texturecraft_compose::graphs::RenderEnv { baked, images: &images, size, signed: false };
     crate::replay::source::render(&mut stack.jobs, &store, &env);
 }
@@ -1310,43 +1312,60 @@ fn provides_base(project: &Project, ts: usize, channels: &SetChannels) -> bool {
     })
 }
 
-/// The stored result's size; else the document's; else the fallback; a power of two within TextureCraft's limits and the
-/// options' cap.
-fn resolve_resolution(record: &MaterialRecord, cached: Option<(u32, u32)>, options: &ImportOptions, name: &str, report: &mut ImportReport) -> u32 {
-    let recorded = recorded_resolution(record);
-    let cached = cached.map(|(w, h)| w.max(h));
-    let mut r = cached.or(recorded).unwrap_or(FALLBACK_RESOLUTION);
+/// A set's texels across and down: the stored result's size; else the document's; else the fallback; powers of two within
+/// TextureCraft's limits and the options' cap, which keeps the shape. A `square` set (a per-tile set's tiles) takes the
+/// longer side both ways.
+fn resolve_size(
+    record: &MaterialRecord,
+    cached: Option<(u32, u32)>,
+    square: bool,
+    options: &ImportOptions,
+    name: &str,
+    report: &mut ImportReport,
+) -> (u32, u32) {
+    let recorded = recorded_size(record);
+    let mut size = cached.or(recorded).unwrap_or((FALLBACK_RESOLUTION, FALLBACK_RESOLUTION));
     let mut notes = Vec::new();
     if cached.is_none() && recorded.is_none() {
         notes.push(format!("no resolution stored; {FALLBACK_RESOLUTION} used"));
     }
-    if let [w, h] = record.resolution_log2.unwrap_or([0, 0])
-        && w != h
-    {
-        notes.push(format!("not square ({}x{}); imported square", 1u64 << w.clamp(0, 30), 1u64 << h.clamp(0, 30)));
+    if square && size.0 != size.1 {
+        notes.push(format!("not square ({}x{}); imported square", size.0, size.1));
+        size = (size.0.max(size.1), size.0.max(size.1));
     }
-    if !r.is_power_of_two() {
-        r = r.next_power_of_two();
+    if !(size.0.is_power_of_two() && size.1.is_power_of_two()) {
+        size = (size.0.next_power_of_two(), size.1.next_power_of_two());
         notes.push("not a power of two; rounded up".into());
     }
+    let shown = |(w, h): (u32, u32)| if w == h { w.to_string() } else { format!("{w}x{h}") };
     let cap = options.max_resolution.unwrap_or(MAX_RESOLUTION).clamp(MIN_RESOLUTION, MAX_RESOLUTION);
-    if r > cap {
-        notes.push(format!("{r} reduced to {cap}"));
-        r = cap;
+    let full = size;
+    while size.0.max(size.1) > cap {
+        size = (size.0 / 2, size.1 / 2);
     }
-    let r = r.clamp(MIN_RESOLUTION, MAX_RESOLUTION);
+    let size = (size.0.clamp(MIN_RESOLUTION, MAX_RESOLUTION), size.1.clamp(MIN_RESOLUTION, MAX_RESOLUTION));
+    if full.0.max(full.1) > cap {
+        notes.push(format!("{} reduced to {}", shown(full), shown(size)));
+    } else if size != full {
+        notes.push(format!("{} raised to {}", shown(full), shown(size)));
+    }
     let fidelity = if notes.is_empty() { Fidelity::Exact } else { Fidelity::Approximated };
     report.add(
         format!("texture set \"{name}\""),
         fidelity,
-        format!("resolution {r}{}", if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) }),
+        format!("resolution {}{}", shown(size), if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) }),
     );
-    r
+    size
+}
+
+/// The size the document records for a set, if it is a sane one.
+fn recorded_size(record: &MaterialRecord) -> Option<(u32, u32)> {
+    record.resolution_log2.filter(|r| r.iter().all(|v| (0..=14).contains(v))).map(|[w, h]| (1u32 << w, 1u32 << h))
 }
 
 /// The resolution the document records for a set (the longer side), if it is a sane one.
 pub(crate) fn recorded_resolution(record: &MaterialRecord) -> Option<u32> {
-    record.resolution_log2.filter(|r| r.iter().all(|v| (0..=14).contains(v))).map(|[w, h]| (1u32 << w).max(1u32 << h))
+    recorded_size(record).map(|(w, h)| w.max(h))
 }
 
 /// `image` at `size` square: box-averaged when smaller (coverage-weighted), nearest when larger.
@@ -1386,6 +1405,23 @@ mod tests {
     use super::*;
     use crate::polygon_fill::{FillJob, FillRun};
     use texturecraft_core::LayerId;
+
+    #[test]
+    fn a_set_keeps_its_shape_and_the_cap_keeps_it_too() {
+        let size = |log2, cached, square, cap| {
+            let record = MaterialRecord { resolution_log2: log2, ..MaterialRecord::default() };
+            let options = ImportOptions { max_resolution: cap, ..ImportOptions::default() };
+            resolve_size(&record, cached, square, &options, "s", &mut ImportReport::default())
+        };
+        assert_eq!(size(Some([11, 10]), None, false, None), (2048, 1024));
+        assert_eq!(size(Some([10, 11]), None, false, Some(1024)), (512, 1024));
+        // the stored result's size comes first; a side stays within the limits
+        assert_eq!(size(Some([11, 11]), Some((1024, 512)), false, None), (1024, 512));
+        assert_eq!(size(Some([11, 7]), None, false, Some(512)), (512, MIN_RESOLUTION));
+        // tiles are square
+        assert_eq!(size(Some([11, 10]), None, true, None), (2048, 2048));
+        assert_eq!(size(None, None, false, None), (FALLBACK_RESOLUTION, FALLBACK_RESOLUTION));
+    }
 
     #[test]
     fn a_mask_groups_polygon_fills_go_into_its_replay_job_at_their_place() {

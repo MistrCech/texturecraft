@@ -109,10 +109,11 @@ pub(crate) fn bounded(v: &TweakValue, lo: f32, hi: f32, slot: &mut f32) -> Outco
     }
 }
 
-/// `settings` (the set's, if the file has any) as TextureCraft's, at `resolution` when the file names no output size.
-pub fn map(settings: Option<&MaterialBaking>, resolution: u32) -> MappedBake {
+/// `settings` (the set's, if the file has any) as TextureCraft's, at the set's `size` when the file names no output size.
+pub fn map(settings: Option<&MaterialBaking>, size: (u32, u32)) -> MappedBake {
     let mut bake = BakeSettings::default();
-    bake.common.resolution = BakeResolution::from_pixels(resolution).unwrap_or_default();
+    bake.common.resolution = BakeResolution::from_pixels(size.0).unwrap_or_default();
+    bake.common.resolution_height = BakeResolution::from_pixels(size.1).filter(|h| *h != bake.common.resolution);
     let mut unmapped = Vec::new();
     let Some(p) = settings else {
         unmapped.push("no baking settings in the file; defaults used".to_string());
@@ -225,7 +226,7 @@ mod tests {
 
     #[test]
     fn sizes_padding_bakers_and_rays_map_and_the_rest_is_listed() {
-        let defaults = map(None, 1024);
+        let defaults = map(None, (1024, 1024));
         assert_eq!((defaults.settings.common.resolution, defaults.unmapped.len()), (BakeResolution::R1024, 1));
         let p = baking(
             &[("Common.OutputSize", TweakValue::Int2([12, 11])), ("Common.DilationWidth", TweakValue::Float(8.0))],
@@ -236,7 +237,7 @@ mod tests {
                 params: TweakList { baker: "Bakers.AO".into(), tweaks: vec![("Detail.SecondaryCommon.NbSecondary".into(), TweakValue::Float(64.0))] },
             }],
         );
-        let MappedBake { settings: b, unmapped, .. } = map(Some(&p), 2048);
+        let MappedBake { settings: b, unmapped, .. } = map(Some(&p), (2048, 2048));
         assert_eq!((b.common.resolution, b.common.resolution_height), (BakeResolution::R4096, Some(BakeResolution::R2048)));
         assert_eq!((b.common.dilation, b.common.antialiasing), (8, BakeAntialiasing::Subsampling2x2));
         assert_eq!(b.maps.ao.parameters.rays.rays, 64);
@@ -266,7 +267,7 @@ mod tests {
             ],
             Vec::new(),
         );
-        let MappedBake { settings: b, unmapped, .. } = map(Some(&p), 512);
+        let MappedBake { settings: b, unmapped, .. } = map(Some(&p), (512, 512));
         assert!(unmapped.is_empty(), "{unmapped:?}");
         assert_eq!((b.common.resolution, b.common.resolution_height, b.common.apply_diffusion), (BakeResolution::R1024, None, false));
         let h = &b.high_poly;
@@ -288,7 +289,7 @@ mod tests {
             ],
             Vec::new(),
         );
-        let MappedBake { settings: b, unmapped, .. } = map(Some(&p), 2048);
+        let MappedBake { settings: b, unmapped, .. } = map(Some(&p), (2048, 2048));
         assert_eq!((b.common.resolution, b.common.dilation), (BakeResolution::R2048, range::DILATION));
         assert_eq!((b.cage.max_frontal, b.cage.max_rear), (range::CAGE_DISTANCE.1, 0.01));
         assert_eq!(b.high_poly.low_suffix, "_low");
