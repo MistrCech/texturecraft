@@ -724,7 +724,12 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
     /// A fill reading an anchor: the anchor's stack value for the channel its first binding names (else `channel`).
     /// `Ok(None)` for a dangling reference, which changes nothing.
     fn reference(&self, r: &ReferenceSource, channel: Channel) -> Result<Option<(Source, Status)>, Status> {
-        reference(self.anchors, r, channel)
+        Ok(reference(self.anchors, r, channel)?.map(|(source, mut status)| {
+            if reference_levels(r).is_some() {
+                status.and(&Status::approximated(LEVELS_LEFT_OUT));
+            }
+            (source, status)
+        }))
     }
 }
 
@@ -747,7 +752,16 @@ pub fn is_dangling(r: &ReferenceSource) -> bool {
     r.anchor_uid.is_none_or(|u| u == 0)
 }
 
-/// A reference as an anchor source (shared by content and masks).
+/// What a reference whose levels cannot be laid beside it is noted as.
+pub const LEVELS_LEFT_OUT: &str = "levels on what a reference reads are left out";
+
+/// The levels a reference reads its anchor through, with their status; `None` when they change nothing.
+pub fn reference_levels(r: &ReferenceSource) -> Option<(Levels, Status)> {
+    let (ours, status) = levels(Some(r.levels.as_ref()?));
+    (!status.is_exact() || ours != (Levels { clamp: true, ..Levels::default() })).then_some((ours, status))
+}
+
+/// A reference as an anchor source (shared by content and masks); its levels are the caller's ([`reference_levels`]).
 pub fn reference(anchors: &Anchors, r: &ReferenceSource, channel: Channel) -> Result<Option<(Source, Status)>, Status> {
     if is_dangling(r) {
         return Ok(None);
@@ -764,12 +778,6 @@ pub fn reference(anchors: &Anchors, r: &ReferenceSource, channel: Channel) -> Re
     }
     let read = r.bindings.first().and_then(|(source, _)| crate::channels::channel_for_bit(*source)).unwrap_or(channel);
     let mut status = info.status.clone();
-    if r.levels.as_ref().is_some_and(|l| {
-        let (converted, status) = levels(Some(l));
-        !status.is_exact() || converted != (Levels { clamp: true, ..Levels::default() })
-    }) {
-        status.and(&Status::approximated("levels on what a reference reads are left out"));
-    }
     if bit_of(read) == 0 {
         status.and(&Status::approximated("reference reads a channel TextureCraft has no counterpart for"));
     }

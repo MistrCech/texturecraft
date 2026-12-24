@@ -331,6 +331,39 @@ fn a_read_anchor_keeps_the_channels_its_layer_switches_off_in_a_folder_of_its_ow
 }
 
 #[test]
+fn levels_of_a_mask_reference_become_a_levels_effect_where_the_fill_replaces_the_mask() {
+    const MULTIPLY: u64 = 4;
+    let raised =
+        ProjectLevels { input_minimum: [0.332; 3], input_maximum: [1.0; 3], gamma: [1.0; 3], output_minimum: [0.0; 3], output_maximum: [1.0; 3], clamp: 0 };
+    let neutral = ProjectLevels { input_minimum: [0.0; 3], ..raised.clone() };
+    let read = |levels: &ProjectLevels, blending: Vec<ChannelBlending>| {
+        let mut low = layer(1, "Low", ProjectLayerKind::Fill, vec![fill(2, ROUGH, vec![uniform(ROUGH, [1.0; 3])], vec![])]);
+        let mark = ProjectEffect::Anchor(EffectHeader { uid: Some(42), enabled: true, ..EffectHeader::default() });
+        low.mask = Some(ProjectMask { enabled: true, initial: MaskInitial::Black, effects: vec![fill(3, 0, vec![uniform(0, [0.4; 3])], vec![]), mark] });
+        let mut top = layer(5, "Top", ProjectLayerKind::Fill, vec![fill(6, ROUGH, vec![uniform(ROUGH, [0.5; 3])], vec![])]);
+        let source = ProjectSource::Reference(ReferenceSource { levels: Some(levels.clone()), ..reference(Some(42)) });
+        top.mask = Some(ProjectMask { enabled: true, initial: MaskInitial::Black, effects: vec![fill(7, 0, vec![source], blending)] });
+        build(vec![low, top])
+    };
+    let effects = |stack: &ImportedStack| by_name(stack, "Top").mask.as_ref().unwrap().effects.clone();
+
+    let stack = read(&raised, vec![]);
+    assert!(stack.verdict.all_exact(), "{:?}", stack.verdict);
+    let [anchor, levels] = effects(&stack).try_into().unwrap();
+    assert!(matches!(anchor.kind, EffectKind::Fill { source: Source::Anchor { .. }, .. }));
+    let EffectKind::Levels(l) = levels.kind else { panic!("{levels:?}") };
+    assert_eq!((l.in_low, l.in_high, l.clamp), (0.332, 1.0, true));
+
+    // levels that change nothing add nothing
+    assert_eq!(effects(&read(&neutral, vec![])).len(), 1);
+
+    // over a mask the fill only blends with, levels would reach what is below too: left out, and said so
+    let blended = read(&raised, vec![ChannelBlending { channels: ChannelMask(0), mode: ProjectBlendMode::from_raw(MULTIPLY), opacity: 1.0 }]);
+    assert_eq!(effects(&blended).len(), 1);
+    assert!(!blended.verdict.all_exact());
+}
+
+#[test]
 fn anchors_inside_masks_are_recorded_and_read() {
     let mark = || ProjectEffect::Anchor(EffectHeader { uid: Some(42), enabled: true, ..EffectHeader::default() });
     let read = |uid: u64| fill(uid, 0, vec![ProjectSource::Reference(reference(Some(42)))], vec![]);

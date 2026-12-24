@@ -20,7 +20,7 @@ use texturecraft_import_reader::model::{
     ProjectMask, ProjectSource,
 };
 
-use super::content::{is_dangling, levels, reference, replay_status};
+use super::content::{LEVELS_LEFT_OUT, is_dangling, levels, reference, reference_levels, replay_status};
 use super::{Anchors, Ids, SetInput, effect, projection};
 use crate::blend::ResolvedBlend;
 use crate::graph_uses::{self, GraphUse};
@@ -499,6 +499,17 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
                 Ok(Some((source, status))) => {
                     self.note(counts, &status);
                     self.push(Some(&fill.header), EffectKind::Fill { source, projection, sampling: projection::sampling(fill) }, on);
+                    // The file keeps levels in the reference. A fill that replaces the whole mask below it holds the
+                    // anchor's value alone, so a levels effect right above it does the same.
+                    if let Some((ours, status)) = reference_levels(r) {
+                        let replaces = matches!(blend.mode(), BlendMode::Normal | BlendMode::Replace) && blend.opacity >= 1.0;
+                        if replaces && !projection::shapes_coverage(fill) {
+                            self.note(counts, &status);
+                            self.push(None, EffectKind::Levels(ours), on);
+                        } else {
+                            self.note(counts, &Status::approximated(LEVELS_LEFT_OUT));
+                        }
+                    }
                 }
                 Ok(None) => {}
                 Err(why) => self.placeholder(Some(&fill.header), "reference to an anchor", "what the anchor holds is not computed", on, why),
