@@ -28,6 +28,7 @@ impl Session {
             baked: self.doc.baked.get(&ts).unwrap_or(&empty),
             images: &self.images,
             side: texturecraft_compose::graphs::RenderEnv::side_for(set.block_size()),
+            signed: false,
         };
         source::render(&mut jobs, &self.doc.graphs, &env);
         // the session's mesh has a UV-tiled set's UVs in its atlas

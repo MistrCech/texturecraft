@@ -4,7 +4,7 @@
 //! The import decompiles by default ([`crate::ImportOptions::graphs`]): a placeholder stands for nothing and locks its
 //! layer, a decompiled graph computes. Keeping graphs as placeholders remains an option.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use texturecraft_compose::graphs::CookCache;
@@ -61,7 +61,13 @@ pub struct LibraryGraph {
     pub key: String,
     pub(crate) package_version: Option<String>,
     pub(crate) native: Option<NativeGraph>,
+    /// See [`GraphRef::float_outputs`](texturecraft_core::GraphRef::float_outputs).
+    pub(crate) float_outputs: BTreeSet<String>,
 }
+
+/// The bit of an output's pixel format in a package's description that says its values are floating point (file-format
+/// data: 0 8-bit, 0x10 16-bit, 0x40 and 0x50 floating point, over the bits naming the components).
+const FLOAT_FORMAT: u32 = 0x40;
 
 /// See the module docs.
 #[derive(Debug, Default)]
@@ -218,7 +224,8 @@ impl GraphLibrary {
                 let key = texturecraft_core::text_key(&d.text);
                 let mut names: Vec<String> = member.map(str::to_owned).into_iter().collect();
                 names.extend(package_path.map(str::to_owned));
-                self.insert_graph(&names, version, d, key, native);
+                let float = desc.outputs.iter().filter(|o| o.format.is_some_and(|f| f & FLOAT_FORMAT != 0)).map(|o| o.identifier.clone()).collect();
+                self.insert_graph(&names, version, d, key, native, float);
             }
         }
     }
@@ -226,12 +233,12 @@ impl GraphLibrary {
     /// Adds a graph under `names` (keeping graphs already there), and under `version` when it is not empty.
     pub fn insert_as(&mut self, names: &[String], version: &str, d: Decompiled) {
         let key = texturecraft_core::text_key(&d.text);
-        self.insert_graph(names, version, d, key, None);
+        self.insert_graph(names, version, d, key, None, BTreeSet::new());
     }
 
-    fn insert_graph(&mut self, names: &[String], version: &str, d: Decompiled, key: String, native: Option<NativeGraph>) {
+    fn insert_graph(&mut self, names: &[String], version: &str, d: Decompiled, key: String, native: Option<NativeGraph>, float_outputs: BTreeSet<String>) {
         let graph = self.by_key.entry(key.clone()).or_insert_with(|| Arc::new(d)).clone();
-        let entry = LibraryGraph { graph, key, package_version: (!version.is_empty()).then(|| version.to_owned()), native };
+        let entry = LibraryGraph { graph, key, package_version: (!version.is_empty()).then(|| version.to_owned()), native, float_outputs };
         for name in names {
             if !version.is_empty() {
                 self.by_version.insert((version.to_string(), name.clone()), entry.clone());

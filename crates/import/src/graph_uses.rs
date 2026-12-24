@@ -131,6 +131,7 @@ impl Cook<'_, '_> {
             }
         }
         r.colour_outputs = d.colour_outputs.iter().cloned().collect();
+        r.float_outputs.clone_from(&g.float_outputs);
         for (k, name) in d.images.iter().enumerate() {
             let k = k as u32;
             if let Some(fed) = reads.stack.get(&k) {
@@ -434,7 +435,7 @@ pub fn render_grey(lib: &GraphLibrary, p: &Procedural, side: u32, images: &crate
     let mut bitmaps = ImageStore::default();
     let r = grey_recipe(lib, p, images, &mut store, &mut bitmaps, 0)?;
     let baked = BakedMaps::default();
-    let env = RenderEnv { baked: &baked, images: &bitmaps, side: side as usize };
+    let env = RenderEnv { baked: &baked, images: &bitmaps, side: side as usize, signed: false };
     let render = || {
         let (_, cooked) = store.cook(&r, &env, &[]).ok()?;
         let out = cooked.output(r.output.as_deref())?;

@@ -17,7 +17,7 @@ fn store(texts: &[&str]) -> GraphStore {
 }
 
 fn env<'a>(baked: &'a BakedMaps, images: &'a ImageStore) -> RenderEnv<'a> {
-    RenderEnv { baked, images, side: 8 }
+    RenderEnv { baked, images, side: 8, signed: false }
 }
 
 #[test]

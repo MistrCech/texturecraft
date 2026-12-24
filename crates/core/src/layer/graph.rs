@@ -125,6 +125,11 @@ pub struct GraphRef {
     /// Outputs that hold colour (the others are grey), as the graph declares them.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub colour_outputs: BTreeSet<String>,
+    /// Outputs that hold floating point values, as the graph's package declares them. A filter run on height through
+    /// one reads the height as it is, 0 the flat surface, and gives it so; through any other output height is laid over
+    /// 0..1, 0.5 the flat surface.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub float_outputs: BTreeSet<String>,
     /// Outputs rendered together with the ones read (so that the channels of one fill, each reading its own output,
     /// share one render).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -166,6 +171,7 @@ impl GraphRef {
             alpha_output: None,
             output_alphas: BTreeMap::new(),
             colour_outputs: BTreeSet::new(),
+            float_outputs: BTreeSet::new(),
             keep: BTreeSet::new(),
             seed: 0,
             unfiltered: false,

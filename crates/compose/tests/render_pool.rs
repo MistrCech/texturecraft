@@ -36,7 +36,7 @@ fn renders_finish_while_every_worker_of_the_shared_pool_waits_for_one() {
                 store.add_text(COLOUR);
                 store.add_text(INVERT);
                 all_in.wait();
-                store.cook(&graph, &RenderEnv { baked: &baked, images: &images, side: SIDE }, &[]).is_ok()
+                store.cook(&graph, &RenderEnv { baked: &baked, images: &images, side: SIDE, signed: false }, &[]).is_ok()
             });
             assert!(rendered.into_iter().all(|ok| ok));
         }

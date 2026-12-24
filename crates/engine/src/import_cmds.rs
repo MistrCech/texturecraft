@@ -928,7 +928,7 @@ mod tests {
                     let mut store = texturecraft_compose::GraphStore::with_cancel(hooks.cancel.clone());
                     let key = store.add_text(&text);
                     let (baked, images) = (texturecraft_compose::BakedMaps::default(), texturecraft_compose::ImageStore::default());
-                    let env = texturecraft_compose::graphs::RenderEnv { baked: &baked, images: &images, side: 2048 };
+                    let env = texturecraft_compose::graphs::RenderEnv { baked: &baked, images: &images, side: 2048, signed: false };
                     let _ = started.set(());
                     (hooks.progress)(0.5, Step::CookingGraphs { set: 1, of: 1 });
                     let cooked = store.cook(&texturecraft_core::GraphRef::new(key, "slow"), &env, &[]);

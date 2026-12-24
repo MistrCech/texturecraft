@@ -1131,7 +1131,7 @@ fn render_brush_sources(
     }
     let images = images.store();
     let side = texturecraft_compose::graphs::RenderEnv::side_for((resolution, resolution));
-    let env = texturecraft_compose::graphs::RenderEnv { baked, images: &images, side };
+    let env = texturecraft_compose::graphs::RenderEnv { baked, images: &images, side, signed: false };
     crate::replay::source::render(&mut stack.jobs, &store, &env);
 }
 

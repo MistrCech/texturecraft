@@ -399,8 +399,9 @@ pub fn at_texel(img: &TileImage, x: u32, y: u32, size: (u32, u32)) -> [f32; 4] {
 }
 
 /// A graph's value as channel `kind` holds it. Colour: the graph's display (sRGB) values made linear, unless the output
-/// is declared linear. Data (user channels): as the graph gives it. Height: the graph's 0..1 over the signed −1..1, 0.5 the flat surface. Normal: green flipped (a
-/// graph's normals point green down) and blue rebuilt from red and green as a unit normal's.
+/// is declared linear. Data (user channels): as the graph gives it. Height: the graph's 0..1 over the signed −1..1,
+/// 0.5 the flat surface (a filter giving floating point values has them laid so by its cook, [`RenderEnv::signed`]).
+/// Normal: green flipped (a graph's normals point green down) and blue rebuilt from red and green as a unit normal's.
 pub fn graph_to_channel(kind: ChannelKind, v: [f32; 4], linear: bool) -> [f32; 3] {
     match kind {
         ChannelKind::Color if linear => [v[0], v[1], v[2]],
@@ -434,6 +435,10 @@ pub struct RenderEnv<'a> {
     pub images: &'a ImageStore,
     /// The side the graph is rendered at.
     pub side: usize,
+    /// The graph filters a signed channel (height) through one of its [`GraphRef::float_outputs`]: what it reads of the
+    /// stack and what it gives are laid over 0..1 (as a cook keeps them) only outside the graph, which sees the signed
+    /// values.
+    pub signed: bool,
 }
 
 impl RenderEnv<'_> {
@@ -446,6 +451,11 @@ impl RenderEnv<'_> {
 /// The slot of a cook's `given` holding the texture set's UV mask ([`GraphInput::UvMask`]): every input reading it gets
 /// it, the graphs nested in the cooked one too (no input of a graph has this index). Without it, they read black.
 pub const UV_MASK_GIVEN: u32 = u32::MAX;
+
+/// `map` on the values of `t`, its alpha left as it is.
+fn per_value(t: &mut Tex, map: impl Fn(f32) -> f32) {
+    t.px.iter_mut().flat_map(|p| p.iter_mut().take(3)).for_each(|v| *v = map(*v));
+}
 
 /// `t` at `side` × `side` (nearest texel).
 fn at_side(t: &Tex, side: usize) -> Tex {
@@ -1002,6 +1012,12 @@ impl GraphStore {
         if !self.digest(&mut h, g, env, 0) {
             return None;
         }
+        if env.signed {
+            h.str("signed").u64(g.float_outputs.len() as u64);
+            g.float_outputs.iter().for_each(|o| {
+                h.str(o);
+            });
+        }
         for (k, t) in given {
             h.u64(u64::from(*k)).u64(t.w as u64).u64(t.h as u64);
             for p in &t.px {
@@ -1231,7 +1247,7 @@ impl GraphStore {
         if reads_default && let Some(first) = have.first().map(String::as_str).filter(|first| !names.contains(first)) {
             names.insert(0, first);
         }
-        let output_keys = if given.is_empty() { self.output_keys(g, env, &plan, &names, accelerator.as_deref()) } else { Vec::new() };
+        let output_keys = if given.is_empty() && !env.signed { self.output_keys(g, env, &plan, &names, accelerator.as_deref()) } else { Vec::new() };
         let reused = lock(&self.read_cache().outputs).find(&output_keys);
         if let Some(emit) = &trace
             && !reused.is_empty()
@@ -1273,7 +1289,7 @@ impl GraphStore {
                 }
                 GraphInput::Nested(inner) if depth < MAX_GRAPH_NESTING && !inner.reads_stack() => {
                     let mask: Vec<(u32, Tex)> = uv_mask.filter(|_| inner.reads_uv_mask()).map(|t| (UV_MASK_GIVEN, t.clone())).into_iter().collect();
-                    let (_, cooked) = self.cook_at(inner, env, &mask, depth + 1)?;
+                    let (_, cooked) = self.cook_at(inner, &RenderEnv { signed: false, ..*env }, &mask, depth + 1)?;
                     let out = cooked.output(inner.output.as_deref()).ok_or_else(|| format!("graph {} has no output {:?}", inner.name, inner.output))?;
                     put(*k, sampled_tex(side, pool.as_deref(), |u, v| sample(out, u, v)));
                 }
@@ -1282,7 +1298,11 @@ impl GraphStore {
             }
         }
         for (k, t) in given.iter().filter(|(k, _)| *k != UV_MASK_GIVEN && needed(k)) {
-            put(*k, t.clone());
+            let mut t = t.clone();
+            if env.signed && matches!(g.inputs.get(k), Some(GraphInput::Stack { channel }) if channel.is_none_or(|c| c.kind() == ChannelKind::Signed)) {
+                per_value(&mut t, |v| 2.0 * v - 1.0);
+            }
+            put(*k, t);
         }
         // the render's nodes as they finish, for the store's progress (nothing computed depends on it)
         let done = Arc::new(AtomicUsize::new(0));
@@ -1303,7 +1323,10 @@ impl GraphStore {
             accelerator,
             ..EvalContext::default()
         };
-        let outs = evaluate(&graph, &ec, side, images, given, &names)?;
+        let mut outs = evaluate(&graph, &ec, side, images, given, &names)?;
+        if env.signed {
+            outs.iter_mut().filter(|(name, _)| g.float_outputs.contains(*name)).for_each(|(_, t)| per_value(t, |v| (v + 1.0) * 0.5));
+        }
         let mut tiles = reused;
         tiles.extend(outs.into_iter().map(|(name, tex)| (name, quantize(&tex))));
         Ok((Cooked::new(tiles, linear), output_keys))

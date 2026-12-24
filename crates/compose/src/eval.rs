@@ -297,7 +297,7 @@ impl Inputs<'_> {
 
     /// What graphs of this set are rendered with.
     fn render_env(&self) -> RenderEnv<'_> {
-        RenderEnv { baked: self.baked, images: self.images, side: RenderEnv::side_for((self.gbuf.width, self.gbuf.height)) }
+        RenderEnv { baked: self.baked, images: self.images, side: RenderEnv::side_for((self.gbuf.width, self.gbuf.height)), signed: false }
     }
 
     /// The cook graph `g` shows for layer or effect `id` (read for `channel`) through `projection`; None for a graph
@@ -3081,7 +3081,11 @@ fn graph_region(
         for image in &mut recorded {
             *image = padded(image, 1, &padding);
         }
-        let env = inp.render_env();
+        let mut env = inp.render_env();
+        // height through an output holding floating point values is read and given as it is (measured: a filter
+        // multiplying the height by 1.296 leaves the flat surface where it was)
+        env.signed =
+            own.is_some_and(|c| c.kind() == ChannelKind::Signed && graph.output_for(c).flatten().is_some_and(|output| graph.float_outputs.contains(output)));
         let side = env.side;
         let working = inp.graphs.working_inputs(&graph.key);
         let n = (w * h) as usize;
@@ -8205,6 +8209,36 @@ mod tests {
         assert!(close(out.value(Channel::Roughness, 5, 5), [0.3; 3]));
         assert!(graphs.use_cook_key(&GraphUse { set: 0, id: effect, channel: Some(Channel::BaseColor) }).is_some());
         assert!(graphs.use_cook_key(&GraphUse { set: 0, id: effect, channel: Some(Channel::Roughness) }).is_none());
+    }
+
+    #[test]
+    fn a_height_filter_reads_signed_height_through_a_floating_point_output() {
+        // doubles what it reads
+        let text = "format 3\nsize 64\nsubgraph fn1\nmeta kind \"function\"\nmeta float32 \"1\"\nnode 2 f_pos\nnode 3 f_sample_gray a=@2 slot=\"in\" filter=0\n\
+                    node 4 f_float v=2\nnode 5 f_mul a=@3 b=@4\nnode 1 f_out in=@5\nend\n\
+                    node 1 input idx=0 gray=1\nnode 2 pixel_processor fn=\"fn1\" in=@1\noutput result 2\n";
+        let laid = |float: bool, height: f32| {
+            let mut graphs = GraphStore::default();
+            let mut filter = GraphRef::new(graphs.add_text(text), "Double");
+            filter.inputs.insert(0, GraphInput::Stack { channel: None });
+            filter.outputs.insert(Channel::Height, "result".into());
+            if float {
+                filter.float_outputs.insert("result".into());
+            }
+            let mut f = fixture();
+            let id = fill_layer(&mut f.project, [0.25; 3], 0.3);
+            let layer = f.project.layer_mut(id).unwrap();
+            layer.channels.insert(Channel::Height, ChannelBlend { mode: BlendMode::Normal, opacity: 1.0 });
+            if let LayerKind::Fill(fill) = &mut layer.kind {
+                fill.sources.insert(Channel::Height, Source::Uniform([height; 3]));
+            }
+            content_fx(&mut f, id, EffectKind::Graph { graph: filter, projection: Projection::default() });
+            run_with(&f, &graphs).value(Channel::Height, 5, 5)[0]
+        };
+        for height in [0.0, 0.25, -0.25] {
+            assert!((laid(true, height) - 2.0 * height).abs() < 1e-3, "{height}: {}", laid(true, height));
+        }
+        assert!((laid(false, -0.25) - 0.5).abs() < 1e-3, "laid over 0..1: 0.375 doubled is 0.75, {}", laid(false, -0.25));
     }
 
     #[test]

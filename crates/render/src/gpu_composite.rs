@@ -95,7 +95,13 @@ pub struct CompositeGraphs<'a> {
 
 impl<'a> CompositeGraphs<'a> {
     pub fn new(store: &'a GraphStore, baked: &'a BakedMaps, images: &'a ImageStore, size: (u32, u32)) -> Self {
-        Self { store, env: RenderEnv { baked, images, side: RenderEnv::side_for(size) }, prepared_stack: true, disk_reads: true, saved_snapshot: false }
+        Self {
+            store,
+            env: RenderEnv { baked, images, side: RenderEnv::side_for(size), signed: false },
+            prepared_stack: true,
+            disk_reads: true,
+            saved_snapshot: false,
+        }
     }
 
     /// Let the viewport defer disk reads to its graph preparation worker.
