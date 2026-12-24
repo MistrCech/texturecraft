@@ -499,7 +499,10 @@ fn surface_shared(grid: &WarpGrid) -> Result<Arc<WarpSurface>, String> {
     }
     let surface = Arc::new(WarpSurface::new(grid)?);
     if let Ok(mut cache) = CACHE.lock() {
-        cache.retain(|(k, _)| *k != key);
+        // Another thread can have built the same grid meanwhile: the first one in stays the shared one
+        if let Some((_, first)) = cache.iter().find(|(k, _)| *k == key) {
+            return Ok(Arc::clone(first));
+        }
         cache.insert(0, (key, Arc::clone(&surface)));
         cache.truncate(CACHED);
     }
