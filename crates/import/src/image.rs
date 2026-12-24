@@ -11,8 +11,14 @@ use texturecraft_core::{Channel, ChannelKind};
 use texturecraft_import_reader::decode::pixels::{Alpha, RowOrder, SourceFormat};
 use texturecraft_texel::{TILE, TILE_AREA, TileImage, srgb_to_linear, to_u16, to_u16_signed};
 
-/// Largest image side read from a file: the reference app's maximum (8K); anything larger is refused as hostile.
+/// Largest side of a texture set's image read from a file: the reference app's maximum (8K); anything larger is refused
+/// as hostile.
 pub const MAX_SIDE: u32 = 8192;
+/// Largest side of an image resource: what TextureCraft itself opens. The reference app carries bitmaps over 8K (a
+/// public project paints through a stencil of 8148 × 9280).
+const MAX_RESOURCE_SIDE: u32 = 16_384;
+/// Texels of the largest image held whole: a resource with more is read at half its size.
+const MAX_TEXELS: u64 = MAX_SIDE as u64 * MAX_SIDE as u64;
 
 /// A float image: rows top first, `width × height` texels.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +67,33 @@ impl Rgba {
             }
         });
         Ok(Rgba { width, height, px })
+    }
+
+    /// [`Rgba::decode`] for an image resource, rows top first: one with more texels than the largest texture set comes
+    /// out at half its size, each texel the mean of the four it covers (colours weighted by their coverage).
+    pub fn decode_resource(format: SourceFormat, width: u32, height: u32, raw: &[u8]) -> Result<Rgba, ImageError> {
+        if width.max(height) <= MAX_SIDE {
+            return Rgba::decode(format, RowOrder::TopFirst, width, height, raw);
+        }
+        if width == 0 || height == 0 || width.max(height) > MAX_RESOURCE_SIDE {
+            return Err(ImageError(format!("image is {width}x{height}")));
+        }
+        let (w, h) = (width as usize, height as usize);
+        let step = if u64::from(width) * u64::from(height) > MAX_TEXELS { 2 } else { 1 };
+        let (out_w, out_h) = (w.div_ceil(step), h.div_ceil(step));
+        let texel = |x: usize, y: usize| straight(format.decode_at(raw, y * w + x), format.alpha());
+        let mut px = vec![[0.0f32; 4]; out_w * out_h];
+        px.par_chunks_mut(out_w).enumerate().for_each(|(y, row)| {
+            for (x, p) in row.iter_mut().enumerate() {
+                let (x, y) = (x * step, y * step);
+                *p = if step == 1 {
+                    texel(x, y)
+                } else {
+                    mean([(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)].map(|(x, y)| texel(x.min(w - 1), y.min(h - 1))))
+                };
+            }
+        });
+        Ok(Rgba { width: out_w as u32, height: out_h as u32, px })
     }
 
     /// True if no texel has coverage below 1.
@@ -169,6 +202,14 @@ fn cover(a: f32) -> f32 {
     if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 }
 }
 
+/// The mean of four straight texels: colours weighted by coverage, evenly where none has any.
+fn mean(texels: [[f32; 4]; 4]) -> [f32; 4] {
+    let coverage: f32 = texels.iter().map(|t| cover(t[3])).sum();
+    let share = |t: &[f32; 4]| if coverage > 0.0 { cover(t[3]) / coverage } else { 0.25 };
+    let colour = |k: usize| texels.iter().map(|t| t.get(k).copied().unwrap_or(0.0) * share(t)).sum::<f32>();
+    [colour(0), colour(1), colour(2), coverage / 4.0]
+}
+
 /// Straight values of a stored pixel; sRGB cache entries come out linear. Uncovered pixels are all zero.
 fn straight(p: [f32; 4], alpha: Alpha) -> [f32; 4] {
     let a = p[3];
@@ -187,6 +228,27 @@ fn straight(p: [f32; 4], alpha: Alpha) -> [f32; 4] {
 mod tests {
     use super::*;
     use texturecraft_texel::{from_u16, from_u16_signed, linear_to_srgb};
+
+    #[test]
+    fn a_resource_over_8k_is_read_at_half_its_size_only_when_it_has_too_many_texels() {
+        // A stripe of one column in two, wider than a texture set but with few texels: whole
+        let (width, height) = (MAX_SIDE + 2, 3);
+        let stripes = |w: u32, h: u32| -> Vec<u8> { (0..h).flat_map(|_| (0..w).map(|x| if x % 2 == 0 { 255 } else { 0 })).collect() };
+        let whole = Rgba::decode_resource(SourceFormat::Lum8, width, height, &stripes(width, height)).unwrap();
+        assert_eq!((whole.width, whole.height), (width, height));
+        assert_eq!((whole.get(width - 2, 2)[0], whole.get(width - 1, 2)[0]), (1.0, 0.0));
+        // More texels than 8K × 8K: half as wide and high (an odd last row counts for itself), the stripes evened out
+        let (width, height) = (MAX_SIDE + 2, MAX_SIDE - 1);
+        let half = Rgba::decode_resource(SourceFormat::Lum8, width, height, &stripes(width, height)).unwrap();
+        assert_eq!((half.width, half.height), (width / 2, MAX_SIDE / 2));
+        for (x, y) in [(0, 0), (width / 2 - 1, 7), (100, MAX_SIDE / 2 - 1)] {
+            assert!((half.get(x, y)[0] - 0.5).abs() < 1e-6 && half.get(x, y)[3] == 1.0, "{x} {y}: {:?}", half.get(x, y));
+        }
+        assert!(Rgba::decode_resource(SourceFormat::Lum8, MAX_RESOURCE_SIDE + 1, 1, &[]).is_err());
+        assert!(Rgba::decode_resource(SourceFormat::Lum8, MAX_RESOURCE_SIDE, 0, &[]).is_err());
+        // Colour counts where it covers
+        assert_eq!(mean([[1.0, 0.0, 0.5, 1.0], [0.0; 4], [0.0; 4], [0.0, 1.0, 0.5, 1.0]]), [0.5, 0.5, 0.5, 0.5]);
+    }
 
     #[test]
     fn cache_pixels_are_made_straight_and_flipped() {

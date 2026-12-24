@@ -130,7 +130,7 @@ pub fn read_image(project: &ProjectFile, id: &str) -> Result<ResourceImage, Part
     let format = SourceFormat::from_image(&res.format).ok_or_else(|| PartError::UnknownFormat(res.format.name().to_string()))?;
     let pixels = res.decompress_padded()?;
     let float = matches!(format, SourceFormat::Rgba16F | SourceFormat::Rgba32F);
-    Ok(ResourceImage { image: Rgba::decode(format, RowOrder::TopFirst, res.width, res.height, &pixels.bytes)?, float, missing_bytes: pixels.missing })
+    Ok(ResourceImage { image: Rgba::decode_resource(format, res.width, res.height, &pixels.bytes)?, float, missing_bytes: pixels.missing })
 }
 
 /// Reads and decodes one texture-cache entry (stored bottom row first, as textures are).
