@@ -47,7 +47,7 @@ pub fn camera(c: &ProjectCamera, name: &str, center: Vec3) -> Option<Camera> {
     let pitch = back.y.clamp(-1.0, 1.0).asin();
     let yaw = back.x.atan2(back.z);
     let (fov, ortho) = match c.projection {
-        CameraProjection::Orthographic => (c.orthographic_height, true),
+        CameraProjection::Orthographic => ((0.5 * c.orthographic_height / distance).atan().to_degrees() * 2.0, true),
         _ => ((2.0 * (0.5 * c.film_size[1] / c.focal_length).atan()).to_degrees(), false),
     };
     (fov.is_finite() && fov > 0.0).then(|| Camera {
@@ -93,6 +93,15 @@ mod tests {
         let q = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
         let side = camera(&project_camera([2.0, 0.0, 0.0], q.to_array()), "Side", Vec3::ZERO).unwrap();
         assert!((side.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "{side:?}");
+    }
+
+    #[test]
+    fn orthographic_view_height_survives_the_orbit_projection() {
+        let mut source = project_camera([0.0, 0.0, 3.0], [0.0, 0.0, 0.0, 1.0]);
+        source.projection = CameraProjection::Orthographic;
+        let view = camera(&source, "Front", Vec3::ZERO).unwrap();
+        assert!(view.ortho);
+        assert!((2.0 * view.distance * (view.fov.to_radians() * 0.5).tan() - source.orthographic_height).abs() < 1e-5);
     }
 
     #[test]

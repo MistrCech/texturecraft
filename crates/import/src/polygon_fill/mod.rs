@@ -208,6 +208,9 @@ mod tests {
         let mut f = fill(Vec::new());
         f.unread = 2;
         assert!(!runs(Some(&g), &f).status.is_computable());
+        let mut empty = click([0.5, 0.5], 1.0, HitGranularity::Triangle);
+        empty.shape = HitShape::Rect([0.5, 0.1], [0.5, 0.9]);
+        assert!(runs(Some(&g), &fill(vec![empty])).picks_nothing());
         // a click beside the mesh picks nothing and writes nothing
         let r = runs(Some(&g), &fill(vec![click([2.0, 2.0], 1.0, HitGranularity::Mesh)]));
         assert!(r.picks_nothing());

@@ -49,8 +49,10 @@ impl BakeTask {
         let mut ray_routes = Vec::new();
 
         let mut passes = BakePasses::new(self.request());
-        let previous = self.previous_floats();
-        let outputs = passes.maps_in(progress, &self.excluded_tiles, self.region(&previous), self.tracer.as_deref()).map_err(bake_error)?;
+        // Borrow float maps and expand compact maps only for the current pass.
+        let previous = |map| self.previous_maps.maps.get(&map).map(|data| data.to_f32());
+        let region = self.region.map(|texels| RegionBake { texels, previous: &previous });
+        let outputs = passes.maps_in(progress, &self.excluded_tiles, region, self.tracer.as_deref()).map_err(bake_error)?;
         for (index, (map, output)) in outputs.enumerate() {
             let mut output = output.map_err(bake_error)?;
             if output.tracer != "CPU" && !ray_routes.contains(&output.tracer) {
@@ -112,24 +114,13 @@ impl BakeTask {
     }
 
     pub fn run(&self, progress: &Progress) -> Result<BakeOutput> {
-        let previous = self.previous_floats();
-        let mut output = bake_tiles_in(&self.request(), progress, &self.excluded_tiles, self.region(&previous), self.tracer.as_deref()).map_err(bake_error)?;
+        // Borrow float maps and expand compact maps only for the current pass.
+        let previous = |map| self.previous_maps.maps.get(&map).map(|data| data.to_f32());
+        let region = self.region.map(|texels| RegionBake { texels, previous: &previous });
+        let mut output = bake_tiles_in(&self.request(), progress, &self.excluded_tiles, region, self.tracer.as_deref()).map_err(bake_error)?;
         super::preserve_tiles::restore(&mut output, &self.previous_maps, &self.excluded_tiles, self.tiles)?;
         super::preserve_tiles::restore_unchecked(&mut output, &self.previous_maps, &self.excluded_tiles, &[])?;
         Ok(output)
-    }
-
-    /// The texels to sample, with the stored maps to take the rest from; `None` samples every texel
-    fn region<'a>(&self, previous: &'a std::collections::BTreeMap<BakedMap, Arc<Vec<f32>>>) -> Option<RegionBake<'a>> {
-        self.region.map(|texels| RegionBake { texels, previous })
-    }
-
-    /// [`Self::previous_maps`] as the float maps a region bake keeps its other texels from (none without a region)
-    fn previous_floats(&self) -> std::collections::BTreeMap<BakedMap, Arc<Vec<f32>>> {
-        if self.region.is_none() {
-            return std::collections::BTreeMap::new();
-        }
-        self.previous_maps.maps.iter().map(|(map, texels)| (*map, Arc::new(texels.to_f32().into_owned()))).collect()
     }
 
     fn request(&self) -> BakeRequest<'_> {

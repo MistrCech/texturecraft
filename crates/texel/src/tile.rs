@@ -30,7 +30,7 @@ pub struct TileImage {
     comps: usize,
     tiles_x: u32,
     tiles_y: u32,
-    tiles: Arc<OnceLock<TileSlots>>,
+    tiles: Arc<OnceLock<Option<TileSlots>>>,
     /// Where the tiles can be read again, and how many are allocated; dropped at the first change.
     source: Option<(TileSource, usize)>,
 }
@@ -49,7 +49,7 @@ impl std::fmt::Debug for TileImage {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("comps", &self.comps)
-            .field("loaded", &self.tiles.get().is_some())
+            .field("loaded", &self.is_loaded())
             .field("allocated", &self.allocated_count())
             .finish()
     }
@@ -68,7 +68,7 @@ impl TileImage {
         let (width, height) = (width.max(1), height.max(1));
         let tiles_x = width.div_ceil(TILE);
         let tiles_y = height.div_ceil(TILE);
-        let tiles = Arc::new(OnceLock::from(vec![None; (tiles_x * tiles_y) as usize]));
+        let tiles = Arc::new(OnceLock::from(Some(vec![None; (tiles_x * tiles_y) as usize])));
         TileImage { width, height, comps: comps.clamp(1, 4), tiles_x, tiles_y, tiles, source: None }
     }
 
@@ -87,30 +87,38 @@ impl TileImage {
         }
     }
 
-    /// The tiles read now from the source, checked.
-    fn read(&self) -> TileSlots {
+    /// Never publish an incomplete table as a successful read.
+    fn read(&self) -> Option<TileSlots> {
+        let (source, allocated) = self.source.as_ref()?;
+        let tiles = source()?;
         let n = (self.tiles_x * self.tiles_y) as usize;
         let len = TILE_AREA * self.comps;
-        match self.source.as_ref().and_then(|(source, _)| source()) {
-            Some(tiles) if tiles.len() == n => tiles.into_iter().map(|t| t.filter(|d| d.len() == len)).collect(),
-            _ => vec![None; n],
+        if tiles.len() != n || tiles.iter().flatten().count() != *allocated || tiles.iter().flatten().any(|tile| tile.len() != len) {
+            return None;
         }
+        Some(tiles)
     }
 
-    fn slots(&self) -> &TileSlots {
-        self.tiles.get_or_init(|| self.read())
+    fn resident(&self) -> Option<&TileSlots> {
+        self.tiles.get()?.as_ref()
+    }
+
+    fn slots(&self) -> &[Option<TileData>] {
+        // A failed attempt leaves the source intact, but sampling must not reopen it per pixel.
+        self.tiles.get_or_init(|| self.read()).as_deref().unwrap_or_default()
     }
 
     /// The tiles to change: read first if they are not, and from then on not read again.
     fn slots_mut(&mut self) -> Option<&mut TileSlots> {
         self.slots();
+        self.resident()?;
         self.source = None;
-        Arc::make_mut(&mut self.tiles).get_mut()
+        Arc::make_mut(&mut self.tiles).get_mut()?.as_mut()
     }
 
     /// Whether the tiles are held (always, but for a lazy image not read yet or let go).
     pub fn is_loaded(&self) -> bool {
-        self.tiles.get().is_some()
+        self.resident().is_some()
     }
 
     /// Lets go of the tiles of an image read from a file and unchanged since; they are read again when next needed.
@@ -125,14 +133,14 @@ impl TileImage {
     }
 
     /// Borrow the resident image, or read it for one operation without filling the shared cache.
-    pub fn temporarily_loaded(&self) -> std::borrow::Cow<'_, Self> {
+    pub fn temporarily_loaded(&self) -> Option<std::borrow::Cow<'_, Self>> {
         if self.is_loaded() {
-            std::borrow::Cow::Borrowed(self)
+            Some(std::borrow::Cow::Borrowed(self))
         } else {
             let mut image = self.clone();
-            image.tiles = Arc::new(OnceLock::from(self.read()));
+            image.tiles = Arc::new(OnceLock::from(Some(self.read()?)));
             image.source = None;
-            std::borrow::Cow::Owned(image)
+            Some(std::borrow::Cow::Owned(image))
         }
     }
 
@@ -140,10 +148,10 @@ impl TileImage {
     /// not held is read for the call and let go after (what saving does).
     pub fn for_each_tile<E>(&self, mut f: impl FnMut(u32, u32, &[u16]) -> Result<(), E>) -> Result<(), E> {
         let read;
-        let tiles = match self.tiles.get() {
+        let tiles = match self.resident() {
             Some(t) => t,
             None => {
-                read = self.read();
+                read = self.read().unwrap_or_default();
                 &read
             }
         };
@@ -249,7 +257,7 @@ impl TileImage {
 
     /// Allocated tiles (of a lazy image not held, as its file says, without reading it).
     pub fn allocated_count(&self) -> usize {
-        match (self.tiles.get(), &self.source) {
+        match (self.resident(), &self.source) {
             (Some(tiles), _) => tiles.iter().filter(|t| t.is_some()).count(),
             (None, Some((_, allocated))) => *allocated,
             (None, None) => 0,
@@ -291,7 +299,7 @@ impl TileImage {
 
     /// Bytes held by allocated tiles (memory estimate for the status bar; 0 for a lazy image not held).
     pub fn bytes(&self) -> usize {
-        if self.tiles.get().is_none() {
+        if !self.is_loaded() {
             return 0;
         }
         self.allocated_count() * TILE_AREA * self.comps * 2
@@ -823,10 +831,31 @@ mod lazy_tests {
     }
 
     #[test]
-    fn a_lazy_image_whose_source_fails_reads_empty() {
-        let img = TileImage::lazy(100, 100, 4, 3, Arc::new(|| None));
+    fn a_lazy_image_whose_source_fails_keeps_its_declared_count() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = Arc::new(AtomicUsize::new(0));
+        let attempts = reads.clone();
+        let mut img = TileImage::lazy(
+            100,
+            100,
+            4,
+            3,
+            Arc::new(move || {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                None
+            }),
+        );
         assert_eq!(img.allocated_count(), 3);
-        assert_eq!(img.get(1, 1), [0; 4]);
-        assert_eq!(img.allocated_count(), 0);
+        for _ in 0..1024 {
+            assert_eq!(img.get(1, 1), [0; 4]);
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(img.allocated_count(), 3);
+        assert!(!img.is_loaded());
+        assert!(img.temporarily_loaded().is_none());
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert_eq!(img.release(), 0);
+        assert!(img.tile(0, 0).is_none());
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
     }
 }

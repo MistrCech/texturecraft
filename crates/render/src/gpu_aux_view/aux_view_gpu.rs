@@ -89,13 +89,14 @@ impl AuxViewGpu {
                 let count = *width as usize * height as usize * components;
                 let values = self.values(device, queue, SourceOwner::Map(Arc::downgrade(data)), count, |size, write| {
                     let mut remaining = count;
-                    let _: Result<(), std::convert::Infallible> = data.try_for_chunks(size, |values| {
+                    data.try_for_chunks::<std::io::Error>(size, |values| {
                         let n = remaining.min(values.len());
                         remaining -= n;
                         write(&values[..n]);
                         Ok(())
-                    });
-                });
+                    })
+                    .ok()
+                })?;
                 (MESH_MAP, *components as u32, (*width, height), values)
             }
             AuxSource::Image(image) | AuxSource::IdMask(image) => {
@@ -104,7 +105,8 @@ impl AuxViewGpu {
                 let texels: &[f32] = bytemuck::cast_slice(texels);
                 let values = self.values(device, queue, SourceOwner::Image(Arc::downgrade(image)), texels.len(), |size, write| {
                     texels.chunks(size).for_each(write);
-                });
+                    Some(())
+                })?;
                 (mode, 4, (image.width, image.height), values)
             }
         };
@@ -156,10 +158,10 @@ impl AuxViewGpu {
         queue: &wgpu::Queue,
         owner: SourceOwner,
         count: usize,
-        upload: impl FnOnce(usize, &mut dyn FnMut(&[f32])),
-    ) -> wgpu::Texture {
+        upload: impl FnOnce(usize, &mut dyn FnMut(&[f32])) -> Option<()>,
+    ) -> Option<wgpu::Texture> {
         if let Some((_, texture)) = self.sources.iter().find(|(entry, _)| entry.same(&owner)) {
-            return texture.clone();
+            return Some(texture.clone());
         }
 
         let side = device.limits().max_texture_dimension_2d.max(1) as usize;
@@ -211,8 +213,8 @@ impl AuxViewGpu {
                 write(first + whole, &values[whole..]);
             }
             first += values.len();
-        });
+        })?;
         self.sources.push((owner, texture.clone()));
-        texture
+        Some(texture)
     }
 }

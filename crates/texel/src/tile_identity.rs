@@ -8,6 +8,6 @@ pub struct TileIdentity(pub(crate) TileOrigin);
 
 #[derive(Clone, Debug)]
 pub(crate) enum TileOrigin {
-    Table(Weak<OnceLock<TileSlots>>),
+    Table(Weak<OnceLock<Option<TileSlots>>>),
     Source(Weak<ReadTiles>),
 }

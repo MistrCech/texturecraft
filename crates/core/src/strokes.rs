@@ -57,6 +57,8 @@ impl From<StrokeRecord> for StoredStrokes {
 pub struct UnreadableStrokes {
     pub bytes: Arc<Vec<u8>>,
     pub reason: String,
+    /// A newer record can name any image in the archive. Keep one shared table while such records remain.
+    pub images: Arc<std::collections::HashMap<String, Arc<[f32]>>>,
 }
 
 /// The strokes laid into one target, in the order they were painted.

@@ -764,7 +764,10 @@ pub fn reference(anchors: &Anchors, r: &ReferenceSource, channel: Channel) -> Re
     }
     let read = r.bindings.first().and_then(|(source, _)| crate::channels::channel_for_bit(*source)).unwrap_or(channel);
     let mut status = info.status.clone();
-    if r.levels.as_ref().is_some_and(|l| !levels(Some(l)).0.eq(&Levels::default())) {
+    if r.levels.as_ref().is_some_and(|l| {
+        let (converted, status) = levels(Some(l));
+        !status.is_exact() || converted != (Levels { clamp: true, ..Levels::default() })
+    }) {
         status.and(&Status::approximated("levels on what a reference reads are left out"));
     }
     if bit_of(read) == 0 {

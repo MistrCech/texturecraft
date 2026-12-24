@@ -586,7 +586,7 @@ impl CompositeProgram {
         graphs: Option<CompositeGraphs<'_>>,
     ) -> Result<Self, &'static str> {
         let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
-        Self::compile_draws(project, pixels, ts, (first_layer, false, None), region, brush, graphs, &mut remaining)
+        Self::compile_draws((project, pixels), ts, (first_layer, false, None), region, brush, graphs, &mut remaining)
     }
 
     /// [`Self::try_compile_region`] for a flatten capture ([`Self::set_capture`]): every fill
@@ -608,14 +608,14 @@ impl CompositeProgram {
         brush: Option<LiveBrush>,
         remaining: &mut usize,
     ) -> Result<Self, &'static str> {
-        Self::compile_draws(project, pixels, ts, (first_layer, false, flatten), region, brush, None, remaining)
+        Self::compile_draws((project, pixels), ts, (first_layer, false, flatten), region, brush, None, remaining)
     }
 
     /// A layer thumbnail of `channel` ([`Self::set_thumbnail`]). A flat thumbnail draws fills
     /// of the channel's default value too: over nothing they show it with full coverage.
     pub fn try_compile_thumbnail(project: &Project, pixels: &PixelStore, ts: usize, channel: Channel, flat: bool) -> Result<Self, &'static str> {
         let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
-        let mut program = Self::compile_draws(project, pixels, ts, (0, flat, None), None, None, None, &mut remaining)?;
+        let mut program = Self::compile_draws((project, pixels), ts, (0, flat, None), None, None, None, &mut remaining)?;
         program.set_thumbnail(channel, flat)?;
         Ok(program)
     }
@@ -624,8 +624,7 @@ impl CompositeProgram {
     /// reset a channel to its default before anything wrote it
     #[allow(clippy::too_many_arguments)]
     fn compile_draws(
-        project: &Project,
-        pixels: &PixelStore,
+        (project, pixels): (&Project, &PixelStore),
         ts: usize,
         (first_layer, draw_neutral, flatten): (usize, bool, Option<&[LayerId]>),
         region: Option<CompositeRegion>,

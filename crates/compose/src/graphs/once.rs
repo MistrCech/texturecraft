@@ -82,12 +82,22 @@ impl<K: Hash + Eq + Clone, V: Clone> Slots<K, V> {
     }
 
     fn fill(&self, key: &K, fill: impl FnOnce() -> V, others_wait: bool) -> V {
+        let Ok(value) = self.try_fill(key, || Ok::<_, std::convert::Infallible>(fill()), others_wait);
+        value
+    }
+
+    /// Like `get_or_fill_own_pool`, but a cache miss releases the slot without storing anything.
+    pub fn get_or_load_own_pool(&self, key: &K, load: impl FnOnce() -> Option<V>) -> Option<V> {
+        self.try_fill(key, || load().ok_or(()), true).ok()
+    }
+
+    fn try_fill<E>(&self, key: &K, fill: impl FnOnce() -> Result<V, E>, others_wait: bool) -> Result<V, E> {
         let me = std::thread::current().id();
         let in_pool = rayon::current_thread_index().is_some();
         let mut state = self.lock();
         loop {
             if let Some(v) = state.done.get(key) {
-                return v.clone();
+                return Ok(v.clone());
             }
             match state.claimed.get(key).copied() {
                 None => break,
@@ -101,12 +111,12 @@ impl<K: Hash + Eq + Clone, V: Clone> Slots<K, V> {
         state.claimed.insert(key.clone(), me);
         drop(state);
         let release = Release { slots: self, key: Some(key.clone()) };
-        let v = fill();
+        let v = fill()?;
         let mut state = self.lock();
         state.done.entry(key.clone()).or_insert_with(|| v.clone());
         drop(state);
         drop(release);
-        v
+        Ok(v)
     }
 }
 
@@ -156,6 +166,17 @@ pub type SharedSlots<K, V> = Arc<Slots<K, V>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cache_probe_shares_hits_and_releases_misses_before_rendering() {
+        let slots: Slots<u32, u32> = Slots::default();
+        assert_eq!(slots.get_or_load_own_pool(&1, || None), None);
+        assert!(slots.lock().claimed.is_empty());
+        assert_eq!(slots.get_or_fill_own_pool(&1, || 7), 7);
+        assert_eq!(slots.get_or_load_own_pool(&1, || None), Some(7));
+        assert_eq!(slots.get_or_load_own_pool(&2, || Some(8)), Some(8));
+        assert_eq!(slots.get_or_fill_own_pool(&2, || 9), 8);
+    }
 
     #[test]
     fn the_first_fill_is_kept() {

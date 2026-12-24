@@ -428,7 +428,8 @@ fn save_plan_follows_the_reserved_cores_and_the_ram_share() {
     assert_eq!(entries::plan(2, 1, 5, 1000, 0).1, 10);
     assert_eq!(entries::plan(2, 1, 5, 1000, 250).1, 1000);
     assert_eq!(entries::plan(2, 1, 5, u64::MAX, 100).1, entries::MAX_SAVE_IN_FLIGHT);
-    // A large machine's share is capped: the save runs beside a full project.
+    // A large machine's share is capped only for saving.
+    assert_eq!(entries::save_ram_budget(32 << 30, 50), 16 << 30);
     assert_eq!(entries::plan(2, 1, 5, 32 << 30, 50).1, entries::MAX_SAVE_IN_FLIGHT);
     assert_eq!(entries::plan(2, 1, 5, 2 << 30, 50).1, 1 << 30);
 }
@@ -1579,6 +1580,23 @@ fn unreadable_stroke_records_are_kept_as_their_bytes() {
 }
 
 #[test]
+fn unreadable_stroke_records_keep_their_external_images() {
+    let name = strokes::entry_name(sample().paint);
+    let mut images = strokes::ImageTable::default();
+    let mut record = strokes::encode(&sample_record(7), &mut images).unwrap();
+    record.push(0);
+    let mut entries: Vec<_> = images.by_key.iter().map(|(key, data)| (strokes::image_entry_name(key), strokes::encode_image(data))).collect();
+    entries.push((name, record));
+    let bytes = zip_with(&entries.iter().map(|(name, data)| (name.as_str(), data.clone())).collect::<Vec<_>>());
+    let saved = save_project_bytes(&load_project_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(stroke_image_entries(&saved), stroke_image_entries(&bytes));
+    let reopened = load_project_bytes(&saved).unwrap();
+    let StoredStrokes::Unreadable(raw) = &reopened.strokes[&sample().paint] else { panic!("a record with trailing data must stay opaque") };
+    let mut restored = (*raw.images).clone();
+    assert_eq!(strokes::decode(&raw.bytes[..raw.bytes.len() - 1], &mut restored).unwrap(), sample_record(7));
+}
+
+#[test]
 fn damaged_stroke_records_never_panic() {
     let mut table = strokes::ImageTable::default();
     let good = strokes::encode(&sample_record(1), &mut table).unwrap();
@@ -1821,4 +1839,20 @@ fn rebuilt_uvs_without_a_valid_saved_layout_are_refused() {
         let error = load_project_bytes(&bytes).unwrap_err();
         assert!(!is_guard_error(&error), "{case}: {error}");
     }
+}
+
+#[test]
+fn a_failed_spill_read_cannot_turn_into_a_blank_archive() {
+    let mut pf = sample().pf;
+    let unreadable = Arc::new(Texels::lazy(256, Arc::new(|| None)));
+    assert_eq!(unreadable.get(0), None);
+    pf.baked.get_mut(&0).unwrap().maps.insert(BakedMap::AmbientOcclusion, unreadable);
+    assert!(save_project_bytes(&pf).is_err());
+
+    let Sample { mut pf, paint } = sample();
+    let mut unreadable = TileImage::lazy(128, 128, 4, 1, Arc::new(|| None));
+    assert!(unreadable.tile(0, 0).is_none());
+    assert!(unreadable.tile_mut(0, 0, &[]).is_none());
+    pf.pixels.layers.insert((paint, Channel::BaseColor), unreadable);
+    assert!(save_project_bytes(&pf).is_err());
 }

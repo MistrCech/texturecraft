@@ -26,7 +26,7 @@ use texturecraft_core::{BakedMap, Layer, LayerId};
 use texturecraft_geom::NO_TRI;
 
 use crate::below::{StackKey, effect_ids};
-use crate::cache_budget::{CacheLedger, Evict};
+use crate::cache_budget::{CacheLedger, Evict, LedgerShare};
 use crate::eval::{Field, FieldKey, Inputs, PaintTarget};
 use crate::field_cache_key::FieldCacheKey;
 use crate::sampled_map::SampledMap;
@@ -190,6 +190,7 @@ struct Entry {
 /// See the module docs. One per texture set (inside its [`crate::BelowCache`]), or one per
 /// composite call.
 pub struct SetFieldCache {
+    ledger: LedgerShare,
     entries: HashMap<Slot, Entry>,
     bytes: usize,
     /// Byte budget between composites: a field that does not fit is kept only until its composite ends.
@@ -220,6 +221,7 @@ impl std::fmt::Debug for SetFieldCache {
 impl Default for SetFieldCache {
     fn default() -> Self {
         SetFieldCache {
+            ledger: LedgerShare::default(),
             entries: HashMap::new(),
             bytes: 0,
             budget: FIELD_BUDGET,
@@ -259,8 +261,21 @@ impl SetFieldCache {
         self.bytes
     }
 
+    pub(crate) fn count_in(&mut self, ledger: Arc<CacheLedger>) {
+        self.clear();
+        self.ledger = LedgerShare::in_ledger(ledger);
+    }
+
+    pub(crate) fn release_if_evicted(&mut self) {
+        if self.ledger.evicted() {
+            self.clear();
+        }
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.ledger.set_bytes(0);
+        self.stack_key = None;
         self.bytes = 0;
         self.whole = None;
         self.confirmed.clear();
@@ -270,6 +285,8 @@ impl SetFieldCache {
     /// Start a composite (one call of `composite_tiles_cached`). `stack_key`: the key of the set's whole stack for its
     /// inputs, when the caller built one (the cache then does not build it again).
     pub(crate) fn begin(&mut self, stack_key: Option<Arc<StackKey>>) {
+        self.release_if_evicted();
+        self.ledger.touch();
         self.stack_key = stack_key;
         self.pass += 1;
         self.current = None;
@@ -298,6 +315,14 @@ impl SetFieldCache {
         self.current = None;
         self.stack_key = None;
         self.trim();
+        if !self.single {
+            if self.ledger.evicted() {
+                self.clear();
+            } else {
+                self.ledger.set_bytes(self.bytes);
+                self.release_if_evicted();
+            }
+        }
     }
 
     /// Back within the budget after a composite (see [`SetFieldCache::put`]): fields used longest ago go first, then the

@@ -110,7 +110,7 @@ fn uv_pick(geometry: &SetGeometry, hit: &DecalHit, picked: &mut Picked) {
             let Some(uv) = geometry.uvs(part, t) else { continue };
             let inside = match hit.shape {
                 HitShape::Point(q) => contains(uv, q),
-                HitShape::Rect(a, b) => overlaps(uv, a, b),
+                HitShape::Rect(a, b) => Rect::new(a, b).overlaps(uv),
             };
             if inside {
                 picked.entry(p).or_default().insert(t as u32);

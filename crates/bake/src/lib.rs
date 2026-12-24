@@ -370,7 +370,7 @@ fn bake_prepared(
 
     if let Some(region) = region {
         for (map, pixels) in maps.iter().zip(buffers.iter_mut()) {
-            let previous = region.previous.get(map).filter(|previous| previous.len() == pixels.len());
+            let previous = (region.previous)(*map).filter(|previous| previous.len() == pixels.len());
             let previous = previous.ok_or_else(|| BakeError::Invalid(format!("no whole {} map of this size to bake a region of", map.id())))?;
             let components = map.components();
             let row_len = (width * components).max(1);

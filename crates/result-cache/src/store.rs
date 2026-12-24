@@ -44,7 +44,8 @@ pub struct DiskStore {
 impl DiskStore {
     pub fn new(config: Config) -> DiskStore {
         DiskStore {
-            folder: config.folder,
+            // Keep eviction and clear inside a namespace the cache owns.
+            folder: config.folder.join("texturecraft-results-v1"),
             limit: config.limit_bytes,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -283,6 +284,19 @@ mod tests {
         assert_eq!(s.usage().1, 1);
         assert!(eviction::scan(s.folder()).temporaries.is_empty(), "no temporary stays behind");
         let _ = std::fs::remove_dir_all(s.folder());
+    }
+
+    #[test]
+    fn clearing_keeps_unrelated_files_in_the_selected_folder() {
+        let folder = std::env::temp_dir().join(format!("tc-result-selected-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let other = folder.join("download.part");
+        std::fs::write(&other, b"mine").unwrap();
+        let s = DiskStore::new(Config { folder: folder.clone(), limit_bytes: 1 << 20 });
+        s.put("a", &key("k"), b"data");
+        s.clear();
+        assert_eq!(std::fs::read(other).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]

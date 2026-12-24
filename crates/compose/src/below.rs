@@ -321,8 +321,6 @@ impl BelowCache {
         if !std::ptr::eq(self.mesh.as_ptr(), mesh.as_ref()) {
             self.clear();
 
-            // Whole-set fields are keyed by the stack only, so another mesh drops them too
-            self.fields.clear();
             self.borrowed_mesh_key = None;
             self.mesh = Arc::downgrade(mesh);
         }
@@ -357,7 +355,6 @@ impl BelowCache {
         let key = key.finish();
         if self.borrowed_mesh_key != Some(key) {
             self.clear();
-            self.fields.clear();
             self.mesh = Weak::new();
             self.borrowed_mesh_key = Some(key);
         }
@@ -372,6 +369,7 @@ impl BelowCache {
     }
 
     pub fn clear(&mut self) {
+        self.fields.clear();
         let tiles = std::mem::take(&mut self.tiles);
 
         // The bands' bytes stay counted in the ledger until they are freed
@@ -397,6 +395,7 @@ impl BelowCache {
 
     /// Empty the cache when the cache ledger evicted it for memory; a cache in use does this itself
     pub fn release_if_evicted(&mut self) {
+        self.fields.release_if_evicted();
         if self.ledger.evicted() {
             self.clear();
         }
@@ -431,6 +430,7 @@ impl BelowCache {
     /// Count the cache in `ledger` instead of the app's (it starts empty)
     pub fn count_in(&mut self, ledger: Arc<crate::cache_budget::CacheLedger>) {
         self.clear();
+        self.fields.count_in(ledger.clone());
         self.ledger = LedgerShare::in_ledger(ledger);
     }
 

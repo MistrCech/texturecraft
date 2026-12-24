@@ -220,7 +220,7 @@ fn codec_write_error(error: craft_tcraft::Error) -> std::io::Error {
 
 fn write_tiles(w: &mut impl Write, img: &TileImage) -> std::io::Result<()> {
     let expected = img.allocated_count();
-    let img = img.temporarily_loaded();
+    let img = img.temporarily_loaded().ok_or_else(|| std::io::Error::other("could not read the saved paint tiles"))?;
     if img.allocated_count() != expected {
         return Err(std::io::Error::other("could not read the saved paint tiles"));
     }
@@ -512,7 +512,7 @@ fn graph_entries<'a>(
                     };
                     match cooked.as_ref().and_then(|c| c.outputs.get(&name_of_output)) {
                         Some(img) => write_tiles(&mut w, img),
-                        None => Ok(()),
+                        None => Err(std::io::Error::other("could not read the cached graph output")),
                     }
                 }),
             });
