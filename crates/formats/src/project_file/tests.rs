@@ -1593,7 +1593,9 @@ fn unreadable_stroke_records_keep_their_external_images() {
     let reopened = load_project_bytes(&saved).unwrap();
     let StoredStrokes::Unreadable(raw) = &reopened.strokes[&sample().paint] else { panic!("a record with trailing data must stay opaque") };
     let mut restored = (*raw.images).clone();
-    assert_eq!(strokes::decode(&raw.bytes[..raw.bytes.len() - 1], &mut restored).unwrap(), sample_record(7));
+    let restored = strokes::decode(&raw.bytes[..raw.bytes.len() - 1], &mut restored).unwrap();
+    // Encoded: the sample's images hold a NaN, which equals nothing.
+    assert_eq!(strokes::encode_inline(&restored).unwrap(), strokes::encode_inline(&sample_record(7)).unwrap());
 }
 
 #[test]
