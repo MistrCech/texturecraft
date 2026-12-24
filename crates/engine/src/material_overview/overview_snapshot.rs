@@ -107,7 +107,7 @@ impl OverviewSnapshot {
         });
         let (tri, bary) =
             positions.map(|i| (source.tri.get(i).copied().unwrap_or(texturecraft_geom::NO_TRI), source.bary.get(i).copied().unwrap_or_default())).unzip();
-        let gbuf = Arc::new(UvGBuffer { width, height, tri, bary, overlaps: 0, shared_surfaces: false });
+        let gbuf = Arc::new(UvGBuffer { width, height, tri, bary, overlaps: 0, shared_surfaces: false, hidden: Vec::new() });
         let scales = set.block_scales().at_reduced_resolution(step);
         let inputs = Inputs {
             project: &self.project,

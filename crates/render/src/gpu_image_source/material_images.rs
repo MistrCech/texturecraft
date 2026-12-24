@@ -4,7 +4,7 @@ use super::{
 };
 use super::{
     ColorImage, Cooked, Falloff, MaterialSource, PlacedProjection, TileImage, VolumeSource, WarpGrid, WarpSurface, append_warp, flat_regular_grid,
-    normalized_hardness, volume_words, warp,
+    moved_centre, normalized_hardness, volume_words, warp,
 };
 
 #[derive(Debug, Default)]
@@ -108,6 +108,12 @@ impl MaterialImages {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.sources.is_empty() && self.decals.is_empty() && self.volumes.is_empty() && self.depths.is_empty()
+    }
+
+    /// Whether a projection's volume is moved off the origin of a scene of `bounds`: over UVs that overlap it shows on
+    /// surfaces of its own (compose `placed::moved_centre`), which the shaders do not look up.
+    pub(crate) fn has_moved_volume(&self, bounds: (Vec3, Vec3)) -> bool {
+        self.volumes.iter().any(|source| moved_centre(&source.volume, bounds).is_some())
     }
 
     pub(crate) fn has_curved_warp(&self) -> bool {

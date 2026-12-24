@@ -126,9 +126,11 @@ pub enum SharedUvs {
     /// TextureCraft's own: the last triangle in the mesh's order.
     #[default]
     Native,
-    /// Measured: the surface nearest to the mesh's origin. In a project whose mesh holds two copies of a model on the
+    /// Measured: the surface nearest to the mesh's origin; for a placed projection, the one nearest to the centre of its
+    /// volume, which is the origin until the volume is moved. In a project whose mesh holds two copies of a model on the
     /// same UVs, the tri-planar fills of the stored result show the nearer copy's place on 99.6 to 100 % of the texels
-    /// that tell them apart, in all four texture sets measured.
+    /// that tell them apart, in all four texture sets measured. Its fills with a moved volume lie to the texel where the
+    /// copy nearest to their own centre puts them, on every side that could be read.
     NearestToOrigin,
 }
 

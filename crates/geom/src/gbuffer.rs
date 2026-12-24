@@ -34,6 +34,9 @@ pub struct UvGBuffer {
     pub overlaps: u32,
     /// Whether a painted texel can refer to distinct surfaces, including disconnected edges.
     pub shared_surfaces: bool,
+    /// Under [`SharedTexel::NearestToOrigin`], the covers that do not own their texel, for [`UvGBuffer::surface_nearest`]:
+    /// (texel index, triangle), sorted.
+    pub hidden: Vec<(u32, u32)>,
 }
 
 /// Interpolated surface attributes at a texel.
@@ -160,14 +163,14 @@ impl UvGBuffer {
         }
 
         let band_texels = height.min(BAND_ROWS) as usize * width as usize;
-        let (overlaps, shared_surfaces) = tri
+        let (overlaps, shared_surfaces, hidden) = tri
             .par_chunks_mut(band_texels)
             .zip(bary.par_chunks_mut(band_texels))
             .zip(bands.par_iter())
             .enumerate()
             .map(|(band_index, ((band_tri, band_bary), triangles))| -> Result<_, std::collections::TryReserveError> {
                 if triangles.is_empty() {
-                    return Ok((0, false));
+                    return Ok((0, false, Vec::new()));
                 }
 
                 // Keep cover counts and strict interiors independent of triangle order
@@ -176,6 +179,8 @@ impl UvGBuffer {
                 let mut strict_cover = filled_vec(false, band_tri.len())?;
                 // Squared distance of the owner to the origin
                 let mut distances = filled_vec(f32::INFINITY, if shared == SharedTexel::NearestToOrigin { band_tri.len() } else { 0 })?;
+                // Covers that lost their texel to a nearer surface
+                let mut hidden = Vec::new();
                 let first_row = band_index as u32 * BAND_ROWS;
                 let band_rows = (band_tri.len() / width as usize) as u32;
                 for &triangle in triangles {
@@ -221,7 +226,13 @@ impl UvGBuffer {
                             let shares = weights.map(|weight| weight * inverse_area);
                             if let (Some(nearest), Some([a, b, c])) = (distances.get_mut(index), corner_positions(vertices)) {
                                 let distance = (a * shares[0] + b * shares[1] + c * shares[2]).length_squared();
-                                if distance > *nearest {
+                                let farther = distance > *nearest;
+                                let lost = if farther { triangle } else { *slot };
+                                if lost != NO_TRI {
+                                    hidden.try_reserve(1)?;
+                                    hidden.push((y * width + x, lost));
+                                }
+                                if farther {
                                     continue;
                                 }
                                 *nearest = distance;
@@ -235,16 +246,24 @@ impl UvGBuffer {
 
                 // Every repeated cover with a strict interior already marked the band as shared
                 if !shared_surfaces {
-                    return Ok((0, false));
+                    return Ok((0, false, Vec::new()));
                 }
 
                 let overlaps =
                     covers.iter().zip(&strict_cover).filter(|(_, strict)| **strict).map(|(count, _)| count.saturating_sub(1)).fold(0u32, u32::saturating_add);
-                Ok((overlaps, shared_surfaces))
+                hidden.sort_unstable();
+                Ok((overlaps, shared_surfaces, hidden))
             })
-            .try_reduce(|| (0u32, false), |(count, shared), (other_count, other_shared)| Ok((count.saturating_add(other_count), shared || other_shared)))?;
+            .try_reduce(
+                || (0u32, false, Vec::new()),
+                |(count, shared, mut hidden), (other_count, other_shared, mut other_hidden)| {
+                    hidden.try_reserve(other_hidden.len())?;
+                    hidden.append(&mut other_hidden);
+                    Ok((count.saturating_add(other_count), shared || other_shared, hidden))
+                },
+            )?;
 
-        Ok(UvGBuffer { width, height, tri, bary, overlaps, shared_surfaces })
+        Ok(UvGBuffer { width, height, tri, bary, overlaps, shared_surfaces, hidden })
     }
 
     pub fn covered(&self, i: usize) -> bool {
@@ -268,6 +287,33 @@ impl UvGBuffer {
 
         let [b1, b2] = *self.bary.get(i)?;
         surface_at(mesh, t, b1, b2)
+    }
+
+    /// [`UvGBuffer::surface`], but of all the surfaces that cover texel `i` the one nearest to `centre` (the last triangle
+    /// among equals). The owner unless the buffer was made under [`SharedTexel::NearestToOrigin`].
+    pub fn surface_nearest(&self, mesh: &Mesh, i: usize, centre: Vec3) -> Option<Surface> {
+        // Mirrored copies lie equally far from a centre on their mirror plane, but for rounding
+        const ROUNDING: f32 = 1e-5;
+        let owner = self.surface(mesh, i)?;
+        let first = self.hidden.partition_point(|(texel, _)| (*texel as usize) < i);
+        let hidden = self.hidden.get(first..).unwrap_or_default().iter().take_while(|(texel, _)| *texel as usize == i);
+        let nearest = hidden.filter_map(|(_, triangle)| self.cover(mesh, i, *triangle)).fold((owner, owner.pos.distance_squared(centre)), |best, cover| {
+            let distance = cover.pos.distance_squared(centre);
+            let slack = ROUNDING * best.1;
+            if distance < best.1 - slack || distance <= best.1 + slack && cover.tri > best.0.tri { (cover, distance) } else { best }
+        });
+        Some(nearest.0)
+    }
+
+    /// The surface of `triangle` at the centre of texel `i`, as the rasterizer computes it.
+    fn cover(&self, mesh: &Mesh, i: usize, triangle: u32) -> Option<Surface> {
+        let size = Vec2::new(self.width as f32, self.height as f32);
+        let [a, b, c] = mesh.tri(triangle as usize)?;
+        let (a, b, c) = (*mesh.uvs.get(a)? * size, *mesh.uvs.get(b)? * size, *mesh.uvs.get(c)? * size);
+        let center = Vec2::new((i % self.width as usize) as f32 + 0.5, (i / self.width as usize) as f32 + 0.5);
+        let double_area = edge(a, b, c);
+        let (sign, inverse_area) = (double_area.signum(), 1.0 / double_area.abs());
+        surface_at(mesh, triangle, edge(c, a, center) * sign * inverse_area, edge(a, b, center) * sign * inverse_area)
     }
 }
 
@@ -359,8 +405,18 @@ mod tests {
             assert_eq!(nearest.tri[1] == 0, first_leans, "the leaning copy is nearer on the left");
             assert_eq!(nearest.tri[13] == 0, !first_leans, "the level copy is nearer on the right");
         }
+        // From another centre the other copy can be nearer, whichever owns the texel
+        let m = Mesh::from_parts([leaning, level].concat(), None, [uv, uv].concat(), vec![0, 1, 2, 3, 4, 5], "m").unwrap();
+        let shared = UvGBuffer::try_new_shared(&m, 0, 16, 16, SharedTexel::NearestToOrigin).unwrap();
+        let from = |i: usize, z: f32| shared.surface_nearest(&m, i, Vec3::new(0.0, 0.0, z)).unwrap().tri;
+        assert_eq!([from(1, 0.0), from(13, 0.0)], [0, 1], "from the origin, the owners");
+        assert_eq!([from(1, 9.0), from(13, 9.0)], [1, 0], "from the far side, the others");
+        assert_eq!(shared.surface_nearest(&m, 1, Vec3::ZERO), shared.surface(&m, 1));
+        assert_eq!(shared.surface_nearest(&m, 255, Vec3::ZERO), None);
+        let last = UvGBuffer::try_new_shared(&m, 0, 16, 16, SharedTexel::Last).unwrap();
+        assert_eq!(last.surface_nearest(&m, 1, Vec3::ZERO), last.surface(&m, 1), "the last triangle's rule knows no other surface");
         // Copies in the same place: the last one, as before
-        assert_eq!(owners([level, level], SharedTexel::NearestToOrigin), owners([level, level], SharedTexel::Last));
+        assert_eq!(owners([level, level], SharedTexel::NearestToOrigin).tri, owners([level, level], SharedTexel::Last).tri);
     }
 
     #[test]

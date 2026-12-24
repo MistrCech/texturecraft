@@ -99,6 +99,17 @@ pub fn rotation_xyz(degrees: [f32; 3]) -> Mat3 {
     Mat3::from_rotation_z(z) * Mat3::from_rotation_y(y) * Mat3::from_rotation_x(x)
 }
 
+/// The centre of a volume moved off the scene's origin, in a scene of `bounds`: where UVs overlap, an imported project's
+/// projection shows on the surface nearest to it ([`texturecraft_core::SharedUvs::NearestToOrigin`]). `None` at the
+/// origin, whose nearest surface is the texture set's own.
+pub fn moved_centre(volume: &Volume, bounds: (Vec3, Vec3)) -> Option<Vec3> {
+    // The import converts a volume at the origin between frames; what rounding leaves of that is no move
+    const ROUNDING: f32 = 1e-5;
+    let frame = VolumeFrame::new(volume, bounds);
+    let extent = (bounds.1 - bounds.0).max_element();
+    (frame.centre.length() > ROUNDING * extent).then_some(frame.centre)
+}
+
 impl VolumeFrame {
     fn new(volume: &Volume, bounds: (Vec3, Vec3)) -> VolumeFrame {
         let (lo, hi) = bounds;

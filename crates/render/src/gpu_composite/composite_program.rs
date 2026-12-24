@@ -470,6 +470,9 @@ impl CompositeProgram {
     pub fn set_surface_inputs(&mut self, mesh: &Arc<Mesh>, gbuf: &Arc<UvGBuffer>, baked: Option<&BakedMaps>) -> Result<(), &'static str> {
         self.retry_identity.take();
         let bounds = mesh.bounds();
+        if !gbuf.hidden.is_empty() && self.material_images.has_moved_volume(bounds) {
+            return Err("A placed projection over overlapping UVs has surfaces of its own.");
+        }
         self.material_images.set_surface(mesh, bounds);
         if self.needs_surface || !self.geometry.parts.is_empty() {
             self.surface = Some((mesh.clone(), gbuf.clone()));
@@ -1288,5 +1291,36 @@ mod tests {
         let mut program = CompositeProgram::try_compile_mask_preview(&project, &PixelStore::default(), 0, id, None, None).unwrap();
         assert!(program.set_pickup_output(&[Channel::Roughness, Channel::Height]).is_err(), "a mask has one value");
         assert!(program.set_pickup_output(&[Channel::Roughness]).is_ok());
+    }
+
+    /// Over overlapping UVs a placed volume off the origin has surfaces the shaders do not look up, so it is left to the CPU
+    #[test]
+    fn a_moved_volume_over_overlapping_uvs_is_refused() {
+        use texturecraft_core::{CompositeRules, HeightNormal, PlacedMode, PlacedProjection, Projection, Source, Volume};
+        use texturecraft_geom::glam::{Vec2, Vec3};
+        // Two copies of a unit square on the same UVs, standing on y = 0 and on y = 1
+        let square = |y: f32| [[-0.5, y], [0.5, y], [0.5, y + 1.0], [-0.5, y + 1.0]].map(|[x, y]| Vec3::new(x, y, 0.0));
+        let uv = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]].map(Vec2::from);
+        let indices = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let mesh = Arc::new(texturecraft_geom::Mesh::from_parts([square(0.0), square(1.0)].concat(), None, [uv, uv].concat(), indices, "copies").unwrap());
+        let refused = |offset: [f32; 3], rules: CompositeRules| {
+            let mut project = Project::new("Moved volume", "builtin:plane");
+            project.texture_sets.push(TextureSet::new("Plane", 0, 64));
+            let id = project.alloc_id();
+            let volume = Volume { offset, ..Volume::default() };
+            let mode = PlacedMode::TriPlanar { hardness: 0.5 };
+            let mut fill = Fill::default();
+            fill.sources.insert(Channel::Roughness, Source::image("gray"));
+            fill.projection = Projection::Placed(Box::new(PlacedProjection { mode, volume, image: Default::default(), repeat: Default::default() }));
+            project.insert_layer(0, Layer::new(id, "Placed", LayerKind::Fill(fill), &[Channel::Roughness]), None, false).unwrap();
+            let gbuf = Arc::new(texturecraft_compose::eval::uv_surfaces(&mesh, 0, (64, 64), rules).unwrap());
+            let mut program = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+            program.set_surface_inputs(&mesh, &gbuf, None).is_err()
+        };
+        // The scene spans 2 units, about y = 1
+        let measured = CompositeRules::measured(HeightNormal::Backward);
+        assert!(!refused([0.0, -0.5, 0.0], measured), "about the origin");
+        assert!(refused([0.0, 0.5, 0.0], measured), "about the upper copy");
+        assert!(!refused([0.0, 0.5, 0.0], CompositeRules::default()), "every projection shows on the last triangle");
     }
 }

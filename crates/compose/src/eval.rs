@@ -5164,30 +5164,32 @@ impl<'a, 'b> Texel<'a, 'b> {
         {
             return taps;
         }
-        let taps = placed::taps(p, self.inp.bounds, &self.placed_point());
+        let taps = placed::taps(p, self.inp.bounds, &self.placed_point(p));
         self.placed = Some((key, taps));
         taps
     }
 
-    /// What a placed projection needs of this texel: its UVs, surface point and normal, its two axes on the surface.
-    fn placed_point(&mut self) -> placed::Point {
+    /// What placed projection `p` needs of this texel: its UVs, surface point and normal, its two axes on the surface.
+    /// Where an imported project's UVs overlap, a volume moved off the origin takes the surface nearest to its own centre.
+    fn placed_point(&mut self, p: &PlacedProjection) -> placed::Point {
         let uv = self.coords().uv;
         let texel_len = 1.0 / self.inp.tile_res().max(1) as f32;
         let i = (self.y * self.inp.gbuf.width + self.x) as usize;
-        let Some(s) = self.inp.gbuf.surface(self.inp.mesh, i) else {
+        let (gbuf, mesh) = (self.inp.gbuf, self.inp.mesh);
+        let centre = if gbuf.hidden.is_empty() { None } else { placed::moved_centre(&p.volume, self.inp.bounds) };
+        let Some(s) = centre.map_or_else(|| gbuf.surface(mesh, i), |centre| gbuf.surface_nearest(mesh, i, centre)) else {
             return placed::Point { uv, nrm: Vec3::Y, texel_len, ..placed::Point::default() };
         };
-        let (axes, world_len) = self.texel_axes().unwrap_or(([Vec3::ZERO; 2], 0.0));
+        let (axes, world_len) = self.texel_axes(s.tri).unwrap_or(([Vec3::ZERO; 2], 0.0));
         placed::Point { uv, pos: s.pos, nrm: s.nrm, axes, world_len, texel_len }
     }
 
-    /// The world displacement of one texel step along x and along y on this texel's triangle (the surface's
-    /// derivatives over its UVs), and the texel's isotropic size there; None off the mesh or on a degenerate triangle.
-    fn texel_axes(&self) -> Option<([Vec3; 2], f32)> {
+    /// The world displacement of one texel step along x and along y on `triangle` (the surface's derivatives over its
+    /// UVs), and the texel's isotropic size there; None on a degenerate triangle.
+    fn texel_axes(&self, triangle: u32) -> Option<([Vec3; 2], f32)> {
         let g = self.inp.gbuf;
         let m = self.inp.mesh;
-        let &t = g.tri.get((self.y * g.width + self.x) as usize)?;
-        let [a, b, c] = m.tri(t as usize)?;
+        let [a, b, c] = m.tri(triangle as usize)?;
         let (pa, pb, pc) = (*m.positions.get(a)?, *m.positions.get(b)?, *m.positions.get(c)?);
         let (ta, tb, tc) = (*m.uvs.get(a)?, *m.uvs.get(b)?, *m.uvs.get(c)?);
         let (e1, e2, d1, d2) = (pb - pa, pc - pa, tb - ta, tc - ta);
@@ -12639,6 +12641,40 @@ soft {soft:?}"
             fill.projection = Projection::Placed(Box::new(projection));
         }
         run_with(&f, graphs).value(Channel::Roughness, at.0, at.1)[0]
+    }
+
+    #[test]
+    fn a_placed_volume_shows_on_the_copy_nearest_to_its_own_centre() {
+        use texturecraft_core::{ImagePlacement, PlacedMode, PlacedProjection, Repeat, Volume};
+        // Two copies of a unit square on the same UVs, from x = -1 and from x = 3, and an image that is its own x
+        let square = |x: f32| [Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 0.0, 0.0), Vec3::new(x + 1.0, 1.0, 0.0), Vec3::new(x, 1.0, 0.0)];
+        let uv = [Vec2::new(0.0, 1.0), Vec2::new(1.0, 1.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 0.0)];
+        let indices = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let mesh = Mesh::from_parts([square(-1.0), square(3.0)].concat(), None, [uv, uv].concat(), indices, "copies").unwrap();
+        let ramp = "format 3\nsize 64\nsubgraph c\nmeta kind \"function\"\nnode 2 f_pos\nnode 3 f_swizzle a=@2 mask=\"x\"\nnode 1 f_out in=@3\nend\nnode 1 pixel_processor fn=\"c\"\noutput out 1\n";
+        let mut graphs = GraphStore::default();
+        let key = graphs.add_text(ramp);
+        let read = |rules: CompositeRules, centre: f32| {
+            let mut f = fixture();
+            f.gbuf = uv_surfaces(&mesh, 0, (64, 64), rules).unwrap();
+            f.mesh = mesh.clone();
+            let id = fill_layer(&mut f.project, [0.0; 3], 0.0);
+            // The scene spans 5 units along x about 1.5 and 1 along y about 0.5
+            let volume = Volume { offset: [(centre - 1.5) / 5.0, -0.1, 0.0], ..Volume::default() };
+            let mode = PlacedMode::TriPlanar { hardness: 0.5 };
+            if let Some(LayerKind::Fill(fill)) = f.project.layers.get_mut(&id).map(|layer| &mut layer.kind) {
+                fill.sources.insert(Channel::Roughness, Source::Graph(Box::new(GraphRef::new(key.clone(), "ramp"))));
+                fill.projection = Projection::Placed(Box::new(PlacedProjection { mode, volume, image: ImagePlacement::default(), repeat: Repeat::Both }));
+            }
+            run_with(&f, &graphs).value(Channel::Roughness, 32, 32)[0]
+        };
+        // What the image shows at the middle of the copy from `x`, for a volume about `centre`
+        let shown = |x: f32, centre: f32| (0.5 + (x + 0.5 - centre) / 5.0).rem_euclid(1.0);
+        let measured = CompositeRules::measured(HeightNormal::Backward);
+        for (rules, centre, copy) in [(measured, 0.0, -1.0), (measured, 2.0, 3.0), (measured, 0.5, -1.0), (CompositeRules::default(), 0.5, 3.0)] {
+            let (value, expected) = (read(rules, centre), shown(copy, centre));
+            assert!((value - expected).abs() < 0.02, "a volume about {centre}: {value}, not {expected}");
+        }
     }
 
     #[test]

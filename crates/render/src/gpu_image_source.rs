@@ -7,7 +7,7 @@ use texturecraft_compose::{
     graphs::{Cooked, Mip},
     pattern::{decal_axes, mesh_frame},
     placed::{
-        rotation_xyz,
+        moved_centre, rotation_xyz,
         warp::{self, WarpSurface},
     },
 };
