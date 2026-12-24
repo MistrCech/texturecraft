@@ -5,6 +5,8 @@ use glam::{Vec3, Vec3A};
 
 use crate::Mesh;
 
+mod stored_bvh;
+
 #[derive(Clone, Copy, Debug)]
 struct Node {
     lo: Vec3A,
@@ -708,6 +710,7 @@ mod tests {
             colors: Vec::new(),
             submeshes: Vec::new(),
             materials: Vec::new(),
+            extra_uvs: Vec::new(),
             diagonals: Vec::new(),
         };
 
@@ -755,6 +758,7 @@ mod tests {
             colors: Vec::new(),
             submeshes: Vec::new(),
             materials: Vec::new(),
+            extra_uvs: Vec::new(),
             diagonals: Vec::new(),
         };
 

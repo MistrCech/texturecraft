@@ -2,6 +2,8 @@
 //! view, typing, or giving any input within the last moment. Preview and thumbnail work (shelf and
 //! orb previews, layer thumbnails, material overviews, shelf pipeline warmup) starts only while
 //! this is clear, after the user's action and never during it. Work already submitted finishes.
+//! The flag is shared with the worker threads that wait on it (`Thumbs`, the GPU warmup), so it is
+//! an atomic the UI thread writes once per frame ([`ActivityClock::frame`]) and workers only read.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

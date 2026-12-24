@@ -83,6 +83,7 @@ impl Builder {
             colors: Vec::new(),
             submeshes: vec![SubMesh { name: material.into(), material: 0, start: 0, count }],
             materials: vec![material.into()],
+            extra_uvs: Vec::new(),
             diagonals: self.diag,
         }
     }

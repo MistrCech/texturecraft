@@ -75,6 +75,7 @@ fn invert_toggle_changes_the_saved_template() {
     }
     toggle_invert(&mut h, "G: Metallic, gray value");
     assert_eq!(saved(&h), vec![Dest::G], "the second channel (G) is inverted");
-    toggle_invert(&mut h, "G: Metallic, gray value, inverted");
+    // The inverted state is the swatch's description: its name stays the same
+    toggle_invert(&mut h, "G: Metallic, gray value");
     assert!(saved(&h).is_empty(), "a second click turns it off");
 }

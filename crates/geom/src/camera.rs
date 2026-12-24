@@ -176,8 +176,17 @@ impl OrbitCamera {
 
     /// Project a world point to NDC (x, y in -1..1, y up; z depth). None behind the camera.
     pub fn project(&self, p: Vec3, aspect: f32) -> Option<Vec3> {
-        let c = self.view_proj(aspect) * p.extend(1.0);
-        (c.w > 1e-6).then(|| c.truncate() / c.w)
+        Self::project_with_view_projection(self.view_proj(aspect), p)
+    }
+
+    /// Project with a previously computed view-projection matrix when several points share the same camera and viewport.
+    #[inline]
+    pub fn project_with_view_projection(view_projection: Mat4, point: Vec3) -> Option<Vec3> {
+        // Reject points behind the camera and avoid dividing by a near-zero homogeneous coordinate
+        const MIN_CLIP_W: f32 = 1e-6;
+
+        let clip = view_projection * point.extend(1.0);
+        (clip.w > MIN_CLIP_W).then(|| clip.truncate() / clip.w)
     }
 }
 

@@ -34,6 +34,26 @@ fn working_tile_resolution_preserves_bake_samples_and_pixels() {
 }
 
 #[test]
+fn secondary_layouts_stay_on_the_source_for_mixed_bakes_and_obj_export() {
+    let mut mesh = primitives::udim_plane();
+    let mut reference = Session::new_project("Tiles", mesh.clone(), "builtin:udim_plane", None, 256).unwrap();
+    mesh.extra_uvs.push(mesh.uvs.iter().map(|uv| *uv * 0.25).collect());
+    let mut session = Session::new_project("Tiles", mesh.clone(), "builtin:udim_plane", None, 256).unwrap();
+    for s in [&mut reference, &mut session] {
+        execute(s, "textureSet.tile.resolution", &json!({"tile": 1002, "resolution": 128})).unwrap();
+    }
+
+    let task = session.bake_task_only(0, BakedMap::Position).unwrap();
+    assert!(task.mesh.extra_uvs.is_empty(), "the bake atlas only needs the working layout");
+    assert_eq!(task.mesh.uvs, reference.bake_task_only(0, BakedMap::Position).unwrap().mesh.uvs);
+    for smooth in [false, true] {
+        assert!(session.mesh_obj_bytes_with_normals(smooth).unwrap() == reference.mesh_obj_bytes_with_normals(smooth).unwrap());
+        assert!(session.mesh_obj_with_mtl_and_normals("tiles", smooth).unwrap() == reference.mesh_obj_with_mtl_and_normals("tiles", smooth).unwrap());
+    }
+    assert!(session.source_mesh() == mesh);
+}
+
+#[test]
 fn changing_working_resolution_never_resamples_stored_bakes() {
     let mut session = session();
     let output = session.bake_task(0).unwrap().run(&Progress::new()).unwrap();

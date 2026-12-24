@@ -309,7 +309,7 @@ impl ResizeTask {
         progress.done.store(RESAMPLED_BASIS_POINTS, std::sync::atomic::Ordering::Relaxed);
         let resampled = Instant::now();
         let set = doc.project.texture_set(ts)?;
-        let new_mesh = (crate::session::uv_layout(&old) != crate::session::uv_layout(set)).then(|| crate::session::tiled_mesh(&source, &doc.project));
+        let new_mesh = (!crate::session::same_uv_layout(&old, set)).then(|| crate::session::tiled_mesh(&source, &doc.project));
         let display_mesh = new_mesh.as_ref().unwrap_or(&mesh);
         let mut cache = SetCache::new(display_mesh, set)?;
         let cache_built = Instant::now();
@@ -331,6 +331,7 @@ impl ResizeTask {
         if let Some(reason) = fallback {
             log.performance(format!("GPU paint resize used CPU fallback: {reason}"));
         }
+
         log.performance(format!(
             "Resize of texture set {} from {} × {} to {} × {}: paint resampling {} ms (GPU {} images in {} ms including transfers), CPU UV cache {} ms",
             ts + 1,

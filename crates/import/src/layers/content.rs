@@ -794,6 +794,7 @@ pub fn levels(l: Option<&ProjectLevels>) -> (Levels, Status) {
         out_high: finite(l.output_maximum[0], 1.0),
         affects: None,
         clamp: true,
+        ..Levels::default()
     };
     let same = |a: [f32; 3]| a[1] == a[0] && a[2] == a[0];
     let status = match [l.input_minimum, l.input_maximum, l.gamma, l.output_minimum, l.output_maximum].into_iter().all(same) {

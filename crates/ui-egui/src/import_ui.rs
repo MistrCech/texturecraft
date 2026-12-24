@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use egui::RichText;
 use texturecraft_engine::geom::OrbitCamera;
@@ -17,7 +17,9 @@ use texturecraft_render::{Frame, Shade, ViewKind};
 
 use crate::TextureCraftApp;
 use crate::i18n::{tr, trf};
-use crate::widgets::primary_button;
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::style::Variant;
 
 /// Where failed imports are reported.
 pub const ISSUES_URL: &str = "https://github.com/storytold/texturecraft/issues";
@@ -107,7 +109,7 @@ pub(crate) fn show_preview(app: &mut TextureCraftApp, ui: &mut egui::Ui) -> bool
     if presentation.preview.is_none() {
         return false;
     }
-    if !app.ui.hide_ui {
+    if !craft::ui::shell::chrome_state(ui.ctx(), egui::ViewportId::ROOT).chrome_hidden {
         crate::titlebar::show(app, ui);
     }
     let Some(import) = app.import.take() else { return false };
@@ -162,7 +164,7 @@ fn notice(app: &mut TextureCraftApp, ctx: &egui::Context, task: ImportTask) -> O
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                go = ui.add(primary_button(ui, tr("I understand, convert"))).clicked();
+                go = Button::new(tr("I understand, convert")).variant(Variant::PRIMARY).show(ui).clicked();
                 cancel = ui.button(tr("Cancel")).clicked();
             });
         });
@@ -195,7 +197,7 @@ fn start(app: &mut TextureCraftApp, ctx: &egui::Context, task: ImportTask) -> Im
         }
     });
     let task = task.with_graph_accelerator(app.material_graph_accelerator());
-    let rx = crate::spawn_worker("texturecraft-import", move || {
+    let rx = spawn_worker("texturecraft-import", move || {
         task.for_interactive_open().run_with_view_where(&worker, |session| {
             (0..session.caches.len())
                 .take_while(|_| !worker.is_cancelled())
@@ -205,8 +207,9 @@ fn start(app: &mut TextureCraftApp, ctx: &egui::Context, task: ImportTask) -> Im
                     }
                     let (w, h) = session.caches[ts].size;
                     let plan = if prefer_gpu {
-                        crate::gpu::GpuLink::plan_import_set(session, ts).map_err(str::to_owned).and_then(|program| {
-                            #[cfg(not(target_arch = "wasm32"))]
+                        let plan = crate::gpu::GpuLink::plan_import_set(session, ts).map_err(str::to_owned);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let plan = plan.and_then(|program| {
                             if let Some(warmup) = &warmup
                                 && !program.is_neutral()
                                 && !worker.is_cancelled()
@@ -216,10 +219,9 @@ fn start(app: &mut TextureCraftApp, ctx: &egui::Context, task: ImportTask) -> Im
                                 warmup.prepare(&program)?;
                                 worker.log_detail(format!("GPU material pipelines ready for texture set {} in {} ms", ts + 1, start.elapsed().as_millis()));
                             }
-                            #[cfg(target_arch = "wasm32")]
-                            let _ = program;
-                            Ok(())
-                        })
+                            Ok(program)
+                        });
+                        plan.map(|_| ())
                     } else {
                         Err("GPU compositing is disabled.".into())
                     };
@@ -298,7 +300,7 @@ fn running(app: &mut TextureCraftApp, ctx: &egui::Context, state: ImportUi, prev
             let camera = finish_preview(app, ctx);
             return match app.session.install_import(out) {
                 Ok(_) => {
-                    app.clear_project_jobs();
+                    app.project_replaced();
                     app.ui.windows.export = false;
                     if let Some(camera) = camera {
                         app.session.camera = camera;
@@ -350,8 +352,9 @@ fn running(app: &mut TextureCraftApp, ctx: &egui::Context, state: ImportUi, prev
             show_progress(ui);
         });
         egui::CentralPanel::default().show(ui, |ui| {
+            let dropped = app.gpu.as_ref().map(|gpu| Arc::downgrade(&gpu.dropped)).unwrap_or_default();
             if let Some(preview) = app.import_presentation.as_mut().and_then(|presentation| presentation.preview.as_mut()) {
-                preview.show(ui, app.ui.prefs.background);
+                preview.show(ui, app.ui.prefs.background, dropped);
             }
         });
         cancel |= app.ui.windows.unsaved.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Escape));
@@ -388,7 +391,7 @@ fn finish_preview(app: &mut TextureCraftApp, ctx: &egui::Context) -> Option<Orbi
 }
 
 impl PreviewView {
-    fn show(&mut self, ui: &mut egui::Ui, background: [[f32; 3]; 2]) {
+    fn show(&mut self, ui: &mut egui::Ui, background: [[f32; 3]; 2], dropped: Weak<crate::gpu::DroppedSyncs>) {
         use egui::{Key, PointerButton};
 
         let rect = ui.available_rect_before_wrap();
@@ -434,12 +437,34 @@ impl PreviewView {
             overlay: Vec::new(),
         };
         let upload = self.lost.swap(false, Ordering::AcqRel).then(|| crate::gpu::SceneSync::import_preview(&self.source));
-        let callback = crate::gpu::ViewCallback { frame, sync: Mutex::new(upload), rect, lost: self.lost.clone() };
+        let callback = crate::gpu::ViewCallback { frame, set_heights: Vec::new(), sync: Mutex::new(upload), rect, lost: self.lost.clone(), dropped };
         ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(rect, callback));
         if response.has_focus() {
             ui.painter().rect_stroke(rect.shrink(1.0), 0.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
         }
     }
+}
+
+/// Run `f` on a worker thread named `name`; its result arrives on the returned channel.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_worker<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _ = tx.send(f());
+    });
+    if let Err(e) = spawned {
+        // The receiver reports a stopped worker
+        log::warn!("could not start {name}: {e}");
+    }
+    rx
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_worker<T: Send + 'static>(_name: &str, f: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    // Web builds run the work synchronously because threads are unavailable
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = tx.send(f());
+    rx
 }
 
 /// The error view: the error with the file's folder left out (the details name the file only).
@@ -494,10 +519,12 @@ mod tests {
         h.run_steps(5);
         assert!(h.query_by_label("Reset all").is_some());
 
-        h.state_mut().file_dialogs.set_override(Some(Box::new(|_| crate::file_dialogs::Answer::Paths(vec!["second.spp".into()]))));
         let ctx = h.ctx.clone();
         for abort in [true, false] {
             assert!(crate::windows::file_action(h.state_mut(), &ctx, "file.importProject"));
+            h.run_steps(4);
+            let reply = crate::control::handle(h.state_mut(), &ctx, "ui.pick", &serde_json::json!({"files": ["second.spp"]}));
+            assert_eq!(reply["ok"], true, "ui.pick: {reply}");
             h.run_steps(4);
             assert!(matches!(h.state().import, Some(ImportUi::Notice { .. })));
             assert!(h.query_by_label("Reset all").is_none(), "the previous project's Export window stays behind the import");

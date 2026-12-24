@@ -240,9 +240,12 @@ pub fn auto_unwrap(mesh: &mut Mesh, padding_texels: f32, resolution: u32) -> Res
             indices.push(idx);
         }
     }
+
+    let extra_uvs = mesh.remapped_extra_uvs(remap.iter().map(|(&(source, _), &index)| (source, index)))?;
     mesh.positions = positions;
     mesh.normals = normals;
     mesh.uvs = uvs;
+    mesh.extra_uvs = extra_uvs;
     mesh.colors = colors;
     mesh.indices = indices;
     mesh.compute_tangents();

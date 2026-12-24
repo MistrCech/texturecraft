@@ -1,3 +1,7 @@
+use craft::ui::{
+    contract::Show as _,
+    display::{Shade, Text},
+};
 use egui::{DragValue, Key, Slider, TextEdit, Ui, emath::Numeric};
 use serde_json::{Value, json};
 use texturecraft_engine::{
@@ -9,7 +13,6 @@ use crate::{
     TextureCraftApp,
     dock::with,
     i18n::{tr, trf},
-    theme::caption,
 };
 
 pub(crate) fn show(app: &mut TextureCraftApp, ui: &mut Ui, target: &Value, graph: &GraphRef) {
@@ -20,7 +23,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ui: &mut Ui, target: &Value, graph
             return;
         }
     };
-    ui.label(caption(&trf("Graph: {name}", &[("name", &graph.name)])));
+    let _ = Text::new(trf("Graph: {name}", &[("name", &graph.name)])).shade(Shade::Muted).show(ui);
     for parameter in parameters.iter() {
         ui.push_id(&parameter.name, |ui| {
             if let Some((value, merge)) = edit(ui, parameter, parameter.value(graph)) {

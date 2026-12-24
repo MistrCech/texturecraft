@@ -1400,6 +1400,7 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
         if on_surface(center) || reaches(center, r) {
             let (center, r) = laid(center, r);
             dabs.push(UvStamp {
+                clip: None,
                 center: center / Vec2::new(width, height),
                 radius: r / width,
                 angle,

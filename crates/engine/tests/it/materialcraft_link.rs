@@ -4,6 +4,7 @@
 
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
 use texturecraft_engine::compose::BakedMaps;
@@ -477,7 +478,7 @@ fn cooks_through_materialcraft_cli_when_available() {
     let job = s.link_job(second, &serde_json::Map::new()).unwrap();
     assert_eq!(job.source_ext, "mcmat");
     assert_eq!(job.package.as_slice(), std::fs::read(&renamed).unwrap());
-    let result = job.run().unwrap();
+    let result = job.run(&AtomicBool::new(false)).unwrap();
     assert_eq!(result.interface.graph, expected_graph);
     assert_eq!(result.size, 128);
 }
@@ -528,26 +529,26 @@ fn three_8k_maps_respect_budget_and_survive_reopen() {
     let original = session.to_project_bytes().unwrap();
 
     let save = texturecraft_engine::formats::RamReservation::for_save().unwrap();
-    let blocked = cook_link_file(&path, RESOLUTION, None, LinkMemoryBudget::new(FIXTURE_AVAILABLE_BYTES), Arc::default()).unwrap_err();
+    let blocked = cook_link_file(&path, RESOLUTION, None, LinkMemoryBudget::new(FIXTURE_AVAILABLE_BYTES), &AtomicBool::new(false)).unwrap_err();
     assert!(blocked.to_string().contains("a project save is using the RAM allowance"));
     drop(save);
 
     let low = LinkMemoryBudget::new(save_ram_budget(FIXTURE_AVAILABLE_BYTES, 1));
     let companion_limited = LinkMemoryBudget::new(save_ram_budget(FIXTURE_AVAILABLE_BYTES, 10));
 
-    let error = cook_link_file(&path, RESOLUTION, None, low, Arc::default()).unwrap_err();
+    let error = cook_link_file(&path, RESOLUTION, None, low, &AtomicBool::new(false)).unwrap_err();
 
     assert!(error.to_string().contains("configured cap"), "{error}");
     assert_eq!(session.to_project_bytes().unwrap(), original);
 
-    let error = cook_link_file(&path, RESOLUTION, None, companion_limited, Arc::default()).unwrap_err();
+    let error = cook_link_file(&path, RESOLUTION, None, companion_limited, &AtomicBool::new(false)).unwrap_err();
 
     assert!(error.to_string().contains("MaterialCraft cook failed"), "{error}");
     assert!(error.to_string().contains("configured cap"), "{error}");
     assert_eq!(session.to_project_bytes().unwrap(), original);
 
     let high = LinkMemoryBudget::new(save_ram_budget(FIXTURE_AVAILABLE_BYTES, 50));
-    let (source, cook) = cook_link_file(&path, RESOLUTION, None, high, Arc::default()).unwrap();
+    let (source, cook) = cook_link_file(&path, RESOLUTION, None, high, &AtomicBool::new(false)).unwrap();
     let probes: Vec<_> = cook.maps.iter().map(|map| Arc::downgrade(&map.image)).collect();
 
     assert_eq!(cook.maps.len(), 3);

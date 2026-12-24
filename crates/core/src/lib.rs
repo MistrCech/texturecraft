@@ -40,6 +40,7 @@ pub mod highpass_space;
 pub mod image_input;
 pub mod import_report;
 pub mod layer;
+mod levels_curve;
 pub mod lighting_output;
 pub mod mask_outline;
 pub mod mesh_map_slot;
@@ -133,6 +134,7 @@ pub use layer::{
     TileSymmetry, UvCheckerParameters, UvRandomColorParameters, UvTransform, UvWrap, Volume, WarpGrid, WarpPoint, WearParameters, gradient, hsl_adjust, is_key,
     per_unit, posterize, text_key,
 };
+pub use levels_curve::LevelsCurve;
 pub use lighting_output::LightingOutput;
 pub use mask_outline::MaskOutline;
 pub use mesh_map_slot::MeshMapSlot;

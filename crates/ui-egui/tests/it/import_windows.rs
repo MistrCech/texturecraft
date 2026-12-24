@@ -171,3 +171,39 @@ fn the_control_channel_drives_the_import_windows() {
     let again = texturecraft_ui_egui::control::handle(h.state_mut(), &ctx, "ui.import.convert", &json!({}));
     assert_eq!(again["ok"], false, "no notice showing: {again}");
 }
+
+/// The project import's windows: the notice, the progress part way, and the error view.
+#[test]
+#[ignore = "requires a GPU adapter; set TC_UI_SNAPSHOTS to save the windows"]
+fn import_window_snapshots() {
+    let Some(directory) = std::env::var_os("TC_UI_SNAPSHOTS").map(std::path::PathBuf::from) else {
+        eprintln!("set TC_UI_SNAPSHOTS=<dir> to write the pictures");
+        return;
+    };
+    std::fs::create_dir_all(&directory).unwrap();
+    let session = texturecraft_engine::sample_session(1024, 256).unwrap();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1600.0, 960.0))
+        .with_pixels_per_point(1.0)
+        .wgpu()
+        .with_context_setup(texturecraft_ui_egui::framework::install_headless)
+        .build_eframe(|cc| TextureCraftApp::new(cc, session));
+    let save = |harness: &mut Harness<'_, TextureCraftApp>, name: &str| {
+        harness.run_steps(4);
+        let path = directory.join(format!("{name}.png"));
+        harness.render().unwrap().save(&path).unwrap();
+        eprintln!("wrote {}", path.display());
+    };
+    import_ui::ask(harness.state_mut(), ImportTask::path("/projects/Ring.file"));
+    save(&mut harness, "import-notice");
+    let progress = Arc::new(ImportProgress::new());
+    progress.report(0.47, Step::CookingGraphs { set: 2, of: 3 });
+    let (_keep, rx) = std::sync::mpsc::channel();
+    let started = harness.ctx.input(|i| i.time) - 83.0;
+    harness.state_mut().import = Some(ImportUi::Running { file: "Ring.file".into(), path: None, progress, rx, started });
+    save(&mut harness, "import-progress");
+    harness.state_mut().import =
+        Some(ImportUi::Failed { file: "Ring.file".into(), step: Step::CookingGraphs { set: 2, of: 3 }, error: "cannot read the mesh: example".into() });
+    save(&mut harness, "import-failed");
+    harness.state_mut().import = None;
+}

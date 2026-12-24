@@ -30,15 +30,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("camera.remove", "Remove camera", [], None, "{index? | name?}", has_cameras, remove),
         cmd!("camera.rename", "Rename camera", [], None, "{index? | name?, to}", has_cameras, rename),
-        cmd!("camera.bookmark1", "Go to camera 1", ["Viewport"], Some("Ctrl+1"), "{}", always, |s, _| bookmark(s, 0)),
-        cmd!("camera.bookmark2", "Go to camera 2", ["Viewport"], Some("Ctrl+2"), "{}", always, |s, _| bookmark(s, 1)),
-        cmd!("camera.bookmark3", "Go to camera 3", ["Viewport"], Some("Ctrl+3"), "{}", always, |s, _| bookmark(s, 2)),
-        cmd!("camera.bookmark4", "Go to camera 4", ["Viewport"], Some("Ctrl+4"), "{}", always, |s, _| bookmark(s, 3)),
-        cmd!("camera.bookmark5", "Go to camera 5", ["Viewport"], Some("Ctrl+5"), "{}", always, |s, _| bookmark(s, 4)),
-        cmd!("camera.bookmark6", "Go to camera 6", ["Viewport"], Some("Ctrl+6"), "{}", always, |s, _| bookmark(s, 5)),
-        cmd!("camera.bookmark7", "Go to camera 7", ["Viewport"], Some("Ctrl+7"), "{}", always, |s, _| bookmark(s, 6)),
-        cmd!("camera.bookmark8", "Go to camera 8", ["Viewport"], Some("Ctrl+8"), "{}", always, |s, _| bookmark(s, 7)),
-        cmd!("camera.bookmark9", "Go to camera 9", ["Viewport"], Some("Ctrl+9"), "{}", always, |s, _| bookmark(s, 8)),
+        cmd!("camera.bookmark1", "Go to camera 1", ["Viewport"], None, "{}", always, |s, _| bookmark(s, 0)),
+        cmd!("camera.bookmark2", "Go to camera 2", ["Viewport"], None, "{}", always, |s, _| bookmark(s, 1)),
+        cmd!("camera.bookmark3", "Go to camera 3", ["Viewport"], None, "{}", always, |s, _| bookmark(s, 2)),
+        cmd!("camera.bookmark4", "Go to camera 4", ["Viewport"], None, "{}", always, |s, _| bookmark(s, 3)),
+        cmd!("camera.bookmark5", "Go to camera 5", ["Viewport"], None, "{}", always, |s, _| bookmark(s, 4)),
+        cmd!("camera.bookmark6", "Go to camera 6", ["Viewport"], None, "{}", always, |s, _| bookmark(s, 5)),
+        cmd!("camera.bookmark7", "Go to camera 7", ["Viewport"], None, "{}", always, |s, _| bookmark(s, 6)),
+        cmd!("camera.bookmark8", "Go to camera 8", ["Viewport"], None, "{}", always, |s, _| bookmark(s, 7)),
+        cmd!("camera.bookmark9", "Go to camera 9", ["Viewport"], None, "{}", always, |s, _| bookmark(s, 8)),
         cmd!(
             "camera.view",
             "Fixed view",
@@ -504,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn number_shortcuts_go_to_the_first_nine_cameras() {
+    fn the_first_nine_cameras_can_be_bound_without_taking_the_number_keys() {
         let mut s = session();
         assert!(execute(&mut s, "camera.bookmark1", &Value::Null).is_err(), "no cameras yet");
         execute(&mut s, "camera.set", &json!({"yaw": 30})).unwrap();
@@ -519,7 +519,7 @@ mod tests {
         assert!(execute(&mut s, "camera.bookmark3", &Value::Null).is_err(), "empty slot");
         let ids: Vec<_> = crate::command_specs().iter().filter(|c| c.id.starts_with("camera.bookmark")).collect();
         assert_eq!(ids.len(), 9);
-        assert!(ids.iter().all(|c| c.shortcut.is_some()));
+        assert!(ids.iter().all(|c| c.bindable() && c.shortcut.is_none()));
     }
 
     #[test]

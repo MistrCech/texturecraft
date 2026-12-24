@@ -58,6 +58,8 @@ pub struct Mesh {
     /// xyz tangent, w bitangent sign.
     pub tangents: Vec<Vec4>,
     pub uvs: Vec<Vec2>,
+    /// Additional authored layouts, one coordinate per vertex. The working layout stays in `uvs`
+    pub extra_uvs: Vec<Vec<Vec2>>,
     /// RGBA vertex colors in 0..1 (glTF: linear; OBJ, PLY: as stored): one per vertex, or empty.
     pub colors: Vec<Vec4>,
     pub indices: Vec<u32>,
@@ -79,6 +81,50 @@ const QUAD_SECOND_MARK: u8 = 0b001;
 pub const MAX_UV: f32 = 1.0e6;
 
 impl Mesh {
+    /// Working layout followed by the additional source sets
+    pub fn uv_set_count(&self) -> usize {
+        usize::from(!self.uvs.is_empty()) + self.extra_uvs.len()
+    }
+
+    /// Copy the additional layouts after a vertex split, given each (old, new) index pair
+    pub fn remapped_extra_uvs(&self, vertices: impl ExactSizeIterator<Item = (u32, u32)>) -> Result<Vec<Vec<Vec2>>> {
+        if self.extra_uvs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut sets = vec![Vec::new(); self.extra_uvs.len()];
+        for set in &mut sets {
+            set.try_reserve_exact(vertices.len()).map_err(|e| GeomError::Invalid(format!("additional UV sets: {e}")))?;
+            set.resize(vertices.len(), Vec2::ZERO);
+        }
+
+        for (old, new) in vertices {
+            for (out, set) in sets.iter_mut().zip(&self.extra_uvs) {
+                let Some(uv) = out.get_mut(new as usize) else {
+                    return Err(GeomError::Invalid("invalid remapped vertex index".into()));
+                };
+
+                *uv = set.get(old as usize).copied().unwrap_or_default();
+            }
+        }
+
+        Ok(sets)
+    }
+
+    /// Reimport can reuse the cage and replay strokes when only the extra layouts changed
+    pub fn same_paint_geometry(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || (self.positions == other.positions
+                && self.normals == other.normals
+                && self.tangents == other.tangents
+                && self.uvs == other.uvs
+                && self.colors == other.colors
+                && self.indices == other.indices
+                && self.submeshes == other.submeshes
+                && self.materials == other.materials
+                && self.diagonals == other.diagonals)
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
     }
@@ -227,6 +273,11 @@ impl Mesh {
             )));
         }
 
+        for set in &self.extra_uvs {
+            if set.len() != n || set.iter().any(|uv| !uv.is_finite() || uv.abs().max_element() > MAX_UV) {
+                return Err(GeomError::Invalid("invalid additional UV set".into()));
+            }
+        }
         if !self.colors.is_empty() && self.colors.len() != n {
             return Err(GeomError::Invalid(format!("{} vertex colors for {n} vertices", self.colors.len())));
         }
@@ -539,6 +590,9 @@ impl Mesh {
         self.normals.push(self.normals.get(v).copied().unwrap_or(Vec3::Y));
         self.tangents.push(self.tangents.get(v).copied().unwrap_or(Vec4::new(1.0, 0.0, 0.0, 1.0)));
         self.uvs.push(self.uvs.get(v).copied().unwrap_or_default());
+        for set in &mut self.extra_uvs {
+            set.push(set.get(v).copied().unwrap_or_default());
+        }
         if !self.colors.is_empty() {
             self.colors.push(self.colors.get(v).copied().unwrap_or(Vec4::ONE));
         }
@@ -572,6 +626,15 @@ impl Mesh {
         self.normals.extend_from_slice(&other.normals);
         self.tangents.extend_from_slice(&other.tangents);
         self.uvs.extend_from_slice(&other.uvs);
+        // Missing sets follow the glTF reader's zero padding
+        self.extra_uvs.resize_with(self.extra_uvs.len().max(other.extra_uvs.len()), Vec::new);
+        for (index, set) in self.extra_uvs.iter_mut().enumerate() {
+            set.resize(base as usize, Vec2::ZERO);
+            if let Some(extra) = other.extra_uvs.get(index) {
+                set.extend_from_slice(extra);
+            }
+            set.resize(self.positions.len(), Vec2::ZERO);
+        }
         if !(self.colors.is_empty() && other.colors.is_empty()) {
             // Vertices of the side without colors become white.
             self.colors.resize(base as usize, Vec4::ONE);
@@ -617,6 +680,7 @@ impl Mesh {
             colors: Vec::new(),
             submeshes: vec![SubMesh { name: material.into(), material: 0, start: 0, count }],
             materials: vec![material.into()],
+            extra_uvs: Vec::new(),
             diagonals: Vec::new(),
         };
         if m.normals.len() != m.positions.len() {
@@ -1045,6 +1109,27 @@ mod tests {
         a.validate().unwrap();
         a.colors.pop();
         assert!(a.validate().is_err());
+    }
+
+    #[test]
+    fn extra_uv_sets_survive_splits_and_append_in_either_order() {
+        let mut m = quad();
+        m.extra_uvs.push(m.uvs.clone());
+        m.materials.push("second".into());
+        m.submeshes[0].count = 3;
+        m.submeshes.push(SubMesh { name: "second".into(), material: 1, start: 3, count: 3 });
+        let original: Vec<_> = m.indices.iter().map(|&i| m.uvs[i as usize]).collect();
+        m.map_material_uvs(1, |uv| uv + Vec2::X);
+        m.validate().unwrap();
+        assert_eq!(m.indices.iter().map(|&i| m.extra_uvs[0][i as usize]).collect::<Vec<_>>(), original);
+        let mut joined = quad();
+        let start = joined.vertex_count();
+        joined.append(&m);
+        joined.append(&quad());
+        joined.validate().unwrap();
+        assert_eq!(&joined.extra_uvs[0][start..start + m.vertex_count()], &m.extra_uvs[0]);
+        assert_eq!(joined.extra_uvs[0].first(), Some(&Vec2::ZERO));
+        assert_eq!(joined.extra_uvs[0].last(), Some(&Vec2::ZERO));
     }
 
     #[test]

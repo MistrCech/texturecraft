@@ -269,8 +269,7 @@ fn polygon_fill_boxes_survive_hostile_params() {
     }
 }
 
-/// Every command must return Ok or Err — never panic — for hostile params.
-/// Small texture and bake sizes retain the same command and parameter cases without a full-size bake per case.
+/// Every command returns Ok or Err, never a panic, for hostile params; small texture and bake sizes keep the cases without a full-size bake each
 #[test]
 fn panic_hunt() {
     let hostile = [
@@ -283,6 +282,7 @@ fn panic_hunt() {
         json!({"path": "/dev/null", "bytes": "!!not base64", "maxResolution": -1, "originalOnTop": "yes"}),
         json!({"bytes": [999, -1, "x"], "name": "", "measure": 7}),
         json!({"bytes": "iUhERg0KGgoAAAAAAAAAAAAAAAAAAAAAAAAA", "maxResolution": 128}),
+        json!({"ts": "all", "invertEnabled": 1, "enabled": "on", "maxFrontal": 1e30, "maxRear": 1e300}),
     ];
     for spec in command_specs() {
         if spec.id == "project.sample" {

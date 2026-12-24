@@ -66,10 +66,10 @@ fn identifier(name: &str) -> String {
 
 /// The binary USD file read back: per mesh material, the inputs of its UsdPreviewSurface that read a texture, and the number of texture shaders
 fn materials(bytes: &[u8], mesh_materials: &[String]) -> Vec<(BTreeMap<String, Read>, usize)> {
-    use craft_usd::scene::Val;
-    let layer = craft_usd::scene::read_layer(bytes).unwrap();
+    use craft::usd::scene::Val;
+    let layer = craft::usd::scene::read_layer(bytes).unwrap();
     let prim = |path: &str| layer.prims.iter().find(|p| p.path == path).unwrap_or_else(|| panic!("no prim {path}"));
-    let first = |prop: Option<&craft_usd::scene::Prop>| match prop.and_then(|p| p.value.as_ref()) {
+    let first = |prop: Option<&craft::usd::scene::Prop>| match prop.and_then(|p| p.value.as_ref()) {
         Some(Val::Tok(values)) => values.first().cloned().unwrap_or_default(),
         other => panic!("not a token or an asset: {other:?}"),
     };

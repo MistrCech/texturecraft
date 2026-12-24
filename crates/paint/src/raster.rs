@@ -112,14 +112,8 @@ impl StrokeCanvas {
     }
 
     fn add_stamp_with(&mut self, center: [f32; 2], source: Option<StampSource>, deposited: impl FnOnce(&TileImage, &[(u32, u32, f32)])) {
+        limit_stamp(&mut self.texels, self.limit.as_ref());
         let mut texels = std::mem::take(&mut self.texels);
-        if let Some((mask, invert)) = &self.limit {
-            for (x, y, strength) in &mut texels {
-                let factor = from_u16(mask.get(*x, *y)[0]);
-                *strength *= if *invert { 1.0 - factor } else { factor };
-            }
-        }
-
         let painted = match &mut self.pickup {
             Some(pickup) => pickup.stamp(&mut self.alpha, &texels, center, source, self.stamp_blending),
             None => {
@@ -142,6 +136,15 @@ impl StrokeCanvas {
 
         texels.clear();
         self.texels = texels;
+    }
+}
+
+fn limit_stamp(texels: &mut [(u32, u32, f32)], limit: Option<&(TileImage, bool)>) {
+    if let Some((mask, invert)) = limit {
+        for (x, y, strength) in texels {
+            let factor = from_u16(mask.get(*x, *y)[0]);
+            *strength *= if *invert { 1.0 - factor } else { factor };
+        }
     }
 }
 
@@ -1327,7 +1330,16 @@ mod tests {
         let texels = footprint(&context, &stamp);
         assert!(!texels.is_empty());
         assert!(texels.iter().all(|&(x, y, a)| (from_u16(canvas.alpha.get(x, y)[0]) - a.min(1.0)).abs() < 1e-4));
-        let uv = UvStamp { center: texturecraft_geom::glam::Vec2::splat(0.5), radius: 0.125, angle: 0.0, flow: 0.5, hardness: 0.9, seed: 0, source: None };
+        let uv = UvStamp {
+            clip: None,
+            center: texturecraft_geom::glam::Vec2::splat(0.5),
+            radius: 0.125,
+            angle: 0.0,
+            flow: 0.5,
+            hardness: 0.9,
+            seed: 0,
+            source: None,
+        };
         let mut c3 = StrokeCanvas::new(128, 128);
         rasterize_uv(&mut c3, &uv_buffer, context.shape, &[uv]);
         let texels = footprint_uv(&uv_buffer, context.shape, &uv);
@@ -2029,6 +2041,8 @@ mod tests {
 /// A dab in texture space (2D view painting): center and radius in UV units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UvStamp {
+    /// Half-open atlas bounds of the tile this part of a dab belongs to.
+    pub clip: Option<[u32; 4]>,
     pub center: texturecraft_geom::glam::Vec2,
     pub radius: f32,
     pub angle: f32,
@@ -2100,12 +2114,9 @@ pub fn rasterize_uv_unclipped(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, shape
 
 fn lay_uv(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, shape: Shape, stamps: &[UvStamp], islands_only: bool) {
     canvas.fit(gbuf);
-    for s in stamps {
-        let mut texels = std::mem::take(&mut canvas.texels);
-        let center = uv_texels(gbuf, shape, s, islands_only, &mut texels);
-        canvas.texels = texels;
-        if let Some(center) = center {
-            canvas.add_stamp(center, s.source);
+    for stamp in stamps {
+        if let Some(center) = uv_stamp_texels(&mut canvas.texels, gbuf, shape, stamp, islands_only) {
+            canvas.add_stamp(center, stamp.source);
         }
     }
 }
@@ -2113,37 +2124,65 @@ fn lay_uv(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, shape: Shape, stamps: &[U
 /// The texels one UV-space stamp reaches, `(x, y, alpha)`: what [`rasterize_uv`] lays for it, without laying it.
 pub fn footprint_uv(gbuf: &UvGBuffer, shape: Shape, stamp: &UvStamp) -> Vec<(u32, u32, f32)> {
     let mut texels = Vec::new();
-    uv_texels(gbuf, shape, stamp, true, &mut texels);
+    uv_stamp_texels(&mut texels, gbuf, shape, stamp, true);
     texels
 }
 
-/// Appends the texels `s` reaches to `texels` (on the texture set's islands only, when `islands_only`); its centre in
-/// texels, `None` for a stamp that is no stamp.
-fn uv_texels(gbuf: &UvGBuffer, shape: Shape, s: &UvStamp, islands_only: bool, texels: &mut Vec<(u32, u32, f32)>) -> Option<[f32; 2]> {
-    let (w, h) = (gbuf.width, gbuf.height);
-    if s.radius.is_nan() || s.radius <= 0.0 || !s.center.is_finite() {
+/// Smudge one mixed-resolution UV dab. Every tile part reads from the same pre-dab canvas.
+pub fn rasterize_uv_smudge(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, shape: Shape, source: Option<StampSource>, parts: impl IntoIterator<Item = UvStamp>) {
+    canvas.fit(gbuf);
+    let Some(mut pickup) = canvas.pickup.take() else { return };
+
+    let painted = pickup.dab(&mut canvas.alpha, source, canvas.stamp_blending, |gather| {
+        for part in parts {
+            let Some(center) = uv_stamp_texels(&mut canvas.texels, gbuf, shape, &part, true) else { continue };
+
+            limit_stamp(&mut canvas.texels, canvas.limit.as_ref());
+            gather(&canvas.texels, center);
+            canvas.texels.clear();
+        }
+    });
+
+    if painted {
+        for &(x, y, _) in pickup.deposits() {
+            canvas.touch(x, y);
+        }
+    }
+    canvas.pickup = Some(pickup);
+}
+
+/// Appends the texels `stamp` reaches to `texels` (on the texture set's islands only, when `islands_only`); its centre
+/// in texels, `None` for a stamp that is no stamp.
+fn uv_stamp_texels(texels: &mut Vec<(u32, u32, f32)>, gbuf: &UvGBuffer, shape: Shape, stamp: &UvStamp, islands_only: bool) -> Option<[f32; 2]> {
+    if stamp.radius.is_nan() || stamp.radius <= 0.0 || !stamp.center.is_finite() {
         return None;
     }
-    let (cx, cy, r) = (s.center.x * w as f32, s.center.y * h as f32, s.radius * w as f32);
-    let x0 = (cx - r * Stamp::PLANAR_RADIUS_SCALE).floor().max(0.0) as u32;
-    let x1 = ((cx + r * Stamp::PLANAR_RADIUS_SCALE).ceil().max(0.0) as u32).min(w);
-    let y0 = (cy - r * Stamp::PLANAR_RADIUS_SCALE).floor().max(0.0) as u32;
-    let y1 = ((cy + r * Stamp::PLANAR_RADIUS_SCALE).ceil().max(0.0) as u32).min(h);
-    let (sn, cs) = s.angle.to_radians().sin_cos();
-    let shape = shape.at_radius(r);
+
+    let (width, height) = (gbuf.width, gbuf.height);
+    let (cx, cy, radius) = (stamp.center.x * width as f32, stamp.center.y * height as f32, stamp.radius * width as f32);
+    let [left, top, right, bottom] = stamp.clip.unwrap_or([0, 0, width, height]);
+    let reach = radius * Stamp::PLANAR_RADIUS_SCALE;
+    let x0 = ((cx - reach).floor() as u32).max(left);
+    let x1 = ((cx + reach).ceil() as u32).min(width).min(right);
+    let y0 = ((cy - reach).floor() as u32).max(top);
+    let y1 = ((cy + reach).ceil() as u32).min(height).min(bottom);
+    let (sin, cos) = stamp.angle.to_radians().sin_cos();
+    let shape = shape.at_radius(radius);
     for y in y0..y1 {
         for x in x0..x1 {
-            if islands_only && gbuf.tri.get((y * w + x) as usize).copied().unwrap_or(NO_TRI) == NO_TRI {
+            if islands_only && gbuf.tri.get((y * width + x) as usize).copied().unwrap_or(NO_TRI) == NO_TRI {
                 continue;
             }
-            // Local frame with y up on screen (texel rows grow downward), as in the 3D view.
-            let (dx, dy) = ((x as f32 + 0.5 - cx) / r, (cy - y as f32 - 0.5) / r);
-            let (lx, ly) = (dx * cs + dy * sn, -dx * sn + dy * cs);
-            let a = shape.sample(lx, ly, s.hardness, s.seed) * s.flow;
-            if a > 0.0 {
-                texels.push((x, y, a));
+
+            // Orient the brush with y up while texel rows grow downward
+            let (dx, dy) = ((x as f32 + 0.5 - cx) / radius, (cy - y as f32 - 0.5) / radius);
+            let (brush_x, brush_y) = (dx * cos + dy * sin, -dx * sin + dy * cos);
+            let alpha = shape.sample(brush_x, brush_y, stamp.hardness, stamp.seed) * stamp.flow;
+            if alpha > 0.0 {
+                texels.push((x, y, alpha));
             }
         }
     }
+
     Some([cx, cy])
 }
