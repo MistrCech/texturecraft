@@ -6,12 +6,15 @@
 //!
 //! - **3D view**: the stroke's recorded camera becomes an orbit camera (its roll turned into the recorded points, an
 //!   off-centre projection shifted out, its near plane kept) on a view [`VIEWPORT_HEIGHT`] pixels high; the pen's
-//!   points feed a [`texturecraft_paint::Stroke`] (picking, lazy mouse, spacing along the surface, jitter drawn from
-//!   the stroke's seed as the file's app draws it), picking only the set's own triangles; a dab with no direction to
-//!   follow turned so its up looks straight up on the recorded view, roll included (measured: a logo stamped on a
-//!   surface tilted across and up the view sat 2° off with the view's up projected along the normal, the error of the
-//!   project 18 % lower level); a size on the texture in the UVs of the tile where the stroke starts, at the density of
-//!   the triangle there.
+//!   points feed a [`texturecraft_paint::Stroke`] (picking, lazy mouse, jitter drawn from the stroke's seed as the
+//!   file's app draws it), picking only the set's own triangles (measured: a pen landing on every set's paints where the
+//!   reference has nothing); the step to each next dab measured on the tangent plane at the last one and walked on the
+//!   view ([`Stroke::stepped_on_view`], measured on five projects: counted along the line in space between the pen's
+//!   hits, every bolt hole a small brush crossed took a pile of dabs for its depth, and counted on the view alone, a
+//!   wall turned from the view took too few); a dab with no direction to follow turned so its up looks straight up on
+//!   the recorded view, roll included (measured: a logo stamped on a surface tilted across and up the view sat 2° off
+//!   with the view's up projected along the normal, the error of the project 18 % lower level); a size on the texture
+//!   in the UVs of the tile where the stroke starts, at the density of the triangle there.
 //! - **2D view**: dabs walked along the path in the view's UVs, at the texels of the tile the stroke starts on, each
 //!   laid in the texels of the tile it lands on at that tile's size, jittered from the stroke's seed, laid on every
 //!   texel they reach, between the islands too, by [`texturecraft_paint::rasterize_uv_unclipped`] (measured: a blurred
@@ -73,7 +76,7 @@ use texturecraft_paint::{
 };
 use texturecraft_texel::TileImage;
 
-/// Height of the view 3D-view strokes are placed on, in pixels: only how finely the pen's path is followed.
+/// Height of the view 3D-view strokes are placed on, in pixels: the scale the pen's path is followed at.
 pub const VIEWPORT_HEIGHT: f32 = 2048.0;
 /// 2D-view steps run this much short of `spacing × 2R` (measured on a long stroke; not explained).
 const UV_STEP: f32 = 0.99986;
@@ -1206,7 +1209,7 @@ fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStrok
             .map_or_else(|| set.mesh_radius(brush), |w| brush.radius * w),
         _ => set.mesh_radius(brush),
     };
-    let mut pen = Stroke::new(&settings, &set.mesh).seeded(seeded(brush, stroke)).level_with(camera.right());
+    let mut pen = Stroke::new(&settings, &set.mesh).seeded(seeded(brush, stroke)).level_with(camera.right()).stepped_on_view();
     pen.radius = radius * size_scale;
     let copies = if copies { symmetry(stroke) } else { Vec::new() };
     let mut laid = 0usize;

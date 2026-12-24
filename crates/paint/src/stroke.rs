@@ -10,6 +10,10 @@ use crate::brush::{Alignment, BrushSettings, pressure_scale};
 use crate::jitter::{Jittered, SeededJitter, StrokeRandom};
 use crate::stamp_source::StampSource;
 
+mod view_walk;
+
+use view_walk::ViewWalk;
+
 /// Scene access for picking.
 pub struct PickCtx<'a> {
     pub mesh: &'a Mesh,
@@ -128,6 +132,10 @@ pub struct Stroke {
     last_step: Option<f32>,
     /// A view's right the stamps keep level with ([`Stroke::level_with`]); `None`: the camera's up projected.
     level: Option<Vec3>,
+    /// Stamps are stepped on the view ([`Stroke::stepped_on_view`]), not along the line between the hits in space.
+    on_view: bool,
+    /// Where such a walk stands.
+    view: Option<ViewWalk>,
     /// Every stamp emitted so far (for replay, inspect and tests).
     pub stamps: Vec<Stamp>,
 }
@@ -170,6 +178,8 @@ impl Stroke {
             random: None,
             last_step: None,
             level: None,
+            on_view: false,
+            view: None,
             stamps: Vec::new(),
         }
     }
@@ -215,7 +225,11 @@ impl Stroke {
         }
 
         let mut stamps = Vec::new();
-        self.feed(ctx, sample, pressure, 0, &mut stamps);
+        if self.on_view {
+            self.walk_view(ctx, sample, pressure, &mut stamps);
+        } else {
+            self.feed(ctx, sample, pressure, 0, &mut stamps);
+        }
         self.finish(stamps)
     }
 
@@ -242,6 +256,7 @@ impl Stroke {
     pub fn lift(&mut self) {
         self.last = None;
         self.lazy = None;
+        self.view = None;
     }
 
     /// Add symmetry copies and retain the resulting stamps for the stroke.
