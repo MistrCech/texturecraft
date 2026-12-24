@@ -1097,3 +1097,29 @@ fn an_opening_wider_than_a_seam_stays_open() {
     let wall = wall();
     assert!(SetMesh::new(&ReplayScene::square(&wall, 0, RES)).unwrap().pick.is_none());
 }
+
+#[test]
+fn steps_sharing_a_tip_s_pixels_share_its_image() {
+    let pixels = || Arc::from(vec![0.0, 0.5, 1.0, 0.25]);
+    let mut a = step(PaintMode::Paint, vec![]);
+    a.brush.tip = ReplayTip::Image { width: 2, height: 2, values: pixels() };
+    let b = a.clone();
+    // the same values in pixels of their own: an image of their own
+    let mut c = a.clone();
+    c.brush.tip = ReplayTip::Image { width: 2, height: 2, values: pixels() };
+    let steps = [a, b, c];
+    let mut tips = TipImages::default();
+    tips.make(&steps);
+    let image = |s: &ReplayStep| Ready::of(s, &tips).unwrap().tip.image.unwrap();
+    assert!(Arc::ptr_eq(&image(&steps[0]), &image(&steps[1])));
+    assert!(!Arc::ptr_eq(&image(&steps[0]), &image(&steps[2])));
+    // the image a step's tip makes alone
+    let alone = Tip::of(&steps[0].brush).unwrap().image.unwrap();
+    assert!(alone.mip_pixels().eq(image(&steps[0]).mip_pixels()));
+    // pixels that do not fill the image: the same error, made or not
+    let mut bad = steps[0].clone();
+    bad.brush.tip = ReplayTip::Image { width: 2, height: 2, values: Arc::from(vec![1.0; 3]) };
+    tips.make(std::slice::from_ref(&bad));
+    assert_eq!(Ready::of(&bad, &tips).err().as_deref(), Some("the brush tip image is empty"));
+    assert_eq!(Ready::of(&bad, &TipImages::default()).err().as_deref(), Some("the brush tip image is empty"));
+}

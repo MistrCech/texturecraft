@@ -386,22 +386,68 @@ impl SetMesh {
 struct Tip {
     alpha: BrushAlpha,
     hardness: f32,
-    image: Option<AlphaImage>,
+    image: Option<Arc<AlphaImage>>,
     /// A dynamic alpha's stamps, laid in turn (empty: every dab lays the tip).
-    cycle: Vec<AlphaImage>,
+    cycle: Vec<Arc<AlphaImage>>,
     drawn_start: bool,
 }
 
-fn tip_image(width: u32, height: u32, values: &[f32]) -> Result<AlphaImage, String> {
-    AlphaImage::from_pixels(width as usize, height as usize, values).ok_or_else(|| "the brush tip image is empty".to_string())
+/// Tip images made for a job's steps, by the pixels they are made from (their address and count, width and height):
+/// steps share their tips' pixels (one project's biggest mask: 1301 steps, 5 tips), and a tip made per step stretched
+/// its image and built its mips again each time.
+#[derive(Default)]
+struct TipImages(HashMap<(usize, usize, u32, u32), Option<Arc<AlphaImage>>>);
+
+/// Tip images kept besides a batch's own.
+const TIP_IMAGES_KEPT: usize = 64;
+
+impl TipImages {
+    fn key(width: u32, height: u32, values: &Arc<[f32]>) -> (usize, usize, u32, u32) {
+        (values.as_ptr() as usize, values.len(), width, height)
+    }
+
+    /// Makes the tip images of `steps` not made yet, side by side; past [`TIP_IMAGES_KEPT`], forgets the others.
+    fn make(&mut self, steps: &[ReplayStep]) {
+        let mut wanted = HashMap::new();
+        for step in steps {
+            for tip in std::iter::once(&step.brush.tip).chain(&step.brush.cycle) {
+                if let ReplayTip::Image { width, height, values } = tip {
+                    wanted.entry(TipImages::key(*width, *height, values)).or_insert((*width, *height, values));
+                }
+            }
+        }
+        if self.0.len() + wanted.len() > TIP_IMAGES_KEPT {
+            self.0.retain(|key, _| wanted.contains_key(key));
+        }
+        let todo: Vec<_> = wanted.into_iter().filter(|(key, _)| !self.0.contains_key(key)).collect();
+        let made: Vec<_> = todo
+            .into_par_iter()
+            .map(|(key, (width, height, values))| (key, AlphaImage::from_pixels(width as usize, height as usize, values).map(Arc::new)))
+            .collect();
+        self.0.extend(made);
+    }
+
+    /// The image of a tip's `width × height` `values`: the one made, or made now.
+    fn get(&self, width: u32, height: u32, values: &Arc<[f32]>) -> Result<Arc<AlphaImage>, String> {
+        let made = match self.0.get(&TipImages::key(width, height, values)) {
+            Some(made) => made.clone(),
+            None => AlphaImage::from_pixels(width as usize, height as usize, values).map(Arc::new),
+        };
+        made.ok_or_else(|| "the brush tip image is empty".to_string())
+    }
 }
 
 impl Tip {
     fn of(brush: &ReplayBrush) -> Result<Tip, String> {
+        Tip::with(brush, &TipImages::default())
+    }
+
+    /// `brush`'s tip, its images from `images` where they are made.
+    fn with(brush: &ReplayBrush, images: &TipImages) -> Result<Tip, String> {
         let mut cycle = Vec::with_capacity(brush.cycle.len());
         for stamp in &brush.cycle {
             match stamp {
-                ReplayTip::Image { width, height, values } => cycle.push(tip_image(*width, *height, values)?),
+                ReplayTip::Image { width, height, values } => cycle.push(images.get(*width, *height, values)?),
                 ReplayTip::Round { .. } => return Err("a dynamic alpha's stamp is not an image".into()),
             }
         }
@@ -409,13 +455,13 @@ impl Tip {
         match &brush.tip {
             ReplayTip::Round { hardness } => Ok(Tip { alpha: BrushAlpha::Round, hardness: *hardness, image: None, cycle, drawn_start }),
             ReplayTip::Image { width, height, values } => {
-                Ok(Tip { alpha: BrushAlpha::Round, hardness: 0.5, image: Some(tip_image(*width, *height, values)?), cycle, drawn_start })
+                Ok(Tip { alpha: BrushAlpha::Round, hardness: 0.5, image: Some(images.get(*width, *height, values)?), cycle, drawn_start })
             }
         }
     }
 
     fn shape(&self) -> Shape<'_> {
-        Shape::new(self.alpha, None, self.image.as_ref(), Default::default())
+        Shape::new(self.alpha, None, self.image.as_deref(), Default::default())
     }
 
     /// Where a stroke with `seed` starts the cycle.
@@ -427,7 +473,7 @@ impl Tip {
     fn shape_of(&self, seed: u32, start: usize) -> Shape<'_> {
         match self.cycle.len() {
             0 => self.shape(),
-            n => Shape::new(self.alpha, None, self.cycle.get((seed as usize).wrapping_add(start) % n), Default::default()),
+            n => Shape::new(self.alpha, None, self.cycle.get((seed as usize).wrapping_add(start) % n).map(|i| &**i), Default::default()),
         }
     }
 
@@ -448,7 +494,7 @@ impl Tip {
             .into_iter()
             .zip(&self.cycle)
             .filter(|(g, _)| !g.is_empty())
-            .map(|(g, image)| (Shape::new(self.alpha, None, Some(image), Default::default()), g))
+            .map(|(g, image)| (Shape::new(self.alpha, None, Some(&**image), Default::default()), g))
             .collect()
     }
 }
@@ -510,6 +556,7 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
     // strokes laid ahead at once; each holds a canvas of the set's size until its commit
     let ahead = rayon::current_num_threads().clamp(1, 16);
     let pieces = |s: &ReplayStep| s.strokes.len() + s.paths.len();
+    let mut tips = TipImages::default();
     let mut k = 0;
     while k < job.steps.len() {
         // the batch: steps k..end, up to `ahead` strokes (at least one step); a smudge step alone
@@ -526,7 +573,8 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
             }
         }
         let batch = &job.steps[k..end];
-        let ready: Vec<Result<Ready, String>> = batch.par_iter().map(Ready::of).collect();
+        tips.make(batch);
+        let ready: Vec<Result<Ready, String>> = batch.par_iter().map(|step| Ready::of(step, &tips)).collect();
         // what to lay: the strokes, then the paths, of each step up to the first that is not ready
         let todo: Vec<Piece> = batch
             .iter()
@@ -621,8 +669,8 @@ struct Paint {
 
 impl Ready {
     /// `step` ready to lay; the first error of its tip, sources, stencil and projection, in that order.
-    fn of(step: &ReplayStep) -> Result<Ready, String> {
-        let tip = Tip::of(&step.brush)?;
+    fn of(step: &ReplayStep, tips: &TipImages) -> Result<Ready, String> {
+        let tip = Tip::with(&step.brush, tips)?;
         if step.mode == PaintMode::Smudge {
             return Ok(Ready { tip, paint: None });
         }
