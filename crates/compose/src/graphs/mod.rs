@@ -46,8 +46,9 @@ pub use kept::KeptCooks;
 use once::Slots;
 
 /// Largest side a graph is rendered at: renders of larger texture sets are sampled up. A guard of ours (memory and
-/// time; a decompiled generator holds gigabytes at 4K), not a measured rule.
-pub const MAX_SIDE: usize = 2048;
+/// time), not a measured rule. Graphs with fine grain look different at another size, so a 4K texture set needs its
+/// graphs at 4K; the web build, with 4 GB of memory at most, keeps 2K.
+pub const MAX_SIDE: usize = if cfg!(target_arch = "wasm32") { 2048 } else { 4096 };
 
 /// Parsed graphs kept for re-rendering with other values.
 const PARSED_KEPT: usize = 32;

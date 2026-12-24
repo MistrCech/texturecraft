@@ -21,6 +21,13 @@ fn env<'a>(baked: &'a BakedMaps, images: &'a ImageStore) -> RenderEnv<'a> {
 }
 
 #[test]
+fn a_4k_texture_set_renders_its_graphs_at_4k() {
+    assert_eq!(RenderEnv::side_for((1024, 512)), 1024);
+    assert_eq!(RenderEnv::side_for((4096, 4096)), 4096);
+    assert_eq!(RenderEnv::side_for((8192, 4096)), 4096);
+}
+
+#[test]
 fn a_render_keeps_its_outputs_and_is_found_again_without_rendering() {
     let s = store(&[COLOUR]);
     let (baked, images) = (BakedMaps::default(), ImageStore::default());
