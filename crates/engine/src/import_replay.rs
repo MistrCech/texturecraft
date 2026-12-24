@@ -15,7 +15,7 @@
 //! - **2D view**: dabs walked along the path in the view's UVs, at the texels of the tile the stroke starts on, each
 //!   laid in the texels of the tile it lands on at that tile's size, jittered from the stroke's seed, laid on every
 //!   texel they reach, between the islands too, by [`texturecraft_paint::rasterize_uv_unclipped`] (measured: a blurred
-//!   mask over a narrow island of Mayu Tora reaches its full value at the island's border only with the paint past it).
+//!   mask over a narrow island of one mesh reaches its full value at the island's border only with the paint past it).
 //! - **Symmetry**: copies of either view's dabs are the recorded matrix applied once more per copy. A 3D-view copy is
 //!   laid on the mesh; a 2D-view copy is a 2D-view dab again, at the UV of the surface its place on the mesh
 //!   ([`texturecraft_paint::UvStamp::on_mesh`]) moves to (measured: laid on the mesh, a copy in a narrow throat
@@ -153,7 +153,7 @@ fn replay_jobs(
 }
 
 /// How near each other, as a share of the scene's radius, two pieces' open edges' corners lie for the pen to pick the
-/// pieces as one surface (measured on Mayu Tora: the lips' pieces meet along seams whose corners lie up to 5e-5 of the
+/// pieces as one surface (measured on one project: the lips' pieces meet along seams whose corners lie up to 5e-5 of the
 /// radius apart, the next open corners 3e-4 and more; through a seam's crack, a pixel wide on a view close to the
 /// face, the pen reached the inside of the mouth, where the reference has no paint).
 const SEAM_SHARE: f32 = 1e-4;
@@ -1116,8 +1116,8 @@ impl ViewCamera {
     }
 }
 
-/// A perspective projection's near plane (OpenGL depth, −1 … 1): the pen picks what lies beyond it (measured on Mayu
-/// Tora: over a surface 0.017 from the eye, inside the orbit camera's own near plane of 0.01 of the scene's radius but
+/// A perspective projection's near plane (OpenGL depth, −1 … 1): the pen picks what lies beyond it (measured on one
+/// project: over a surface 0.017 from the eye, inside the orbit camera's own near plane of 0.01 of the scene's radius but
 /// beyond the recorded 0.0104, the pen reached through to a mouth decal behind it; the reference has none of that
 /// paint, and the error of its colour drops with the recorded plane). `None` for a projection with no plane in front of
 /// the eye.
@@ -1196,7 +1196,7 @@ fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStrok
             brush.radius * camera.view_height()
         }
         // a size on the texture: UVs of the tile, at the density of the triangle where the stroke starts (measured on
-        // Mayu Tora's irises, whose triangles hold far more UV than the set's average: at its density their gradients'
+        // one project's irises, whose triangles hold far more UV than the set's average: at its density their gradients'
         // strokes ran some three texels (at 512) too wide)
         SizeSpace::Texture => stroke
             .points
@@ -1326,13 +1326,13 @@ fn uv_copy(set: &SetMesh, d: &UvStamp, on: &Stamp, m: &Mat4) -> Option<UvStamp> 
 
 /// A 2D-view stroke's dabs in order (see [`lay_uv_stroke`]), without symmetry copies.
 fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke) -> Vec<UvStamp> {
-    // a size on the texture, the lazy string and the step off the islands are lengths in UVs (measured on Mayu Tora's
+    // a size on the texture, the lazy string and the step off the islands are lengths in UVs (measured on one project's
     // second tile, half its block's side: the size by its throat's gradient, the string by its ears' stripes)
     let per_uv = stroke.points.first().map_or(set.texels_per_uv(), |p| set.texels_per_uv_at(Vec2::from_array(p.position)));
     let (width, height) = (set.width as f32, set.height as f32);
     // the path is walked in the 2D view, where every UV tile is one unit whatever its texels, at the texels of the
     // tile the stroke starts on; a dab is laid in the texels of the tile it lands on. A stroke crossing into a tile of
-    // another size goes on straight there, at that tile's size (measured on Mayu Tora: the irises' gradients, drawn
+    // another size goes on straight there, at that tile's size (measured on one project: the irises' gradients, drawn
     // as lines from the first tile across the half-sized second). A set without tiles walks its texels.
     let walk = |uv: Vec2| if set.atlas.is_some() { uv * per_uv } else { set.uv_texel(uv) };
     let laid = |at: Vec2, r: f32| {
@@ -1347,7 +1347,7 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
     let points = trail(&points, stroke.lazy * per_uv);
     let (settings, _) = settings(brush, 0.0);
     // a size on the view: a share of the 2D view's height, taken as the tile's side, the file keeping no zoom of that
-    // view (measured on Mayu Tora's first tile: its erasers' straight lines cut the stripes' edges where the
+    // view (measured on one project's first tile: its erasers' straight lines cut the stripes' edges where the
     // reference has them, about a texel off at 512 in the mesh's units)
     let radius = match brush.size_space {
         SizeSpace::Texture | SizeSpace::Viewport => brush.radius * per_uv,
@@ -1358,7 +1358,7 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
         let (x, y) = (p.x.floor(), p.y.floor());
         x >= 0.0 && y >= 0.0 && x < width && y < height && set.gbuf.tri.get(set.index(x as u32, y as u32)).is_some_and(|t| *t != NO_TRI)
     };
-    // a dab whose centre is off the islands is laid when it reaches one (measured on Mayu Tora: the discs beside its
+    // a dab whose centre is off the islands is laid when it reaches one (measured on one project: the discs beside its
     // irises take their dark tops from a line drawn just above them, between the islands)
     let reaches = |at: Vec2, r: f32| {
         let (p, r) = laid(at, r);

@@ -3069,7 +3069,7 @@ fn graph_region(
         let given_orig = match job {
             // under the measured rules a mask outside the islands holds what its fills and graphs give there (read at the
             // nearest island texel's surface), and the nearest island texel's paint: a filter blurring a line painted
-            // along an island's border keeps it strongest at the border, as the reference does (measured on Mayu Tora's
+            // along an island's border keeps it strongest at the border, as the reference does (measured on one project's
             // scleras, whose gradient is such a line blurred), not fading into an empty outside
             Job::Mask(mask) if !padding.is_empty() && inp.project.rules.blend.is_measured() => {
                 let mut given = padded(&orig, comps, &padding);
@@ -8558,8 +8558,8 @@ mod tests {
     #[test]
     fn a_mask_filter_reads_a_one_to_one_graph_at_the_nearest_island_texel_outside_the_islands() {
         // a graph laid on 1:1 reading the UV mask is white on the island and black beyond it; the reference app's filter
-        // reads it at the nearest island texel there, so a blur keeps it white up to the border (measured on Mayu
-        // Tora's paw pads, a UV border distance blurred)
+        // reads it at the nearest island texel there, so a blur keeps it white up to the border (measured on one
+        // project's paw pads, a UV border distance blurred)
         let mut graphs = GraphStore::default();
         let pass = graphs.add_text("format 3\nsize 64\nnode 1 input idx=0 gray=1\nnode 2 levels_mid in=@1\noutput out 2\n");
         let blur = graphs.add_text("format 3\nsize 64\nnode 1 input idx=0\nnode 2 box_blur in=@1 intensity=8\noutput out 2\n");

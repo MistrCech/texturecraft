@@ -58,7 +58,7 @@ pub enum BlendRules {
 
 /// Under [`BlendRules::Measured`] a prefiltered graph fill's footprint counts as this share of the texel: 2^-0.9, the
 /// mip level 0.9 sharper than the texel's own. Measured with `verify` against the stored results of three projects
-/// (T-Shirt, USV2_BadDragon, Normal Baggy Techware; tiled fabric graphs): in each the error is least at a level
+/// (each with tiled fabric graphs): in each the error is least at a level
 /// 0.9 to 1.0 sharper and grows on both sides (0.7, 1.25). Height mean error 2.31, 1.87, 1.82 at the texel's own
 /// level against 0.50, 0.60, 0.46 at this one.
 pub const MEASURED_GRAPH_FOOTPRINT: f32 = 0.535_886_7;

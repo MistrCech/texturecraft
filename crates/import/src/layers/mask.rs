@@ -487,7 +487,7 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
                 // changes nothing, as if hidden
                 self.placeholder(Some(&fill.header), "reference (no anchor)", "the reference reads no anchor", false, Status::Exact);
             }
-            // An alpha-matted read of the layer's own content anchor (the logo masks of USV2_BadDragon): the original
+            // An alpha-matted read of the layer's own content anchor (one project's logo masks): the original
             // matches only as the anchor's coverage, which over a covered stack is full. TextureCraft evaluates the mask
             // before the content, so the anchor would read its default grey: full coverage instead.
             ProjectSource::Reference(r) if r.alpha_matte != 0 && r.anchor_uid.is_some_and(|u| self.own_content.contains(&u)) => {
