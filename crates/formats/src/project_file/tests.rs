@@ -1287,7 +1287,7 @@ fn saving_a_parameter_edit_does_not_reattach_the_old_graph_pixels() {
     assert_eq!(loaded.graphs.use_cook_key(&use_), Some(key.clone()), "the existing use is still available to Undo");
     assert_eq!(save_project_bytes(&loaded).unwrap(), save_project_bytes(&original).unwrap());
 
-    let env = RenderEnv { baked: &BakedMaps::default(), images: &ImageStore::default(), side: 8, signed: false };
+    let env = RenderEnv { baked: &BakedMaps::default(), images: &ImageStore::default(), size: [8; 2], signed: false };
     edited.graphs.cook_for(use_.clone(), &updated, &env, &[]).unwrap();
     let fresh = edited.graphs.use_cook_key(&use_).unwrap();
     assert_ne!(fresh, key);

@@ -546,7 +546,8 @@ impl CompositeProgram {
     }
 
     fn try_compile_prepared_inputs(inputs: &Inputs<'_>, region: Option<CompositeRegion>, saved: bool) -> Result<Self, &'static str> {
-        let mut graphs = CompositeGraphs::new(inputs.graphs, inputs.baked, inputs.images, (inputs.gbuf.width, inputs.gbuf.height));
+        let tiled = inputs.project.texture_set(inputs.ts).is_ok_and(|set| set.tile_grid().is_some());
+        let mut graphs = CompositeGraphs::new(inputs.graphs, inputs.baked, inputs.images, (inputs.gbuf.width, inputs.gbuf.height), tiled);
         if saved {
             graphs = graphs.saved_snapshot();
         }

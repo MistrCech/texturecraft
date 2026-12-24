@@ -297,7 +297,12 @@ impl Inputs<'_> {
 
     /// What graphs of this set are rendered with.
     fn render_env(&self) -> RenderEnv<'_> {
-        RenderEnv { baked: self.baked, images: self.images, side: RenderEnv::side_for((self.gbuf.width, self.gbuf.height)), signed: false }
+        RenderEnv {
+            baked: self.baked,
+            images: self.images,
+            size: RenderEnv::size_for((self.gbuf.width, self.gbuf.height), self.tile_grid().is_some()),
+            signed: false,
+        }
     }
 
     /// The cook graph `g` shows for layer or effect `id` (read for `channel`) through `projection`; None for a graph
@@ -319,7 +324,7 @@ impl Inputs<'_> {
                 .map(|(x0, y0, side)| {
                     let mut cook = tile_cook(self, g, &[], (0, 0, size.0), (x0, y0, side));
                     if g.reads_uv_mask() {
-                        cook.given.push((graphs::UV_MASK_GIVEN, self.uv_mask((x0, y0, side, side), side as usize)));
+                        cook.given.push((graphs::UV_MASK_GIVEN, self.uv_mask((x0, y0, side, side), [side as usize; 2])));
                     }
                     cook
                 })
@@ -327,23 +332,23 @@ impl Inputs<'_> {
             return self.graphs.cook_tiles_for(use_, g, &self.render_env(), size, &tiles);
         }
         let env = self.render_env();
-        let given: Vec<(u32, Tex)> = g.reads_uv_mask().then(|| (graphs::UV_MASK_GIVEN, self.uv_mask((0, 0, size.0, size.1), env.side))).into_iter().collect();
+        let given: Vec<(u32, Tex)> = g.reads_uv_mask().then(|| (graphs::UV_MASK_GIVEN, self.uv_mask((0, 0, size.0, size.1), env.size))).into_iter().collect();
         self.graphs.cook_for(use_, g, &env, &given)
     }
 
-    /// The set's UV mask over atlas region `(x0, y0, w, h)` at `side` × `side` (nearest texel): white where one of its
+    /// The set's UV mask over atlas region `(x0, y0, w, h)` at `across` × `down` (nearest texel): white where one of its
     /// triangles covers the texel's centre, black elsewhere.
-    fn uv_mask(&self, (x0, y0, w, h): (u32, u32, u32, u32), side: usize) -> Tex {
+    fn uv_mask(&self, (x0, y0, w, h): (u32, u32, u32, u32), [across, down]: [usize; 2]) -> Tex {
         let g = self.gbuf;
-        let px = (0..side * side)
+        let px = (0..across * down)
             .map(|i| {
-                let x = x0 + ((i % side) as u64 * u64::from(w) / side as u64) as u32;
-                let y = y0 + ((i / side) as u64 * u64::from(h) / side as u64) as u32;
+                let x = x0 + ((i % across) as u64 * u64::from(w) / across as u64) as u32;
+                let y = y0 + ((i / across) as u64 * u64::from(h) / down as u64) as u32;
                 let on = x < g.width && g.tri.get((y * g.width + x) as usize).is_some_and(|t| *t != NO_TRI);
                 if on { [1.0, 1.0, 1.0, 1.0] } else { [0.0, 0.0, 0.0, 1.0] }
             })
             .collect();
-        Tex { w: side, h: side, px }
+        Tex { w: across, h: down, px }
     }
 }
 
@@ -3095,7 +3100,7 @@ fn graph_region(
         // multiplying the height by 1.296 leaves the flat surface where it was)
         env.signed =
             own.is_some_and(|c| c.kind() == ChannelKind::Signed && graph.output_for(c).flatten().is_some_and(|output| graph.float_outputs.contains(output)));
-        let side = env.side;
+        let [across, down] = env.size;
         let working = inp.graphs.working_inputs(&graph.key);
         let n = (w * h) as usize;
         let at = |data: &[f32], i: usize, k: usize| data.get(i * comps + k).copied().unwrap_or(0.0);
@@ -3111,7 +3116,7 @@ fn graph_region(
                 others.insert(*c, padded(&values, 4, &padding));
             }
         }
-        let to_side = |t: Tex| if (t.w, t.h) == (side, side) { t } else { Tex::from_fn(side, side, |u, v| t.sample(u, v)) };
+        let to_size = |t: Tex| if (t.w, t.h) == (across, down) { t } else { Tex::from_fn(across, down, |u, v| t.sample(u, v)) };
         let mut given: Vec<(u32, Tex)> = Vec::new();
         let mut next_anchor = 0;
         for (k, input) in &graph.inputs {
@@ -3192,7 +3197,7 @@ fn graph_region(
                 inp.graphs.cook_tiles_for(use_.clone(), graph, &env, size, &tiles)
             }
             None => {
-                let given: Vec<(u32, Tex)> = given.into_iter().map(|(k, image)| (k, to_side(image))).collect();
+                let given: Vec<(u32, Tex)> = given.into_iter().map(|(k, image)| (k, to_size(image))).collect();
                 inp.graphs.cook_for(use_.clone(), graph, &env, &given)
             }
         };

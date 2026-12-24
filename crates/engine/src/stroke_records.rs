@@ -27,7 +27,7 @@ impl Session {
         let env = texturecraft_compose::graphs::RenderEnv {
             baked: self.doc.baked.get(&ts).unwrap_or(&empty),
             images: &self.images,
-            side: texturecraft_compose::graphs::RenderEnv::side_for(set.block_size()),
+            size: texturecraft_compose::graphs::RenderEnv::size_for(set.block_size(), true),
             signed: false,
         };
         source::render(&mut jobs, &self.doc.graphs, &env);

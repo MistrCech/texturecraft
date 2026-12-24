@@ -1130,8 +1130,9 @@ fn render_brush_sources(
         }
     }
     let images = images.store();
-    let side = texturecraft_compose::graphs::RenderEnv::side_for((resolution, resolution));
-    let env = texturecraft_compose::graphs::RenderEnv { baked, images: &images, side, signed: false };
+    // a brush's stamp is square, whatever the set
+    let size = texturecraft_compose::graphs::RenderEnv::size_for((resolution, resolution), true);
+    let env = texturecraft_compose::graphs::RenderEnv { baked, images: &images, size, signed: false };
     crate::replay::source::render(&mut stack.jobs, &store, &env);
 }
 

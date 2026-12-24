@@ -433,8 +433,8 @@ pub fn channel_to_graph(kind: ChannelKind, v: [f32; 3], linear: bool) -> [f32; 3
 pub struct RenderEnv<'a> {
     pub baked: &'a BakedMaps,
     pub images: &'a ImageStore,
-    /// The side the graph is rendered at.
-    pub side: usize,
+    /// Texels across and down the graph is rendered at.
+    pub size: [usize; 2],
     /// The graph filters a signed channel (height) through one of its [`GraphRef::float_outputs`]: what it reads of the
     /// stack and what it gives are laid over 0..1 (as a cook keeps them) only outside the graph, which sees the signed
     /// values.
@@ -442,9 +442,17 @@ pub struct RenderEnv<'a> {
 }
 
 impl RenderEnv<'_> {
-    /// The render side for a texture set of `size`.
-    pub fn side_for(size: (u32, u32)) -> usize {
-        (size.0.max(size.1) as usize).clamp(1, MAX_SIDE)
+    /// The render size for a texture set of `size`: the set's own (halved until it fits the limit), as the reference app
+    /// renders a graph in the shape of its set, so a noise as fine as a texel stays that fine both ways; square, of the
+    /// longer side, for a set of several UV tiles (`tiled`), whose tiles each show the whole render.
+    pub fn size_for(size: (u32, u32), tiled: bool) -> [usize; 2] {
+        let (w, h) = (size.0.max(1) as usize, size.1.max(1) as usize);
+        let longer = w.max(h);
+        if tiled || w == h {
+            return [longer.min(MAX_SIDE); 2];
+        }
+        let over = longer.div_ceil(MAX_SIDE);
+        [(w / over).max(1), (h / over).max(1)]
     }
 }
 
@@ -457,19 +465,19 @@ fn per_value(t: &mut Tex, map: impl Fn(f32) -> f32) {
     t.px.iter_mut().flat_map(|p| p.iter_mut().take(3)).for_each(|v| *v = map(*v));
 }
 
-/// `t` at `side` × `side` (nearest texel).
-fn at_side(t: &Tex, side: usize) -> Tex {
-    if (t.w, t.h) == (side, side) {
+/// `t` at `width` × `height` (nearest texel).
+fn at_size(t: &Tex, [width, height]: [usize; 2]) -> Tex {
+    if (t.w, t.h) == (width, height) {
         return t.clone();
     }
     let (w, h) = (t.w.max(1), t.h.max(1));
-    let px = (0..side * side)
+    let px = (0..width * height)
         .map(|i| {
-            let (x, y) = ((i % side) * w / side, (i / side) * h / side);
+            let (x, y) = ((i % width) * w / width, (i / width) * h / height);
             t.px.get(y * w + x).copied().unwrap_or([0.0, 0.0, 0.0, 1.0])
         })
         .collect();
-    Tex { w: side, h: side, px }
+    Tex { w: width, h: height, px }
 }
 
 /// One UV tile of a UV-tiled set as a graph cooked tile by tile is cooked for it (see [`GraphStore::cook_tiles_for`]): the
@@ -997,7 +1005,7 @@ impl GraphStore {
         true
     }
 
-    /// The key of `g`'s cook at `env.side`, given the images a filter reads (`given`, by input index). It holds the
+    /// The key of `g`'s cook at `env.size`, given the images a filter reads (`given`, by input index). It holds the
     /// graph runtime's [`texturecraft_graph::versions::EPOCH`] and the versions of the node kinds the graph uses, but
     /// not [`texturecraft_graph::versions::TOOLCHAIN`]. The reference evaluator takes its maths from one library.
     /// A host accelerator adds its own version to newly computed results. `None` for graphs nested too deeply.
@@ -1008,7 +1016,10 @@ impl GraphStore {
 
     fn reference_key(&self, g: &GraphRef, env: &RenderEnv, given: &[(u32, Tex)]) -> Option<String> {
         let mut h = StableHash::new();
-        h.str("cook").u64(u64::from(texturecraft_graph::versions::EPOCH)).u64(env.side as u64);
+        h.str("cook").u64(u64::from(texturecraft_graph::versions::EPOCH)).u64(env.size[0] as u64);
+        if env.size[1] != env.size[0] {
+            h.str("height").u64(env.size[1] as u64);
+        }
         if !self.digest(&mut h, g, env, 0) {
             return None;
         }
@@ -1068,6 +1079,17 @@ impl GraphStore {
         Ok(g)
     }
 
+    /// The plan of graph `key` rendered at `width` × `height`: its own, or for a render that is not square one of that shape
+    /// (what a node reads as its graph's size, and every size relative to it, follows the shape).
+    fn shaped(&self, key: &str, [width, height]: [usize; 2]) -> Result<Arc<PreparedGraph>, String> {
+        let plan = self.parsed(key)?;
+        if width == height {
+            return Ok(plan);
+        }
+        let text = self.texts.get(key).ok_or_else(|| format!("the text of graph {key} is not in the project"))?;
+        plans::shaped(key, text, plan.size, [width, height])
+    }
+
     /// The cook of `g` (no stack inputs, or with them in `given`), from the cache or rendered now. Errors say why
     /// there is none.
     pub fn cook(&self, g: &GraphRef, env: &RenderEnv, given: &[(u32, Tex)]) -> Result<(String, Arc<Cooked>), String> {
@@ -1086,7 +1108,8 @@ impl GraphStore {
         // render budget that another cook needing this same key may already hold.
         let restored = self.cooks.cooks.get_or_load_own_pool(&key, || once::wait_outside(pool.as_deref(), || self.restore_cook(g, &key)).transpose());
         let got = restored.unwrap_or_else(|| {
-            let _share = if depth == 0 { self.parsed(&g.key).ok().map(|plan| budget::acquire(budget::estimate(&plan, env.side))) } else { None };
+            let _share =
+                if depth == 0 { self.parsed(&g.key).ok().map(|plan| budget::acquire(budget::estimate(&plan, env.size[0].max(env.size[1])))) } else { None };
             // Another renderer may have filled the slot in the meantime.
             self.cooks.cooks.get_or_fill_own_pool(&key, || once::wait_outside(pool.as_deref(), || self.fill_cook(g, env, given, depth, &key, accelerator)))
         });
@@ -1152,7 +1175,7 @@ impl GraphStore {
         let name = trace_name(&g.name);
         self.cooks.renders.fetch_add(1, Ordering::Relaxed);
         if let Some(emit) = &trace {
-            (emit.line)(format!("Graph {name:?}: preparing {} px cook ({key})", env.side));
+            (emit.line)(format!("Graph {name:?}: preparing {}×{} px cook ({key})", env.size[0], env.size[1]));
         }
         let cooked = self.render(g, env, given, depth, trace.clone(), accelerator);
         if let Some(emit) = &trace {
@@ -1191,7 +1214,7 @@ impl GraphStore {
         let mut h = StableHash::new();
         h.str("tiled cook").u64(u64::from(size.0)).u64(u64::from(size.1));
         for tile in tiles {
-            match self.cook(g, &RenderEnv { side: tile.side as usize, ..*env }, &tile.given) {
+            match self.cook(g, &RenderEnv { size: [tile.side as usize; 2], ..*env }, &tile.given) {
                 Ok((key, cooked)) => {
                     h.u64(u64::from(tile.origin.0)).u64(u64::from(tile.origin.1)).u64(u64::from(tile.side)).str(&key);
                     parts.push((tile, cooked));
@@ -1230,9 +1253,9 @@ impl GraphStore {
         trace: Option<CookTrace>,
         accelerator: Option<Arc<dyn GraphAccelerator>>,
     ) -> Result<(Cooked, outputs::OutputKeys), String> {
-        let side = env.side;
+        let size = env.size;
         let pool = self.pool();
-        let plan = self.parsed(&g.key)?;
+        let plan = self.shaped(&g.key, size)?;
         let mut graph = plan.instance(g.seed);
         for binding in parameter_bindings(&plan, &g.params) {
             match binding {
@@ -1275,23 +1298,23 @@ impl GraphStore {
         let uv_mask = given.iter().find(|(k, _)| *k == UV_MASK_GIVEN).map(|(_, t)| t);
         for (k, input) in g.inputs.iter().filter(|(k, _)| needed(k)) {
             match input {
-                GraphInput::Baked(m) => put(*k, baked_tex(env.baked, *m, side, pool.as_deref())),
-                GraphInput::Constant(c) => put(*k, Tex::solid(side, side, [c[0], c[1], c[2], 1.0])),
+                GraphInput::Baked(m) => put(*k, baked_tex(env.baked, *m, size, pool.as_deref())),
+                GraphInput::Constant(c) => put(*k, Tex::solid(size[0], size[1], [c[0], c[1], c[2], 1.0])),
                 GraphInput::Image(name) => {
                     if let Some(img) = env.images.get(name) {
-                        put(*k, sampled_tex(side, pool.as_deref(), |u, v| img.sample(u, v)));
+                        put(*k, sampled_tex(size, pool.as_deref(), |u, v| img.sample(u, v)));
                     }
                 }
                 GraphInput::UvMask => {
                     if let Some(mask) = uv_mask {
-                        put(*k, at_side(mask, side));
+                        put(*k, at_size(mask, size));
                     }
                 }
                 GraphInput::Nested(inner) if depth < MAX_GRAPH_NESTING && !inner.reads_stack() => {
                     let mask: Vec<(u32, Tex)> = uv_mask.filter(|_| inner.reads_uv_mask()).map(|t| (UV_MASK_GIVEN, t.clone())).into_iter().collect();
                     let (_, cooked) = self.cook_at(inner, &RenderEnv { signed: false, ..*env }, &mask, depth + 1)?;
                     let out = cooked.output(inner.output.as_deref()).ok_or_else(|| format!("graph {} has no output {:?}", inner.name, inner.output))?;
-                    put(*k, sampled_tex(side, pool.as_deref(), |u, v| sample(out, u, v)));
+                    put(*k, sampled_tex(size, pool.as_deref(), |u, v| sample(out, u, v)));
                 }
                 // read black: what a stack input reads is given by the compositor
                 GraphInput::Nested(_) | GraphInput::Stack { .. } | GraphInput::StackAlpha { .. } | GraphInput::Anchor { .. } => {}
@@ -1311,7 +1334,7 @@ impl GraphStore {
         let profiler = trace.map(|emit| {
             let graph = trace_name(&g.name).to_owned();
             (emit.line)(format!("Graph {graph:?}: evaluating {nodes} nodes"));
-            let profile = profiling::CookProfiler::new(emit, graph, g, side, accelerator.is_some());
+            let profile = profiling::CookProfiler::new(emit, graph, g, size[0].max(size[1]), accelerator.is_some());
             Arc::new(profile) as Arc<dyn texturecraft_graph::profile::Profiler>
         });
         let ec = EvalContext {
@@ -1323,7 +1346,7 @@ impl GraphStore {
             accelerator,
             ..EvalContext::default()
         };
-        let mut outs = evaluate(&graph, &ec, side, images, given, &names)?;
+        let mut outs = evaluate(&graph, &ec, size[0], images, given, &names)?;
         if env.signed {
             outs.iter_mut().filter(|(name, _)| g.float_outputs.contains(*name)).for_each(|(_, t)| per_value(t, |v| (v + 1.0) * 0.5));
         }
@@ -1426,11 +1449,12 @@ fn reads_grey(graph: &GraphInstance<'_>, idx: u32) -> bool {
 
 /// Evaluates `graph` with `images`. A graph that reads a given input as grey and is given colour there runs once for
 /// each of red, green and blue, each as a grey image, and the results make up the colour (measured against the
-/// reference app with filters on base colour: 14 of the 16 filters that came out grey matched this way).
+/// reference app with filters on base colour: 14 of the 16 filters that came out grey matched this way). `width` is the
+/// render's; its height follows the plan's shape.
 fn evaluate(
     graph: &GraphInstance<'_>,
     ec: &EvalContext,
-    side: usize,
+    width: usize,
     images: Vec<Option<Tex>>,
     given: &[(u32, Tex)],
     outputs: &[&str],
@@ -1442,7 +1466,7 @@ fn evaluate(
         .collect();
     if colour.is_empty() {
         // (the images handed over: the runtime holds them without a copy)
-        return graph.evaluate_owned(ec, side, images, outputs).map_err(|e| e.to_string());
+        return graph.evaluate_owned(ec, width, images, outputs).map_err(|e| e.to_string());
     }
     let mut merged: BTreeMap<String, Tex> = BTreeMap::new();
     for c in 0..3 {
@@ -1452,7 +1476,7 @@ fn evaluate(
                 t.px.iter_mut().for_each(|p| *p = [p[c], p[c], p[c], p[3]]);
             }
         }
-        for (name, t) in graph.evaluate_owned(ec, side, one, outputs).map_err(|e| e.to_string())? {
+        for (name, t) in graph.evaluate_owned(ec, width, one, outputs).map_err(|e| e.to_string())? {
             match merged.get_mut(&name) {
                 Some(m) if (m.w, m.h) == (t.w, t.h) => m.px.iter_mut().zip(&t.px).for_each(|(a, b)| {
                     if let (Some(slot), Some(v)) = (a.get_mut(c), b.get(c)) {
@@ -1469,31 +1493,31 @@ fn evaluate(
     Ok(merged)
 }
 
-/// `texel` at `side` × `side`, worked out on the graph's pool. The caller often waits for a render on a plain thread
+/// `texel` at `width` × `height`, worked out on the graph's pool. The caller often waits for a render on a plain thread
 /// ([`once::wait_outside`]) while its own worker blocks: work sent from there to the shared pool never runs once every
 /// worker of that pool waits for a render.
-fn sampled_tex(side: usize, pool: Option<&ThreadPool>, texel: impl Fn(f32, f32) -> [f32; 4] + Sync) -> Tex {
+fn sampled_tex([width, height]: [usize; 2], pool: Option<&ThreadPool>, texel: impl Fn(f32, f32) -> [f32; 4] + Sync) -> Tex {
     match pool {
-        Some(pool) => pool.install(|| Tex::from_fn(side, side, &texel)),
-        None => Tex::from_fn(side, side, texel),
+        Some(pool) => pool.install(|| Tex::from_fn(width, height, &texel)),
+        None => Tex::from_fn(width, height, texel),
     }
 }
 
-/// A baked map as a graph reads it, at `side` (normal maps with green pointing down, as the graph's own normals).
-fn baked_tex(baked: &BakedMaps, map: BakedMap, side: usize, pool: Option<&ThreadPool>) -> Tex {
+/// A baked map as a graph reads it, at `across` × `down` (normal maps with green pointing down, as the graph's own normals).
+fn baked_tex(baked: &BakedMaps, map: BakedMap, [across, down]: [usize; 2], pool: Option<&ThreadPool>) -> Tex {
     let [r, g, b] = map.neutral();
-    let mut tex = Tex::solid(side, side, [r, g, b, 1.0]);
-    let Some(data) = baked.maps.get(&map).filter(|_| side > 0) else { return tex };
+    let mut tex = Tex::solid(across, down, [r, g, b, 1.0]);
+    let Some(data) = baked.maps.get(&map).filter(|_| across > 0 && down > 0) else { return tex };
 
     // Match BakedMaps::sample's integer nearest-texel mapping. The source map and
     // horizontal sampling offsets are the same for every output row.
     let width = u64::from(baked.resolution.max(1));
     let height = u64::from(baked.height(map).max(1));
     let components = map.components();
-    let columns: Vec<_> = (0..side).map(|x| (x as u64 * width / side as u64) as usize).collect();
+    let columns: Vec<_> = (0..across).map(|x| (x as u64 * width / across as u64) as usize).collect();
     let normal = map == BakedMap::Normal;
     let row = |(y, pixels): (usize, &mut [[f32; 4]])| {
-        let start = (y as u64 * height / side as u64 * width) as usize;
+        let start = (y as u64 * height / down as u64 * width) as usize;
         for (p, x) in pixels.iter_mut().zip(&columns) {
             let Some(i) = (start + x).checked_mul(components) else { continue };
             if components == 3 {
@@ -1507,10 +1531,10 @@ fn baked_tex(baked: &BakedMaps, map: BakedMap, side: usize, pool: Option<&Thread
     };
     // A compositor worker can be waiting for this cook. Use the graph's pool
     // so preparing its inputs never waits on the compositor's pool.
-    if let Some(pool) = pool.filter(|_| side >= 256) {
-        pool.install(|| tex.px.par_chunks_mut(side).with_min_len(32).enumerate().for_each(row));
+    if let Some(pool) = pool.filter(|_| across.max(down) >= 256) {
+        pool.install(|| tex.px.par_chunks_mut(across).with_min_len(32).enumerate().for_each(row));
     } else {
-        tex.px.chunks_mut(side).enumerate().for_each(row);
+        tex.px.chunks_mut(across).enumerate().for_each(row);
     }
     tex
 }

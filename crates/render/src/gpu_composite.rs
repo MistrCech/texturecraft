@@ -94,10 +94,11 @@ pub struct CompositeGraphs<'a> {
 }
 
 impl<'a> CompositeGraphs<'a> {
-    pub fn new(store: &'a GraphStore, baked: &'a BakedMaps, images: &'a ImageStore, size: (u32, u32)) -> Self {
+    /// The cooks of a set of `size` texels (`tiled`: an atlas of UV tiles).
+    pub fn new(store: &'a GraphStore, baked: &'a BakedMaps, images: &'a ImageStore, size: (u32, u32), tiled: bool) -> Self {
         Self {
             store,
-            env: RenderEnv { baked, images, side: RenderEnv::side_for(size), signed: false },
+            env: RenderEnv { baked, images, size: RenderEnv::size_for(size, tiled), signed: false },
             prepared_stack: true,
             disk_reads: true,
             saved_snapshot: false,

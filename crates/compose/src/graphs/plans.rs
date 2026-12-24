@@ -44,6 +44,27 @@ pub(super) fn get(key: &str, text: &Arc<str>) -> Result<Arc<PreparedGraph>, Stri
     Ok(plan)
 }
 
+/// The plan of `text` (nominal size `nominal`) in the shape of `width` × `height`.
+pub(super) fn shaped(key: &str, text: &str, nominal: usize, [width, height]: [usize; 2]) -> Result<Arc<PreparedGraph>, String> {
+    // the nominal width stays: sizes written absolute are read against it
+    let down = nominal.saturating_mul(height).checked_div(width).unwrap_or(nominal).max(1);
+    let mut shaped = String::with_capacity(text.len() + 8);
+    let mut sized = false;
+    for line in text.split_inclusive('\n') {
+        // the graph's own size line stands before its subgraphs
+        if !sized && line.starts_with("size ") {
+            sized = true;
+            shaped.push_str(&format!("size {nominal} {down}\n"));
+        } else {
+            shaped.push_str(line);
+        }
+    }
+    if !sized {
+        shaped.insert_str(0, &format!("size {nominal} {down}\n"));
+    }
+    get(&format!("{key} {nominal}x{down}"), &shaped.into())
+}
+
 impl Plans {
     fn get(&mut self, key: &str, text: &Arc<str>) -> Option<Arc<PreparedGraph>> {
         let index = self.entries.iter().position(|entry| entry.key == key && (Arc::ptr_eq(&entry.text, text) || entry.text == *text))?;

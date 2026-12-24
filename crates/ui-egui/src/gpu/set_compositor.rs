@@ -561,7 +561,8 @@ impl SetCompositor {
         }
         let empty = Default::default();
         let baked = session.doc.baked.get(&ts).unwrap_or(&empty);
-        let mut graphs = CompositeGraphs::new(&session.doc.graphs, baked, &session.images, cache.size).resident_only();
+        let tiled = project.texture_set(ts).is_ok_and(|set| set.tile_grid().is_some());
+        let mut graphs = CompositeGraphs::new(&session.doc.graphs, baked, &session.images, cache.size, tiled).resident_only();
         if self.graph_key.is_some_and(|previous| previous != graph_key && previous.mesh == graph_key.mesh && previous.size == graph_key.size) {
             graphs = graphs.without_stack_results();
         }
