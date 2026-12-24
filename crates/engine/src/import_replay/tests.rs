@@ -686,6 +686,47 @@ fn projection_painting_lays_its_image_grey_on_the_view() {
     }
 }
 
+#[test]
+fn projected_images_are_read_on_the_surface_the_stroke_painted() {
+    // two walls side by side on the same UVs, the mesh's last triangles owning the texels
+    let copies = |painted_first: bool| {
+        let mut m = Mesh::default();
+        let mut wall_at = |x: f32| {
+            let corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(a, b)| Vec3::new(x + a, b, 0.0));
+            quad(&mut m, corners, [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)].map(|(u, v)| Vec2::new(u, v)));
+        };
+        let (painted, other) = (0.0, 1.5);
+        for x in if painted_first { [painted, other] } else { [other, painted] } {
+            wall_at(x);
+        }
+        m.submeshes = vec![SubMesh { name: "walls".into(), material: 0, start: 0, count: m.indices.len() as u32 }];
+        m.materials = wall().materials;
+        m
+    };
+    // white left of the painted wall's middle, black from there on, spanning the view
+    let image = ReplayStencil {
+        image: StencilImage::Image { width: 8, height: 1, values: Arc::from(vec![1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]) },
+        matrix: [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 1.0],
+    };
+    let painted = |painted_first: bool, projected: bool| {
+        let mut s = step(PaintMode::Paint, vec![stroke(camera(Vec3::Y), &[[-0.1, 0.0], [0.1, 0.0]])]);
+        s.brush.radius = 0.3;
+        if projected {
+            s.projection = Some(image.clone())
+        } else {
+            s.stencil = Some(image.clone())
+        }
+        let out = replay(&copies(painted_first), &[job_of(s)]);
+        [RES / 4, RES * 3 / 4].map(|x| mask_at(&out[0], x, RES / 2))
+    };
+    for projected in [true, false] {
+        let own = painted(false, projected);
+        assert!(own[0].1 > 0.5, "the wall under the pen owns its texels: {own:?}");
+        assert!(own[1].0 < 0.01, "black right of the middle: {own:?}");
+        assert_eq!(painted(true, projected), own, "another wall owns them");
+    }
+}
+
 /// A path on the wall through `anchors` (mesh x, y) with the handles given between them (`out`, `in` per piece).
 fn path_of(anchors: &[[f32; 2]], handles: &[[[f32; 2]; 2]]) -> ReplayPath {
     let p = |a: [f32; 2]| [a[0], a[1], 0.0];

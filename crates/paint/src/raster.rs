@@ -1,7 +1,7 @@
 //! Stamps → stroke alpha in texture space. Every texel whose surface point lies inside a
 //! stamp's oriented volume receives paint, so UV seams are seamless by construction.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use rayon::prelude::*;
 
@@ -35,6 +35,9 @@ pub struct StrokeCanvas {
     /// Clone and smudge: the channel values the stroke carries.
     pub pickup: Option<Pickup>,
     stamp_blending: StampBlending,
+    /// Per texel index, how strongly the strongest stamp so far painted the texel and where on the mesh
+    /// ([`StrokeCanvas::keep_places`]).
+    places: Option<HashMap<u32, (f32, Vec3)>>,
     /// The stamp being added: `(x, y, alpha)` per texel (reused between stamps).
     texels: Vec<(u32, u32, f32)>,
 }
@@ -48,8 +51,23 @@ impl StrokeCanvas {
             limit: None,
             pickup: None,
             stamp_blending: StampBlending::Normal,
+            places: None,
             texels: Vec::new(),
         }
+    }
+
+    /// Keep where on the mesh the world stamps laid from now on reach each texel. Only a mesh whose surfaces share
+    /// texels needs it; on any other nothing is kept.
+    pub fn keep_places(mut self) -> Self {
+        self.places = Some(HashMap::new());
+        self
+    }
+
+    /// The place on the mesh the stroke's strongest stamp painted at texel `(x, y)`, when the canvas keeps places
+    /// ([`StrokeCanvas::keep_places`]). `None` stands for the texel's G-buffer surface.
+    pub fn place(&self, x: u32, y: u32) -> Option<Vec3> {
+        let (_, place) = self.places.as_ref()?.get(&(y * self.alpha.width() + x))?;
+        Some(*place)
     }
 
     pub fn with_stamp_blending(mut self, stamp_blending: StampBlending) -> Self {
@@ -60,26 +78,27 @@ impl StrokeCanvas {
     /// Start over when the canvas is not the size of `gbuf`.
     fn fit(&mut self, gbuf: &UvGBuffer) {
         if (self.alpha.width(), self.alpha.height()) != (gbuf.width, gbuf.height) {
-            *self = StrokeCanvas::new(gbuf.width, gbuf.height).with_stamp_blending(self.stamp_blending);
+            let places = self.places.as_ref().map(|_| HashMap::new());
+            *self = StrokeCanvas { places, ..StrokeCanvas::new(gbuf.width, gbuf.height).with_stamp_blending(self.stamp_blending) };
         }
     }
 
-    /// Multiply the stroke's coverage by `factor(x, y)` (clamped to 0..1) on every texel it touched: a stencil limiting
-    /// the stroke as a whole ([`crate::stencil`]).
-    pub fn scale(&mut self, factor: impl Fn(u32, u32) -> f32 + Sync) {
+    /// Multiply the stroke's coverage by `factor(self, x, y)` (clamped to 0..1) on every texel it touched: a stencil
+    /// limiting the stroke as a whole ([`crate::stencil`]).
+    pub fn scale(&mut self, factor: impl Fn(&StrokeCanvas, u32, u32) -> f32 + Sync) {
         let (width, height) = (self.alpha.width(), self.alpha.height());
-        let alpha = &self.alpha;
+        let canvas = &*self;
         let scaled: Vec<((u32, u32), Vec<u16>)> = self
             .dirty
             .par_iter()
             .filter_map(|&(tx, ty)| {
-                let mut data = alpha.tile(tx, ty)?.to_vec();
+                let mut data = canvas.alpha.tile(tx, ty)?.to_vec();
                 for (i, v) in data.iter_mut().enumerate() {
                     let (x, y) = (tx * TILE + i as u32 % TILE, ty * TILE + i as u32 / TILE);
                     if *v == 0 || x >= width || y >= height {
                         continue;
                     }
-                    let f = factor(x, y);
+                    let f = factor(canvas, x, y);
                     *v = to_u16(from_u16(*v) * if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 });
                 }
                 Some(((tx, ty), data))
@@ -323,6 +342,20 @@ pub fn rasterize_with_stencil(canvas: &mut StrokeCanvas, context: &RasterCtx, st
             let sample = |position, alpha, owner| ProjectedDab::sample(stencil, position, alpha, owner);
             let parts = scan.scan(stamp, &triangles, &sample);
             add_projected_stamp(canvas, context, stencil, parts, stamp.source);
+        } else if context.gbuf.shared_surfaces
+            && let Some(mut places) = canvas.places.take()
+        {
+            let mut hits = Vec::new();
+            let center = scan.placed_footprint(stamp, &triangles, &mut hits);
+            for (x, y, (alpha, place)) in hits {
+                canvas.texels.push((x, y, alpha));
+                let kept = places.entry(y * context.gbuf.width + x).or_insert((alpha, place));
+                if alpha > kept.0 {
+                    *kept = (alpha, place);
+                }
+            }
+            canvas.places = Some(places);
+            canvas.add_stamp(center, stamp.source);
         } else {
             let center = scan.footprint(stamp, &triangles, &mut canvas.texels);
             canvas.add_stamp(center, stamp.source);
@@ -338,6 +371,18 @@ pub fn footprint(context: &RasterCtx, stamp: &Stamp) -> Vec<(u32, u32, f32)> {
     let mut triangles = Vec::new();
     if scan.triangles(stamp, &mut triangles) {
         scan.footprint(stamp, &triangles, &mut texels);
+    }
+    texels
+}
+
+/// [`footprint`] with the place on the mesh each texel is painted at: where surfaces share a texel, the one the stamp
+/// reaches with the stronger alpha.
+pub fn placed_footprint(context: &RasterCtx, stamp: &Stamp) -> Vec<(u32, u32, (f32, Vec3))> {
+    let mut texels = Vec::new();
+    let scan = Scan::new(context);
+    let mut triangles = Vec::new();
+    if scan.triangles(stamp, &mut triangles) {
+        scan.placed_footprint(stamp, &triangles, &mut texels);
     }
     texels
 }
@@ -378,7 +423,15 @@ impl<'c, 'a> Scan<'c, 'a> {
     }
 
     fn footprint(&self, stamp: &Stamp, triangles: &[u32], texels: &mut Vec<(u32, u32, f32)>) -> [f32; 2] {
-        let parts = self.scan(stamp, triangles, &|_, alpha, _| Some(alpha));
+        self.gather(self.scan(stamp, triangles, &|_, alpha, _| Some(alpha)), |alpha| *alpha, texels)
+    }
+
+    fn placed_footprint(&self, stamp: &Stamp, triangles: &[u32], texels: &mut Vec<(u32, u32, (f32, Vec3))>) -> [f32; 2] {
+        self.gather(self.scan(stamp, triangles, &|place, alpha, _| Some((alpha, place))), |(alpha, _)| *alpha, texels)
+    }
+
+    /// Joins a stamp's hits into `texels`, one per texel, and gives its center texel.
+    fn gather<T>(&self, parts: Vec<TriTexels<T>>, alpha: impl Fn(&T) -> f32, texels: &mut Vec<(u32, u32, T)>) -> [f32; 2] {
         let center = Nearest::center(parts.iter().map(|(_, nearest, _)| nearest), self.context.gbuf.width);
         let mut has_non_owner_coverage = false;
         for (found, _, non_owner_coverage) in parts {
@@ -388,7 +441,7 @@ impl<'c, 'a> Scan<'c, 'a> {
 
         if has_non_owner_coverage {
             // Apply the strongest coverage once per texel before blending this stamp
-            texels.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)).then(b.2.total_cmp(&a.2)));
+            texels.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)).then_with(|| alpha(&b.2).total_cmp(&alpha(&a.2))));
             texels.dedup_by_key(|t| (t.0, t.1));
         }
 

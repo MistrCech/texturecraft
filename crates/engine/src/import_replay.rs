@@ -72,7 +72,7 @@ use texturecraft_paint::jitter::{Jittered, StrokeRandom, cycle_start};
 use texturecraft_paint::{
     Alignment, BrushAlpha, BrushSettings, ChannelTexels, CommitSource, Facing, PickCtx, RasterCtx, Reach, Ribbon, RibbonTiling, SeededJitter, Shape,
     SpaceCurve, SpacePiece, Staging, Stamp, Stroke, StrokeCanvas, UvStamp, ViewStencil, commit_layer, commit_layer_texels, commit_mask, commit_mask_texels,
-    footprint, footprint_uv, pressure_scale, rasterize, rasterize_ribbon_at, rasterize_uv_unclipped, smudge_in_place,
+    footprint, footprint_uv, placed_footprint, pressure_scale, rasterize, rasterize_ribbon_at, rasterize_uv_unclipped, smudge_in_place,
 };
 use texturecraft_texel::TileImage;
 
@@ -529,13 +529,13 @@ impl OnView<'_> {
         }
     }
 
-    /// Texel `(x, y)` on the view (y up): normalised device coordinates through a camera, texture coordinates in the 2D
-    /// view; `None` off the set or behind the camera.
-    fn at(&self, x: u32, y: u32) -> Option<Vec2> {
+    /// Texel `(x, y)` on the view (y up), where `canvas` painted it: normalised device coordinates through a camera,
+    /// texture coordinates in the 2D view; `None` off the set or behind the camera.
+    fn at(&self, canvas: &StrokeCanvas, x: u32, y: u32) -> Option<Vec2> {
         match self {
             OnView::Mesh(set, view_projection) => {
-                let surface = set.gbuf.surface(&set.mesh, set.index(x, y))?;
-                let clip = *view_projection * surface.pos.extend(1.0);
+                let place = canvas.place(x, y).or_else(|| Some(set.gbuf.surface(&set.mesh, set.index(x, y))?.pos))?;
+                let clip = *view_projection * place.extend(1.0);
                 (clip.w > 1e-6).then(|| Vec2::new(clip.x / clip.w, clip.y / clip.w))
             }
             OnView::Texture(set) => Some(set.view_place(x, y)),
@@ -547,7 +547,7 @@ impl OnView<'_> {
 /// camera).
 fn through(set: &SetMesh, stroke: &ReplayStroke, stencil: &ViewStencil, canvas: &mut StrokeCanvas) {
     let on = OnView::of(set, stroke);
-    canvas.scale(|x, y| on.at(x, y).map_or(0.0, |p| stencil.at(p)));
+    canvas.scale(|canvas, x, y| on.at(canvas, x, y).map_or(0.0, |p| stencil.at(p)));
 }
 
 /// Lays every step of `job` into its target. A stroke's or a path's dabs do not depend on what earlier strokes painted,
@@ -620,13 +620,13 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
                 match (&paint.projection, job.target) {
                     (Some(image), ReplayTarget::Mask(id)) => {
                         let on = OnView::of(set, stroke);
-                        let grey = |x: u32, y: u32| Some((on.at(x, y).map_or(0.0, |p| image.at(p)), 1.0));
+                        let grey = |x: u32, y: u32| Some((on.at(&canvas, x, y).map_or(0.0, |p| image.at(p)), 1.0));
                         commit_mask_texels(&mut pixels, id, set.size(), &grey, source(step, &canvas, 1.0));
                     }
                     _ => {
                         // projection on content: each channel's image where the texel lies on the view; else texel for texel
                         let reading = match step.placed {
-                            Some(m) => Reading::View(OnView::of(set, stroke), Mat3::from_cols_array(&m)),
+                            Some(m) => Reading::View(OnView::of(set, stroke), &canvas, Mat3::from_cols_array(&m)),
                             None => Reading::Places(places),
                         };
                         commit(&mut pixels, set, job.target, step, &canvas, &paint.sources, &reading)
@@ -708,6 +708,10 @@ impl Piece<'_> {
     fn lay(&self, set: &SetMesh) -> Laid {
         let (step, tip, sources) = (self.step, self.tip, &self.paint.sources);
         let mut canvas = StrokeCanvas::new(set.width, set.height);
+        if self.paint.stencil.is_some() || self.paint.projection.is_some() || step.placed.is_some() {
+            // the view's image is read where the stroke painted, on whichever of the surfaces sharing a texel
+            canvas = canvas.keep_places();
+        }
         let places = match self.what {
             Laying::Stroke(stroke) => {
                 // a material with its own coverage is a stamp: read in the square of the last dab reaching the texel
@@ -821,7 +825,7 @@ enum Reading<'a> {
     Places(HashMap<usize, Place>),
     /// Projection painting on content: where the texel lies on the stroke's view, through the matrix to the image's
     /// place (y up); nothing outside the image or behind the camera.
-    View(OnView<'a>, Mat3),
+    View(OnView<'a>, &'a StrokeCanvas, Mat3),
 }
 
 impl Reading<'_> {
@@ -835,8 +839,8 @@ impl Reading<'_> {
                     source.at_texel(kind, x, y, size)
                 }
             },
-            Reading::View(on, to_image) => {
-                let ndc = on.at(x, y)?;
+            Reading::View(on, canvas, to_image) => {
+                let ndc = on.at(canvas, x, y)?;
                 let p = *to_image * Vec3::new(ndc.x, ndc.y, 1.0);
                 // the image's rows run down
                 let uv = [p.x, 1.0 - p.y];
@@ -867,11 +871,9 @@ fn dab_places(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, dabs: &[Stamp]) -> 
             continue;
         }
         dab.clear();
-        let texels = footprint(&raster_ctx(set, brush, set.center, tip.shape_of(d.seed, 0)), d);
-        for (x, y, _) in texels {
-            let i = set.index(x, y);
-            let Some(surface) = set.gbuf.surface(&set.mesh, i) else { continue };
-            let off = surface.pos - d.center;
+        let texels = placed_footprint(&raster_ctx(set, brush, set.center, tip.shape_of(d.seed, 0)), d);
+        for (x, y, (_, place)) in texels {
+            let off = place - d.center;
             let (u, v) = (0.5 + off.dot(d.tangent) / (2.0 * d.radius), 0.5 - off.dot(d.bitangent) / (2.0 * d.radius));
             dab.insert((x, y), [u, v]);
         }
