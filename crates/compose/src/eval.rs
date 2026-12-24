@@ -13,16 +13,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rayon::prelude::*;
 use texturecraft_core::{
-    AnisotropicKuwahara, BakedMap, Bevel, BevelSmooth, BlendMode, BlockScales, Channel, ChannelFormat, ChannelKind, ColorMatch, CompareSource, ContentsOffset,
-    CurvatureDetail, CurvatureMode, Effect, EffectKind, FLAT_CURVATURE, Fill, Filter, Filtering, Generator, GeneratorGlobal, GeneratorKind, GeometryMask,
-    GraphInput, GraphRef, GrayscaleConversionParameters, HeightMask, HeightToNormal, HeightToNormalMethod, HighpassSpace, ImageInput, KindControls, Layer,
-    LayerId, LayerKind, Mask, MaskBackground, MaskOutline, Mirror, NormalFormat, PlacedProjection, PreparedColorMatch, PreparedGradient, Project, Projection,
-    RepeatMode, Sampling, SectionParameters, ShapeCrop, Source, SourceColorMode, SourceSlopeBlur, SourceWarp, StylizedShading, TargetColorMode, TextureSet,
-    TileGrid, TileTransform, WarpSourceMode, WearParameters, blend1, blend3, lum, mix3, per_unit, posterize,
+    AnisotropicKuwahara, BakedMap, Bevel, BevelSmooth, BlendMode, BlockScales, Channel, ChannelFormat, ChannelKind, ColorMatch, CompareSource, CompositeRules,
+    ContentsOffset, CurvatureDetail, CurvatureMode, Effect, EffectKind, FLAT_CURVATURE, Fill, Filter, Filtering, Generator, GeneratorGlobal, GeneratorKind,
+    GeometryMask, GraphInput, GraphRef, GrayscaleConversionParameters, HeightMask, HeightToNormal, HeightToNormalMethod, HighpassSpace, ImageInput,
+    KindControls, Layer, LayerId, LayerKind, Mask, MaskBackground, MaskOutline, Mirror, NormalFormat, PlacedProjection, PreparedColorMatch, PreparedGradient,
+    Project, Projection, RepeatMode, Sampling, SectionParameters, ShapeCrop, SharedUvs, Source, SourceColorMode, SourceSlopeBlur, SourceWarp, StylizedShading,
+    TargetColorMode, TextureSet, TileGrid, TileTransform, WarpSourceMode, WearParameters, blend1, blend3, lum, mix3, per_unit, posterize,
     rules::{BlendRules, mix_over},
 };
 use texturecraft_geom::glam::{Vec2, Vec3};
-use texturecraft_geom::{Mesh, NO_TRI, Surface, UvGBuffer};
+use texturecraft_geom::{Mesh, NO_TRI, SharedTexel, Surface, UvGBuffer};
 use texturecraft_texel::{TILE, TILE_AREA, TileImage, from_u16, noise, to_u16, to_u16_signed};
 
 use crate::ProjectorDepthCache;
@@ -408,6 +408,15 @@ impl Composite {
 pub fn all_tiles(width: u32, height: u32) -> Vec<(u32, u32)> {
     let (nx, ny) = (width.div_ceil(TILE), height.div_ceil(TILE));
     (0..ny).flat_map(|y| (0..nx).map(move |x| (x, y))).collect()
+}
+
+/// The surface under every texel of a texture set, [`Inputs::gbuf`]: where UVs overlap, the one the project's rules give.
+pub fn uv_surfaces(mesh: &Mesh, material: usize, (width, height): (u32, u32), rules: CompositeRules) -> texturecraft_geom::Result<UvGBuffer> {
+    let shared = match rules.shared_uvs {
+        SharedUvs::Native => SharedTexel::Last,
+        SharedUvs::NearestToOrigin => SharedTexel::NearestToOrigin,
+    };
+    UvGBuffer::try_new_shared(mesh, material, width, height, shared)
 }
 
 /// Tiles that hold at least one covered texel.
@@ -7980,6 +7989,21 @@ mod tests {
         let (x, y) = read.get().unwrap();
         assert_eq!(x, 10.0);
         assert!(y < size[1] as f32 / 2.0, "the bottom half copies the top half: read row {y}");
+    }
+
+    #[test]
+    fn a_shared_texel_shows_the_surface_the_projects_rules_give_it() {
+        // Two copies of a unit square on the same UVs, the first one left of the origin and nearer to it
+        let square = |x: f32| [Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 0.0, 0.0), Vec3::new(x + 1.0, 1.0, 0.0), Vec3::new(x, 1.0, 0.0)];
+        let uv = [Vec2::new(0.0, 1.0), Vec2::new(1.0, 1.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 0.0)];
+        let indices = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let mesh = Mesh::from_parts([square(-1.0), square(3.0)].concat(), None, [uv, uv].concat(), indices, "copies").unwrap();
+        let left_edge = |rules: CompositeRules| {
+            let gbuf = uv_surfaces(&mesh, 0, (32, 32), rules).unwrap();
+            gbuf.surface(&mesh, 16 * 32).unwrap().pos.x
+        };
+        assert!((left_edge(CompositeRules::default()) - 3.0).abs() < 0.05, "TextureCraft's own rule: the last triangle");
+        assert!((left_edge(CompositeRules::measured(HeightNormal::Backward)) + 1.0).abs() < 0.05, "the measured rule: the nearer copy");
     }
 
     #[test]

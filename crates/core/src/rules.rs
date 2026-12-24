@@ -2,29 +2,32 @@
 //! from the reference app's renders, which a project imported from that app switches on so it looks as it did there.
 //!
 //! The setting is saved in the project only when it differs from the default, so projects made in TextureCraft are
-//! written, composited and exported exactly as before. Two independent parts:
+//! written, composited and exported exactly as before. Three independent parts:
 //!
 //! - [`BlendRules`]: the blend formulas and how a layer is laid over the stack (see [`BlendRules::Measured`]).
 //! - [`HeightNormal`]: how the exported normal map is derived from the height channel and combined with the baked
 //!   normal and the normal channel.
+//! - [`SharedUvs`]: which surface a texel shows where UVs overlap.
 
 use serde::{Deserialize, Serialize};
 
 use crate::BlendMode;
 
-/// The rules of one project. The default is TextureCraft's own on both counts.
+/// The rules of one project. The default is TextureCraft's own on all counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct CompositeRules {
     #[serde(default)]
     pub blend: BlendRules,
     #[serde(default)]
     pub height_normal: HeightNormal,
+    #[serde(default, skip_serializing_if = "SharedUvs::is_native")]
+    pub shared_uvs: SharedUvs,
 }
 
 impl CompositeRules {
     /// The rules measured from the reference app, with the height filter of the document it came from.
     pub fn measured(height_normal: HeightNormal) -> CompositeRules {
-        CompositeRules { blend: BlendRules::Measured, height_normal }
+        CompositeRules { blend: BlendRules::Measured, height_normal, shared_uvs: SharedUvs::NearestToOrigin }
     }
 
     /// True for TextureCraft's own rules (the project file leaves the setting out).
@@ -113,6 +116,27 @@ impl BlendRules {
 
 fn clamp_unit(v: f32) -> f32 {
     if v.is_nan() { v } else { v.clamp(0.0, 1.0) }
+}
+
+/// Which surface gives a texel its position and normal where several cover it (overlapping UVs): what projected fills,
+/// generators and filters see there. A brush reaches every surface over a texel under either rule, and bakes take the
+/// last triangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SharedUvs {
+    /// TextureCraft's own: the last triangle in the mesh's order.
+    #[default]
+    Native,
+    /// Measured: the surface nearest to the mesh's origin. In a project whose mesh holds two copies of a model on the
+    /// same UVs, the tri-planar fills of the stored result show the nearer copy's place on 99.6 to 100 % of the texels
+    /// that tell them apart, in all four texture sets measured.
+    NearestToOrigin,
+}
+
+impl SharedUvs {
+    /// True for TextureCraft's own rule (the project file leaves the setting out).
+    pub fn is_native(&self) -> bool {
+        *self == SharedUvs::Native
+    }
 }
 
 /// How the exported normal map takes in the height channel.
@@ -373,8 +397,13 @@ mod tests {
     fn rules_round_trip_through_json() {
         let r = CompositeRules::measured(HeightNormal::Sobel);
         let json = serde_json::to_value(r).unwrap_or_default();
-        assert_eq!(json, serde_json::json!({"blend": "Measured", "height_normal": "Sobel"}));
+        assert_eq!(json, serde_json::json!({"blend": "Measured", "height_normal": "Sobel", "shared_uvs": "NearestToOrigin"}));
         assert_eq!(serde_json::from_value::<CompositeRules>(json).ok(), Some(r));
         assert_eq!(serde_json::from_value::<CompositeRules>(serde_json::json!({})).ok(), Some(CompositeRules::default()));
+        // a project saved before the rule was known keeps the look it was saved with
+        let saved = serde_json::json!({"blend": "Measured", "height_normal": "Sobel"});
+        let old = CompositeRules { shared_uvs: SharedUvs::Native, ..r };
+        assert_eq!(serde_json::from_value::<CompositeRules>(saved.clone()).ok(), Some(old));
+        assert_eq!(serde_json::to_value(old).ok(), Some(saved));
     }
 }

@@ -153,7 +153,7 @@ pub use projector::Projector;
 pub use ramp_curve::RampCurve;
 pub use randomized_seed::RandomizedSeed;
 pub use resource_source::ResourceSource;
-pub use rules::{BlendRules, CompositeRules, HeightNormal};
+pub use rules::{BlendRules, CompositeRules, HeightNormal, SharedUvs};
 pub use selection_background::SelectionBackground;
 pub use shape_crop::ShapeCrop;
 pub use slope_blending::SlopeBlending;

@@ -13,7 +13,7 @@
 //! Differences are in 8-bit steps of the stored encoding (sRGB for colour entries stored sRGB), on the texels of the
 //! mesh only (the rest of the stored result is padding).
 
-use texturecraft_compose::eval::{Composite, Inputs, all_tiles, composite_tiles, prepare_texture_set_graphs};
+use texturecraft_compose::eval::{Composite, Inputs, all_tiles, composite_tiles, prepare_texture_set_graphs, uv_surfaces};
 use texturecraft_compose::{BakedMaps, GraphStore, ImageStore, PixelStore};
 use texturecraft_core::{Channel, Project};
 use texturecraft_geom::{Mesh, NO_TRI, UvGBuffer};
@@ -115,7 +115,7 @@ pub fn prepare_graphs(scene: &SetScene) -> Result<(), ImportError> {
 fn with_inputs<T>(scene: &SetScene, run: impl FnOnce(&Inputs<'_>) -> T) -> Result<(T, UvGBuffer), ImportError> {
     let set = scene.project.texture_set(scene.ts).map_err(|error| ImportError::Invalid(error.to_string()))?;
     let (w, h) = set.size();
-    let gbuf = UvGBuffer::try_new(scene.mesh, set.material, w, h).map_err(|error| ImportError::Invalid(error.to_string()))?;
+    let gbuf = uv_surfaces(scene.mesh, set.material, (w, h), scene.project.rules).map_err(|error| ImportError::Invalid(error.to_string()))?;
     let inp = Inputs {
         project: scene.project,
         ts: scene.ts,

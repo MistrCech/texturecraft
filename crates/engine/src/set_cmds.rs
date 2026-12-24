@@ -311,7 +311,7 @@ impl ResizeTask {
         let set = doc.project.texture_set(ts)?;
         let new_mesh = (!crate::session::same_uv_layout(&old, set)).then(|| crate::session::tiled_mesh(&source, &doc.project));
         let display_mesh = new_mesh.as_ref().unwrap_or(&mesh);
-        let mut cache = SetCache::new(display_mesh, set)?;
+        let mut cache = SetCache::new(display_mesh, set, doc.project.rules)?;
         let cache_built = Instant::now();
         if !replay.is_empty() {
             if crate::log::gpu_diagnostics_enabled() {

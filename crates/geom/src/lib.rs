@@ -18,7 +18,7 @@ mod uv_seam_side;
 
 pub use bvh::{Bvh, Hit};
 pub use camera::{OrbitCamera, Ray};
-pub use gbuffer::{NO_TRI, Surface, UvGBuffer, surface_at, triangle_texels};
+pub use gbuffer::{NO_TRI, SharedTexel, Surface, UvGBuffer, surface_at, triangle_texels};
 pub use glam;
 pub use mesh::{BaseColor, Mesh, SubMesh};
 pub use triangle_partition::TrianglePartition;

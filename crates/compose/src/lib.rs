@@ -90,7 +90,7 @@ pub use effect_histogram::EffectHistogram;
 pub use eval::{
     BLOCK, Composite, Inputs, MASK_CHANNEL, PaintTarget, Stencil, StrokePreview, all_tiles, combined_levels_histogram, compare_histograms, composite_tiles,
     composite_tiles_cached, composite_tiles_with_projectors, covered_tiles, effect_histogram, flatten_folder, flatten_layer, layers_at, mask_at, mask_image,
-    mask_image_sized, mask_texels, mask_values, pad_tiles, stack_reads_neighbours,
+    mask_image_sized, mask_texels, mask_values, pad_tiles, stack_reads_neighbours, uv_surfaces,
 };
 pub use field_cache::{FIELD_BUDGET, SetFieldCache};
 pub use flatten_folder_error::FlattenFolderError;

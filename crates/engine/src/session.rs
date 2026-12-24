@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 use texturecraft_compose::tile_length::MeshSize;
 use texturecraft_compose::{BakedMaps, BelowCache, Composite, PaintTarget, PixelStore, SeamPaddingInput, StackKey, StrokePreview, covered_tiles};
-use texturecraft_core::{Channel, ChannelFormat, Layer, LayerId, LayerKind, Project, TextureSet, TileGrid, UvPaddingMode};
+use texturecraft_core::{Channel, ChannelFormat, CompositeRules, Layer, LayerId, LayerKind, Project, TextureSet, TileGrid, UvPaddingMode};
 use texturecraft_geom::glam::{Vec2, Vec3};
 use texturecraft_geom::{Bvh, Mesh, OrbitCamera, UvGBuffer};
 use texturecraft_paint::{BrushSettings, EyeDepth, Stroke, StrokeCanvas};
@@ -85,14 +85,15 @@ pub struct SetCache {
 
 impl SetCache {
     /// Fails with a plain message when the set's UV buffers do not fit in memory
-    pub(crate) fn new(mesh: &Arc<Mesh>, ts: &TextureSet) -> Result<SetCache> {
+    pub(crate) fn new(mesh: &Arc<Mesh>, ts: &TextureSet, rules: CompositeRules) -> Result<SetCache> {
         #[cfg(test)]
         if failing_caches::fails_now() {
             return Err(EngineError::Other("Not enough memory (injected)".into()));
         }
 
         let (w, h) = ts.size();
-        let gbuf = UvGBuffer::try_new(mesh, ts.material, w, h).map_err(|_| EngineError::Other(format!("Not enough memory for a {w} x {h} texture set")))?;
+        let gbuf = texturecraft_compose::uv_surfaces(mesh, ts.material, (w, h), rules)
+            .map_err(|_| EngineError::Other(format!("Not enough memory for a {w} x {h} texture set")))?;
         let gbuf = Arc::new(gbuf);
         let covered = covered_tiles(&gbuf);
         let dilation = DisplayPadding::new(mesh, ts, &gbuf, !covered.is_empty(), ts.block_size());
@@ -744,7 +745,7 @@ impl Session {
         let mut camera = OrbitCamera { yaw: 0.6, pitch: 0.25, ..OrbitCamera::default() };
         let (bounds_min, bounds_max) = mesh.bounds();
         camera.frame(bounds_min, bounds_max);
-        let caches = doc.project.texture_sets.iter().map(|texture_set| SetCache::new(&mesh, texture_set)).collect::<Result<_>>()?;
+        let caches = doc.project.texture_sets.iter().map(|texture_set| SetCache::new(&mesh, texture_set, doc.project.rules)).collect::<Result<_>>()?;
         let selected = doc.project.texture_sets.iter().enumerate().filter_map(|(index, texture_set)| texture_set.stack.last().map(|id| (index, *id))).collect();
 
         let mut session = Session {
@@ -1320,7 +1321,7 @@ impl Session {
         let mut rebuilt = Vec::new();
         for (index, set) in self.doc.project.texture_sets.iter().enumerate() {
             if prepared_set != Some(index) && (changed.binary_search(&index).is_ok() || self.caches.get(index).is_none_or(|cache| cache.size != set.size())) {
-                rebuilt.push((index, SetCache::new(&mesh, set)?));
+                rebuilt.push((index, SetCache::new(&mesh, set, self.doc.project.rules)?));
             }
         }
 
@@ -1430,7 +1431,7 @@ impl Session {
                     }
                 }
                 _ => {
-                    let cache = SetCache::new(&self.mesh, set)?;
+                    let cache = SetCache::new(&self.mesh, set, self.doc.project.rules)?;
                     if index < self.caches.len() {
                         self.caches[index] = cache;
                     } else {

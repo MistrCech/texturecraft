@@ -12,6 +12,16 @@ pub const NO_TRI: u32 = u32::MAX;
 
 const BAND_ROWS: u32 = 32;
 
+/// Which surface owns a texel that several cover (overlapping UVs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SharedTexel {
+    /// The last triangle in the mesh's order.
+    #[default]
+    Last,
+    /// The surface nearest to the mesh's origin at the texel, the last triangle among equals.
+    NearestToOrigin,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UvGBuffer {
     pub width: u32,
@@ -101,6 +111,11 @@ impl UvGBuffer {
     /// [`UvGBuffer::new`] that fails with [`GeomError::OutOfMemory`] instead of aborting when the
     /// texel buffers do not fit in memory
     pub fn try_new(mesh: &Mesh, material: usize, width: u32, height: u32) -> crate::Result<UvGBuffer> {
+        Self::try_new_shared(mesh, material, width, height, SharedTexel::default())
+    }
+
+    /// [`UvGBuffer::try_new`] with the rule for texels several surfaces cover
+    pub fn try_new_shared(mesh: &Mesh, material: usize, width: u32, height: u32, shared: SharedTexel) -> crate::Result<UvGBuffer> {
         let (width, height) = (width.max(1), height.max(1));
         let out_of_memory = || GeomError::OutOfMemory { width, height };
 
@@ -109,20 +124,23 @@ impl UvGBuffer {
         let tri = filled_vec(NO_TRI, texel_count).map_err(|_| out_of_memory())?;
         let bary = filled_vec([0.0f32; 2], texel_count).map_err(|_| out_of_memory())?;
 
-        Self::rasterize(mesh, material, width, height, tri, bary).map_err(|_| out_of_memory())
+        Self::rasterize(mesh, material, (width, height), shared, tri, bary).map_err(|_| out_of_memory())
     }
 
     /// Rasterize into cleared triangle and barycentric buffers, returning working allocation failures to the caller.
     fn rasterize(
         mesh: &Mesh,
         material: usize,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
+        shared: SharedTexel,
         mut tri: Vec<u32>,
         mut bary: Vec<[f32; 2]>,
     ) -> Result<UvGBuffer, std::collections::TryReserveError> {
         let size = Vec2::new(width as f32, height as f32);
         let corner_uvs = |[first, second, third]: [usize; 3]| Some([*mesh.uvs.get(first)?, *mesh.uvs.get(second)?, *mesh.uvs.get(third)?]);
+
+        let corner_positions =
+            |[first, second, third]: [usize; 3]| Some([*mesh.positions.get(first)?, *mesh.positions.get(second)?, *mesh.positions.get(third)?]);
 
         // Sort triangles into bands of rows so each band rasterizes on its own thread
         let mut bands = filled_vec(Vec::new(), height.div_ceil(BAND_ROWS) as usize)?;
@@ -156,6 +174,8 @@ impl UvGBuffer {
                 let mut covers = filled_vec(0u32, band_tri.len())?;
                 let mut shared_surfaces = false;
                 let mut strict_cover = filled_vec(false, band_tri.len())?;
+                // Squared distance of the owner to the origin
+                let mut distances = filled_vec(f32::INFINITY, if shared == SharedTexel::NearestToOrigin { band_tri.len() } else { 0 })?;
                 let first_row = band_index as u32 * BAND_ROWS;
                 let band_rows = (band_tri.len() / width as usize) as u32;
                 for &triangle in triangles {
@@ -198,8 +218,17 @@ impl UvGBuffer {
                                     });
                             }
 
+                            let shares = weights.map(|weight| weight * inverse_area);
+                            if let (Some(nearest), Some([a, b, c])) = (distances.get_mut(index), corner_positions(vertices)) {
+                                let distance = (a * shares[0] + b * shares[1] + c * shares[2]).length_squared();
+                                if distance > *nearest {
+                                    continue;
+                                }
+                                *nearest = distance;
+                            }
+
                             *slot = triangle;
-                            *slot_bary = [weights[1] * inverse_area, weights[2] * inverse_area];
+                            *slot_bary = [shares[1], shares[2]];
                         }
                     }
                 }
@@ -309,6 +338,29 @@ mod tests {
         let g = UvGBuffer::new(&m, 0, 16, 16);
         assert!(g.overlaps > 0);
         assert!(g.covered_count() > 0);
+    }
+
+    #[test]
+    fn a_shared_texel_goes_to_the_last_triangle_or_to_the_surface_nearest_to_the_origin() {
+        // Two copies of a triangle on the same UVs; the first leans across the second, so each is nearer on its side
+        let uv = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)];
+        let leaning = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 3.0), Vec3::new(0.0, 1.0, 1.0)];
+        let level = [Vec3::new(0.0, 0.0, 2.0), Vec3::new(1.0, 0.0, 2.0), Vec3::new(0.0, 1.0, 2.0)];
+        let owners = |copies: [[Vec3; 3]; 2], shared| {
+            let m = Mesh::from_parts(copies.concat(), None, [uv, uv].concat(), vec![0, 1, 2, 3, 4, 5], "m").unwrap();
+            UvGBuffer::try_new_shared(&m, 0, 16, 16, shared).unwrap()
+        };
+        for (copies, first_leans) in [([leaning, level], true), ([level, leaning], false)] {
+            let last = owners(copies, SharedTexel::Last);
+            assert!(last.tri.iter().all(|t| *t == 1 || *t == NO_TRI), "the last triangle takes every texel");
+            let nearest = owners(copies, SharedTexel::NearestToOrigin);
+            assert_eq!(nearest.coverage_mask(), last.coverage_mask());
+            assert_eq!((nearest.overlaps, nearest.shared_surfaces), (last.overlaps, last.shared_surfaces));
+            assert_eq!(nearest.tri[1] == 0, first_leans, "the leaning copy is nearer on the left");
+            assert_eq!(nearest.tri[13] == 0, !first_leans, "the level copy is nearer on the right");
+        }
+        // Copies in the same place: the last one, as before
+        assert_eq!(owners([level, level], SharedTexel::NearestToOrigin), owners([level, level], SharedTexel::Last));
     }
 
     #[test]
