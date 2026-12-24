@@ -465,10 +465,10 @@ fn values(
                             Some((_, t)) => t.clone(),
                             None => {
                                 let image = images.peek(&b.url).map_err(|e| refused("bitmap-unreadable", format!("brush paints an image: {e}")))?;
-                                if image.image.width == 0 || image.image.height == 0 {
+                                if image.width == 0 || image.height == 0 {
                                     return Err(refused("bitmap-empty", "brush paints an empty image"));
                                 }
-                                let t = Arc::new(ReplayTexels::Image(Arc::new(image.image.image_res(!image.float))));
+                                let t = Arc::new(ReplayTexels::Image(image));
                                 read.push((&b.url, t.clone()));
                                 t
                             }

@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use rayon::prelude::*;
 
+use texturecraft_compose::ImageRes;
 use texturecraft_import_reader::blockers::{Blocker, BlockerKey, BlockerKind};
 use texturecraft_import_reader::format_names::LEGACY_ALPHA_SUFFIX;
 use texturecraft_import_reader::model::{Procedural, ProjectSource, STROKE_WIRE_RANDOM_START, STROKE_WIRE_SEED, Tweak, TweakValue};
@@ -30,7 +31,7 @@ use texturecraft_import_reader::model::{Procedural, ProjectSource, STROKE_WIRE_R
 use super::brush::refused;
 use super::{ReplayTip, StencilImage};
 use crate::graph_library::GraphLibrary;
-use crate::resources::ProjectImages;
+use crate::resources::{GreyImage, ProjectImages};
 
 /// Side of a drawn tip image (Measured: an `arrow_circle` stamp ~470 texels across on a 2048 set comes out with edges
 /// ~2 texels softer than the original's from 256; 512, 1024 and 2048 all match its edges, 512 the closest).
@@ -80,8 +81,9 @@ pub fn tip(alpha: &[ProjectSource], images: &ProjectImages, graphs: Option<&Grap
             }
         }
         Some(ProjectSource::Bitmap(b)) => {
-            let read = images.peek(&b.url).map_err(|e| refused("alpha-bitmap-unreadable", format!("brush alpha {e}")))?;
-            bitmap(&read.image).map(|t| (t, None)).ok_or_else(|| refused("alpha-bitmap-empty", "brush alpha bitmap is empty"))
+            let read = images.grey(&b.url, MAX_BITMAP_SIDE, grey).map_err(|e| refused("alpha-bitmap-unreadable", format!("brush alpha {e}")))?;
+            let (width, height, values) = read.ok_or_else(|| refused("alpha-bitmap-empty", "brush alpha bitmap is empty"))?;
+            Ok((ReplayTip::Image { width, height, values }, None))
         }
         Some(ProjectSource::Uniform(u)) => {
             let v = u.color[0] * u.opacity;
@@ -191,11 +193,9 @@ pub fn stencil(source: &ProjectSource, images: &ProjectImages, graphs: Option<&G
             Ok(StencilImage::Uniform(if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }))
         }
         ProjectSource::Bitmap(b) => {
-            let read = images.peek(&b.url).map_err(|e| refused("stencil-bitmap-unreadable", format!("stencil {e}")))?;
-            match grey(&read.image, MAX_STENCIL_SIDE) {
-                Some((width, height, values)) => Ok(StencilImage::Image { width, height, values: Arc::from(values) }),
-                None => Err(refused("stencil-bitmap-empty", "stencil bitmap is empty")),
-            }
+            let read = images.grey(&b.url, MAX_STENCIL_SIDE, grey).map_err(|e| refused("stencil-bitmap-unreadable", format!("stencil {e}")))?;
+            let (width, height, values) = read.ok_or_else(|| refused("stencil-bitmap-empty", "stencil bitmap is empty"))?;
+            Ok(StencilImage::Image { width, height, values })
         }
         ProjectSource::Procedural(p) => {
             let q = p.procedural.as_ref().ok_or_else(|| refused("stencil-without-procedural", "stencil without a graph"))?;
@@ -295,13 +295,8 @@ fn drawn(key: DrawnTip, draw: impl FnOnce() -> Vec<f32>) -> Arc<[f32]> {
     values
 }
 
-/// A bitmap's red × alpha, box-reduced to at most [`MAX_BITMAP_SIDE`] a side; `None` when empty.
-fn bitmap(image: &crate::image::Rgba) -> Option<ReplayTip> {
-    grey(image, MAX_BITMAP_SIDE).map(|(width, height, values)| ReplayTip::Image { width, height, values: Arc::from(values) })
-}
-
 /// A bitmap's red × alpha, box-reduced to at most `max_side` a side: `(width, height, values)`; `None` when empty.
-fn grey(image: &crate::image::Rgba, max_side: u32) -> Option<(u32, u32, Vec<f32>)> {
+fn grey(image: &ImageRes, max_side: u32) -> Option<GreyImage> {
     let (w, h) = (image.width, image.height);
     if w == 0 || h == 0 {
         return None;
@@ -314,7 +309,7 @@ fn grey(image: &crate::image::Rgba, max_side: u32) -> Option<(u32, u32, Vec<f32>
             let (mut sum, mut n) = (0.0, 0.0);
             for y in ty * step..((ty + 1) * step).min(h) {
                 for x in tx * step..((tx + 1) * step).min(w) {
-                    let p = image.get(x, y);
+                    let p = image.rgba.get(y as usize * w as usize + x as usize).copied().unwrap_or([0.0; 4]);
                     let g = p[0] * p[3];
                     sum += if g.is_finite() { g.clamp(0.0, 1.0) } else { 0.0 };
                     n += 1.0;
@@ -323,5 +318,5 @@ fn grey(image: &crate::image::Rgba, max_side: u32) -> Option<(u32, u32, Vec<f32>
             values.push(if n > 0.0 { sum / n } else { 0.0 });
         }
     }
-    Some((tw, th, values))
+    Some((tw, th, Arc::from(values)))
 }

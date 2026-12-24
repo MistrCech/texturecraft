@@ -219,9 +219,9 @@ impl Cook<'_, '_> {
             MeshMapAlias::NotAlias => url,
         };
         match self.input.images.load(url) {
-            Ok(loaded) => {
+            Ok(name) => {
                 self.status.and(&Status::approximated("a bitmap feeding a graph input, laid on in texture space"));
-                Some(GraphInput::Image(loaded.name))
+                Some(GraphInput::Image(name))
             }
             Err(why) => {
                 self.block(Blocker::feature("unreadable-bitmap", why));
@@ -441,7 +441,9 @@ pub fn render_grey(lib: &GraphLibrary, p: &Procedural, side: u32, images: &crate
         let n = side as usize;
         Some((0..n * n).map(|i| at_texel(out, (i % n) as u32, (i / n) as u32, (side, side))[0].clamp(0.0, 1.0)).collect::<Arc<[f32]>>())
     };
-    match store.cook_key(&r, &env, &[]) {
+    // the key read through the library's own caches: this store is new, and would hash the input images again
+    let keys = GraphStore { texts: store.texts.clone(), cooks: lib.grey_keys() };
+    match keys.cook_key(&r, &env, &[]) {
         Some(key) => lib.shared_grey(format!("{key}/{side}/{}", r.output.as_deref().unwrap_or_default()), render),
         None => render(),
     }
@@ -483,10 +485,8 @@ fn grey_recipe(
                 .as_ref()
                 .and_then(|i| grey_recipe(lib, i, images, store, bitmaps, depth + 1))
                 .map(|nested| GraphInput::Nested(Box::new(nested))),
-            Some(ProjectSource::Bitmap(b)) if !b.url.is_empty() => images.peek(&b.url).ok().map(|read| {
-                if !bitmaps.has_slot(&b.url) {
-                    bitmaps.insert(b.url.clone(), std::sync::Arc::new(read.image.image_res(!read.float)));
-                }
+            Some(ProjectSource::Bitmap(b)) if !b.url.is_empty() => images.held(&b.url).ok().map(|image| {
+                bitmaps.insert(b.url.clone(), image);
                 GraphInput::Image(b.url.clone())
             }),
             _ => None,

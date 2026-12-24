@@ -466,7 +466,7 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
                 Ok(drawn) => {
                     self.note(counts, &mapped.status);
                     self.note(counts, &drawn.status);
-                    let source = Source::image(drawn.loaded.name);
+                    let source = Source::image(drawn.name);
                     self.push(Some(&fill.header), EffectKind::Fill { source, projection, sampling: projection::sampling(fill) }, on);
                 }
                 Err(why) => {
@@ -546,9 +546,9 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
         };
         self.note(counts, &mapped.status);
         match self.input.images.load(url) {
-            Ok(loaded) => self.push(
+            Ok(name) => self.push(
                 Some(&fill.header),
-                EffectKind::Fill { source: Source::image(loaded.name), projection: mapped.projection, sampling: projection::sampling(fill) },
+                EffectKind::Fill { source: Source::image(name), projection: mapped.projection, sampling: projection::sampling(fill) },
                 on,
             ),
             Err(why) => {

@@ -631,7 +631,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
                     match text_source::load(self.input.images, t, ink, self.input.text) {
                         Ok(drawn) => {
                             status.and(&drawn.status);
-                            Some(Source::image(drawn.loaded.name))
+                            Some(Source::image(drawn.name))
                         }
                         Err(why) => {
                             status.and(&Status::not_computable(Blocker::feature("unreadable-text", why)));
@@ -716,7 +716,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
             _ => return Err(Status::not_computable(Blocker::feature("mesh-map-fill", "fill from a mesh map slot"))),
         }
         match self.input.images.load(url) {
-            Ok(loaded) => Ok(Source::image(loaded.name)),
+            Ok(name) => Ok(Source::image(name)),
             Err(why) => Err(Status::not_computable(Blocker::feature("unreadable-bitmap", why))),
         }
     }

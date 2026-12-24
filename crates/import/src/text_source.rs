@@ -26,7 +26,7 @@
 use texturecraft_import_reader::model::TextSource;
 
 use crate::image::Rgba;
-use crate::resources::{Loaded, ProjectImages};
+use crate::resources::ProjectImages;
 use crate::status::Status;
 
 /// The side of the image a text is drawn on when the file does not set one.
@@ -85,7 +85,8 @@ pub enum Ink {
 
 /// A text source drawn and added to the imported project's resources, with how exact it is.
 pub struct DrawnText {
-    pub loaded: Loaded,
+    /// The resource's name.
+    pub name: String,
     pub status: Status,
 }
 
@@ -104,11 +105,11 @@ pub fn load(images: &ProjectImages, t: &TextSource, ink: Ink, renderer: Option<&
     }
     let key = format!("{:?}|{ink:?}", (t.uid, &t.text, &t.font_url, t.size, t.auto_size, t.auto_padding, t.offset, t.foreground, t.background));
     let stem: String = format!("Text {}", t.text.lines().next().unwrap_or_default()).chars().take(40).collect();
-    let loaded = images.drawn(&key, &stem, || {
+    let name = images.drawn(&key, &stem, || {
         let font = images.resource_file(&t.font_url)?;
         draw(renderer, &font, t, ink)
     })?;
-    Ok(DrawnText { loaded, status })
+    Ok(DrawnText { name, status })
 }
 
 /// The image's width and height.

@@ -4,9 +4,10 @@
 //! The import decompiles by default ([`crate::ImportOptions::graphs`]): a placeholder stands for nothing and locks its
 //! layer, a decompiled graph computes. Keeping graphs as placeholders remains an option.
 
-use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
+use texturecraft_compose::graphs::CookCache;
 use texturecraft_core::{BakedMap, GraphValue};
 use texturecraft_import_reader::decode::graph_package::GraphPackage;
 use texturecraft_import_reader::decompile::{Decompiled, decompile};
@@ -74,18 +75,55 @@ pub struct GraphLibrary {
     /// Grey renders already made ([`crate::graph_uses::render_grey`]), by cook key, output and side: a brush tip is
     /// rendered once and shared by every brush and stamp using it (a project lays one tip thousands of times).
     grey: std::sync::Mutex<GreyRenders>,
+    /// See [`GraphLibrary::grey_keys`]: nothing is cooked with it.
+    grey_keys: Arc<CookCache>,
 }
 
 /// See [`GraphLibrary::shared_grey`].
 #[derive(Debug, Default)]
 struct GreyRenders {
-    by_key: std::collections::HashMap<String, Option<Arc<[f32]>>>,
+    by_key: HashMap<String, Option<Arc<[f32]>>>,
     /// Bytes of values held.
     bytes: usize,
+    /// Renders past [`MAX_GREY_BYTES`]: shared while a brush holds them. One no brush holds still takes its memory
+    /// (the values lie in the reference count's allocation), so they are dropped with the next render
+    /// ([`GreyRenders::forget_unused`]).
+    in_use: HashMap<String, Weak<[f32]>>,
 }
 
-/// Most bytes of grey renders the library keeps for sharing; past it a render is made and not kept.
+/// Most bytes of grey renders the library itself keeps for sharing; past it a render is shared only while in use.
 const MAX_GREY_BYTES: usize = 1 << 30;
+
+impl GreyRenders {
+    /// The render made under `key` (`Some(None)`: it failed), when it is still around.
+    fn get(&self, key: &str) -> Option<Option<Arc<[f32]>>> {
+        self.by_key.get(key).cloned().or_else(|| self.in_use.get(key)?.upgrade().map(Some))
+    }
+
+    /// Keeps `values` under `key`, the library holding at most `most` bytes itself; returns the values to use: those
+    /// another thread made meanwhile, if any.
+    fn keep(&mut self, key: String, values: Option<Arc<[f32]>>, most: usize) -> Option<Arc<[f32]>> {
+        if let Some(made) = self.get(&key) {
+            return made;
+        }
+        self.forget_unused();
+        let bytes = values.as_ref().map_or(0, |v| size_of_val::<[f32]>(v));
+        match &values {
+            Some(v) if self.bytes + bytes > most => {
+                self.in_use.insert(key, Arc::downgrade(v));
+            }
+            _ => {
+                self.bytes += bytes;
+                self.by_key.insert(key, values.clone());
+            }
+        }
+        values
+    }
+
+    fn forget_unused(&mut self) {
+        self.in_use.retain(|_, v| v.strong_count() > 0);
+    }
+}
 
 fn used_graph_names<'a>(sets: impl Iterator<Item = &'a ProjectTextureSet>) -> HashSet<&'a str> {
     let mut names = HashSet::new();
@@ -213,21 +251,23 @@ impl GraphLibrary {
         self.by_key.get(key).map(|g| g.text.clone())
     }
 
-    /// The grey render kept under `key`, or `render()` kept under it (within [`MAX_GREY_BYTES`]). A render depends only
-    /// on what its cook key covers, so a kept one is the same values.
+    /// The grey render made under `key`, or `render()` shared under it from now on (past [`MAX_GREY_BYTES`] only while
+    /// in use). A render depends only on what its cook key covers, so a shared one is the same values.
     pub fn shared_grey(&self, key: String, render: impl FnOnce() -> Option<Arc<[f32]>>) -> Option<Arc<[f32]>> {
-        if let Some(hit) = self.grey.lock().ok().and_then(|m| m.by_key.get(&key).cloned()) {
+        if let Some(hit) = self.grey.lock().ok().and_then(|m| m.get(&key)) {
             return hit;
         }
         let values = render();
-        if let Ok(mut m) = self.grey.lock() {
-            let bytes = values.as_ref().map_or(0, |v| v.len() * size_of::<f32>());
-            if m.bytes + bytes <= MAX_GREY_BYTES && !m.by_key.contains_key(&key) {
-                m.bytes += bytes;
-                m.by_key.insert(key, values.clone());
-            }
+        match self.grey.lock() {
+            Ok(mut m) => m.keep(key, values, MAX_GREY_BYTES),
+            Err(_) => values,
         }
-        values
+    }
+
+    /// What [`crate::graph_uses::render_grey`] works its keys out with: the graphs' digests and the input images'
+    /// fingerprints, each worked out once.
+    pub(crate) fn grey_keys(&self) -> Arc<CookCache> {
+        self.grey_keys.clone()
     }
 
     pub fn len(&self) -> usize {
@@ -313,6 +353,24 @@ mod tests {
         let mut grey = graph("node 1 color r=1 g=1 b=1\noutput mask 1\n");
         grey.outputs = vec![("mask".into(), 1)];
         assert_eq!(with_colour_alpha(grey.clone()), grey);
+    }
+
+    #[test]
+    fn grey_renders_past_the_share_kept_are_shared_while_in_use() {
+        let made = || Some(Arc::<[f32]>::from(vec![0.5f32; 4]));
+        let same = |a: &Option<Arc<[f32]>>, b: &Option<Arc<[f32]>>| Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap());
+        // room for one
+        let (mut renders, most) = (GreyRenders::default(), 16);
+        let first = renders.keep("first".into(), made(), most);
+        let second = renders.keep("second".into(), made(), most);
+        assert_eq!((renders.bytes, renders.by_key.len(), renders.in_use.len()), (16, 1, 1));
+        assert!(same(&renders.get("second").unwrap(), &second), "past the share kept, shared while in use");
+        assert!(same(&renders.keep("second".into(), made(), most), &second), "a render made twice at once is kept once");
+        drop((first, second));
+        assert!(renders.get("first").is_some() && renders.get("second").is_none());
+        renders.forget_unused();
+        assert!(renders.in_use.is_empty(), "no memory held for what nothing uses");
+        assert!(renders.keep("failed".into(), None, most).is_none() && renders.get("failed") == Some(None), "a failure is remembered");
     }
 
     #[test]
