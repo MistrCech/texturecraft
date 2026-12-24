@@ -13,16 +13,18 @@
 //! | `projection` 7 with a malformed grid, anything else | UV, identity | approximated |
 //! | `filtering` 2, 0 | graphs prefiltered or read bilinearly ([`bilinear`]); images read on the level of their footprint or bilinearly from the full image ([`sampling`]) | exact; other values approximated as prefiltered |
 //!
-//! The volume of the volume modes, measured with tri-planar fills on an off-centre box (each plane's image
-//! coordinates read back from ramps, exact to the texel): its frame is the whole mesh's bounding box, one scene unit its
-//! largest extent; `dddPosition` moves the volume by half scene units, `dddSize` scales it (1: one image repetition
+//! The volume of the volume modes: its frame is the stored mesh's normalised coordinates, centred on their origin, one
+//! scene unit being 2. A mesh is normalised to -1 … 1 along its largest extent when it is first added, so the frame is its
+//! bounding box then (measured with tri-planar fills on an off-centre box, each plane's image coordinates read back from
+//! ramps, exact to the texel). A mesh changed later keeps the first one's frame and can lie off its centre or reach
+//! outside it (measured on a public sample whose mesh is off by 0.16 units: the fine detail of its tri-planar grunges
+//! correlates 0.89 with the original in this frame, 0.15 in the bounding box's). TextureCraft's own frame is the
+//! bounding box, so the import converts ([`in_mesh_frame`]).
+//! `dddPosition` moves the volume by half scene units, `dddSize` scales it (1: one image repetition
 //! across the largest extent), `dddEulerAngles` (radians) turn it about z first, then y, then x. The UV tiling repeats
 //! the image about its centre, the rotation turns it the other way from TextureCraft's degrees and the offset's v runs
 //! up. The blend shares are `smoothstep(½ + ½·hardness, 1, |n_i| / max|n|)`, normalised (measured on a sphere at
 //! hardness 0, 0.25, 0.5, 0.75 and 1 to 0.002 rms in the shares).
-//!
-//! Warp volume positions refer to the stored scene mesh's normalised coordinates, with a unit of two for the size.
-//! Convert that frame into TextureCraft's bounding-box frame, which can have a different centre and extent.
 
 use texturecraft_core::{
     FacingFalloff, Falloff, Filtering, ImagePlacement, PlacedMode, PlacedProjection, Projection, Repeat, Sampling, Volume, WarpGrid, WarpPoint,
@@ -53,6 +55,8 @@ const FILTERING_BILINEAR: u64 = 0;
 const FILTERING_SMOOTH: u64 = 2;
 /// The warp grid where a file stores none: 3 × 3 regular anchors reaching 0.1 grid units on either side.
 const DEFAULT_GRID: WarpGrid = WarpGrid { rows: 3, columns: 3, depth: 0.1, points: Vec::new() };
+/// One unit of the volume modes in the stored mesh's coordinates: a mesh is normalised to -1 … 1 when it is first added.
+const SCENE_UNIT: f32 = 2.0;
 /// The settings' defaults where a file leaves them out (the original's slider defaults).
 const DEFAULT_HARDNESS: f32 = 0.5;
 const DEFAULT_BACKFACE_ANGLE: f32 = 0.5;
@@ -132,6 +136,22 @@ fn volume(p: &FillPlacement) -> Volume {
     }
 }
 
+/// `volume` from the file's scene frame (see the module notes) to the compositor's: the mesh's bounding box, one unit its
+/// largest extent.
+fn in_mesh_frame(volume: &mut Volume, mesh: &Mesh) {
+    // A mesh that fills the scene frame needs no conversion; its bounds are off by float rounding only
+    const ROUNDING: f32 = 1e-5;
+    let (lo, hi) = mesh.bounds();
+    let centre = (lo + hi) * 0.5;
+    let extent = (hi - lo).max_element().max(1e-6);
+    if centre.abs().max_element() < ROUNDING && (extent - SCENE_UNIT).abs() < ROUNDING {
+        return;
+    }
+    // `volume.offset` is in scene units; the compositor adds the mesh's centre and multiplies by its extent
+    volume.offset = ((Vec3::from_array(volume.offset) * SCENE_UNIT - centre) / extent).to_array();
+    volume.size = volume.size.map(|size| size * (SCENE_UNIT / extent));
+}
+
 /// The image placement of a volume-mode fill: tiling as is, rotation the other way, offset with v up.
 fn image(uv: Option<UvTransform>, offset: bool) -> ImagePlacement {
     let Some(t) = uv else { return ImagePlacement::default() };
@@ -183,16 +203,8 @@ pub fn map(fill: &FillEffect, mesh: Option<&Mesh>) -> MappedProjection {
     let approx = |what: &str| Status::approximated(what.to_string());
     let placed = |mode: PlacedMode, offset: bool| {
         let mut volume = volume(p);
-        if matches!(mode, PlacedMode::Warp { .. })
-            && let Some(mesh) = mesh
-        {
-            let (lo, hi) = mesh.bounds();
-            let centre = (lo + hi) * 0.5;
-            let extent = (hi - lo).max_element().max(1e-6);
-            // `volume` has the file position in half-units. The compositor adds its own
-            // mesh centre and multiplies by the extent, so undo that frame here.
-            volume.offset = ((Vec3::from_array(volume.offset) * 2.0 - centre) / extent).to_array();
-            volume.size = volume.size.map(|size| size * (2.0 / extent));
+        if let Some(mesh) = mesh {
+            in_mesh_frame(&mut volume, mesh);
         }
         Projection::Placed(Box::new(PlacedProjection { mode, volume, image: image(uv, offset), repeat: repeat(p.uv_wrap) }))
     };
@@ -516,6 +528,21 @@ mod tests {
         assert!((centre.taps[0].uv - Vec2::splat(0.5)).length() < 1e-5, "{centre:?}");
         let right = at(origin + Vec3::X * (0.34 * 0.25));
         assert!((right.taps[0].uv - Vec2::new(0.75, 0.5)).length() < 1e-5, "{right:?}");
+    }
+
+    #[test]
+    fn a_tri_planar_volume_stays_in_the_scene_frame_when_the_mesh_left_its_centre() {
+        // the stored mesh is off the origin and longer than the scene unit of 2
+        let bounds = (Vec3::new(-0.4, -1.0, -1.1), Vec3::new(0.4, 2.4, 0.3));
+        let mesh = Mesh { positions: vec![bounds.0, bounds.1], ..Mesh::default() };
+        let mapped = super::map(&fill(2, None), Some(&mesh));
+        let at = |pos| tri_at(placed_of(&mapped), bounds, pos, Vec3::Z);
+        assert!((at(Vec3::ZERO) - Vec2::splat(0.5)).length() < 1e-5);
+        assert!((at(Vec3::new(1.0, 0.0, 0.0)) - Vec2::new(1.0, 0.5)).length() < 1e-5);
+        // a mesh that fills the scene frame but for float rounding keeps the file's own numbers
+        let centred = Mesh { positions: vec![Vec3::new(-1.0, -0.4, -0.2), Vec3::new(1.000_000_1, 0.4, 0.2)], ..Mesh::default() };
+        let mapped = super::map(&fill(2, None), Some(&centred));
+        assert_eq!((placed_of(&mapped).volume.offset, placed_of(&mapped).volume.size), ([0.0; 3], [1.0; 3]));
     }
 
     #[test]
