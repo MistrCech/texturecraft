@@ -1262,7 +1262,7 @@ impl GraphStore {
                 GraphInput::Constant(c) => put(*k, Tex::solid(side, side, [c[0], c[1], c[2], 1.0])),
                 GraphInput::Image(name) => {
                     if let Some(img) = env.images.get(name) {
-                        put(*k, Tex::from_fn(side, side, |u, v| img.sample(u, v)));
+                        put(*k, sampled_tex(side, pool.as_deref(), |u, v| img.sample(u, v)));
                     }
                 }
                 GraphInput::UvMask => {
@@ -1274,7 +1274,7 @@ impl GraphStore {
                     let mask: Vec<(u32, Tex)> = uv_mask.filter(|_| inner.reads_uv_mask()).map(|t| (UV_MASK_GIVEN, t.clone())).into_iter().collect();
                     let (_, cooked) = self.cook_at(inner, env, &mask, depth + 1)?;
                     let out = cooked.output(inner.output.as_deref()).ok_or_else(|| format!("graph {} has no output {:?}", inner.name, inner.output))?;
-                    put(*k, Tex::from_fn(side, side, |u, v| sample(out, u, v)));
+                    put(*k, sampled_tex(side, pool.as_deref(), |u, v| sample(out, u, v)));
                 }
                 // read black: what a stack input reads is given by the compositor
                 GraphInput::Nested(_) | GraphInput::Stack { .. } | GraphInput::StackAlpha { .. } | GraphInput::Anchor { .. } => {}
@@ -1443,6 +1443,16 @@ fn evaluate(
         }
     }
     Ok(merged)
+}
+
+/// `texel` at `side` × `side`, worked out on the graph's pool. The caller often waits for a render on a plain thread
+/// ([`once::wait_outside`]) while its own worker blocks: work sent from there to the shared pool never runs once every
+/// worker of that pool waits for a render.
+fn sampled_tex(side: usize, pool: Option<&ThreadPool>, texel: impl Fn(f32, f32) -> [f32; 4] + Sync) -> Tex {
+    match pool {
+        Some(pool) => pool.install(|| Tex::from_fn(side, side, &texel)),
+        None => Tex::from_fn(side, side, texel),
+    }
 }
 
 /// A baked map as a graph reads it, at `side` (normal maps with green pointing down, as the graph's own normals).
