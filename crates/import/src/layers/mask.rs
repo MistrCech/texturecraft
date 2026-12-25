@@ -158,7 +158,8 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
     /// One mask effect (`on`: it and everything holding it is switched on).
     fn effect(&mut self, e: &ProjectEffect, on: bool) {
         // An effect of a class the reader does not know has no switch to read: it counts as on.
-        let on = on && (e.is_enabled() || matches!(e, ProjectEffect::Other(_)));
+        // An anchor draws nothing: switched off, it still gives its readers what is below it
+        let on = on && (e.is_enabled() || matches!(e, ProjectEffect::Other(_) | ProjectEffect::Anchor(_)));
         let header = e.header();
         if let Some(h) = header {
             let blend = ResolvedBlend::of_mask(&h.blending);

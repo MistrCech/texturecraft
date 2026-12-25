@@ -387,6 +387,22 @@ fn anchors_inside_masks_are_recorded_and_read() {
 }
 
 #[test]
+fn an_anchor_switched_off_is_still_read() {
+    let mark = |uid: u64| ProjectEffect::Anchor(EffectHeader { uid: Some(uid), enabled: false, ..EffectHeader::default() });
+    let mut low = layer(1, "Low", ProjectLayerKind::Fill, vec![fill(2, ROUGH, vec![uniform(ROUGH, [1.0; 3])], vec![]), mark(41)]);
+    low.mask = Some(ProjectMask { enabled: true, initial: MaskInitial::Black, effects: vec![fill(3, 0, vec![uniform(0, [0.4; 3])], vec![]), mark(42)] });
+    let mut top = layer(5, "Top", ProjectLayerKind::Fill, vec![fill(6, ROUGH, vec![uniform(ROUGH, [0.5; 3])], vec![])]);
+    let read = fill(7, 0, vec![ProjectSource::Reference(reference(Some(42)))], vec![]);
+    top.mask = Some(ProjectMask { enabled: true, initial: MaskInitial::Black, effects: vec![read] });
+    let stack = build(vec![low, top]);
+    assert!(stack.verdict.all_exact(), "{:?}", stack.verdict);
+    let low = by_name(&stack, "Low");
+    let anchors: Vec<_> = low.content_effects.iter().chain(&low.mask.as_ref().unwrap().effects).filter(|e| matches!(e.kind, EffectKind::Anchor)).collect();
+    assert_eq!(anchors.len(), 2);
+    assert!(anchors.iter().all(|e| e.visible), "{anchors:?}");
+}
+
+#[test]
 fn an_alpha_matted_mask_reading_its_own_content_anchor_is_full_coverage() {
     let matted = |anchor: u64| ReferenceSource { alpha_matte: 1, bindings: vec![(BASE, 0)], ..reference(Some(anchor)) };
     // one project's logo layers: content, an anchor, and a mask reading that anchor alpha-matted
