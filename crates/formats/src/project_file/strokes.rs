@@ -37,8 +37,8 @@ pub const DIR: &str = "strokes/";
 pub const IMAGE_DIR: &str = "stroke_images/";
 /// Largest stroke record entry.
 pub const MAX_ENTRY: u64 = 256 << 20;
-/// Largest stroke image entry (a 2048² stencil is 16 MiB).
-pub const MAX_IMAGE_ENTRY: u64 = 64 << 20;
+/// Largest stroke image entry (a 4096² stencil is 64 MiB and its header).
+pub const MAX_IMAGE_ENTRY: u64 = 128 << 20;
 
 /// The entry name of the record keyed by `id`.
 pub fn entry_name(id: LayerId) -> String {

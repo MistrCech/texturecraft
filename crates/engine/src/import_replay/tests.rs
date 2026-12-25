@@ -600,6 +600,24 @@ fn a_stencil_limits_the_stroke_on_its_view() {
 }
 
 #[test]
+fn a_stencil_finer_than_the_texture_is_read_minified() {
+    let mesh = wall();
+    // black and white columns, 15 to a texel in the 2D view (fewer through the camera): read at single points they
+    // alternate from texel to texel
+    let width = RES * 15;
+    let columns: Arc<[f32]> = (0..width).map(|x| (x % 2) as f32).collect();
+    let stencil = ReplayStencil { image: StencilImage::Image { width, height: 1, values: columns }, matrix: [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 1.0] };
+    for (space, points) in [(StrokeSpace::Uv, [[0.2, 0.5], [0.8, 0.5]]), (camera(Vec3::Y), [[-0.3, 0.0], [0.3, 0.0]])] {
+        let mut s = step(PaintMode::Paint, vec![stroke(space.clone(), &points)]);
+        s.stencil = Some(ReplayStencil { matrix: on_view(&space, stencil.matrix), ..stencil.clone() });
+        let line = row(&replay(&mesh, &[job_of(s)])[0], RES / 2);
+        for x in RES / 2 - 8..RES / 2 + 8 {
+            assert!((line[x as usize] - 0.5).abs() < 0.05, "texel {x}: {}", line[x as usize]);
+        }
+    }
+}
+
+#[test]
 fn a_dynamic_alpha_lays_its_stamps_in_turn() {
     let mesh = wall();
     let full = ReplayTip::Image { width: 1, height: 1, values: Arc::from(vec![1.0]) };
@@ -1149,7 +1167,7 @@ fn steps_sharing_a_tip_s_pixels_share_its_image() {
     let mut c = a.clone();
     c.brush.tip = ReplayTip::Image { width: 2, height: 2, values: pixels() };
     let steps = [a, b, c];
-    let mut tips = TipImages::default();
+    let mut tips = StepImages::default();
     tips.make(&steps);
     let image = |s: &ReplayStep| Ready::of(s, &tips).unwrap().tip.image.unwrap();
     assert!(Arc::ptr_eq(&image(&steps[0]), &image(&steps[1])));
@@ -1162,5 +1180,5 @@ fn steps_sharing_a_tip_s_pixels_share_its_image() {
     bad.brush.tip = ReplayTip::Image { width: 2, height: 2, values: Arc::from(vec![1.0; 3]) };
     tips.make(std::slice::from_ref(&bad));
     assert_eq!(Ready::of(&bad, &tips).err().as_deref(), Some("the brush tip image is empty"));
-    assert_eq!(Ready::of(&bad, &TipImages::default()).err().as_deref(), Some("the brush tip image is empty"));
+    assert_eq!(Ready::of(&bad, &StepImages::default()).err().as_deref(), Some("the brush tip image is empty"));
 }

@@ -38,10 +38,11 @@ use crate::resources::{GreyImage, ProjectImages};
 pub const TIP_SIDE: u32 = 512;
 /// Longest side a bitmap tip keeps (larger ones are box-reduced).
 pub const MAX_BITMAP_SIDE: u32 = 1024;
-/// Side of a stencil drawn by its graph (it spans the whole view, so finer than a tip), and the longest side a bitmap
-/// stencil keeps.
+/// Side of a stencil drawn by its graph (it spans the whole view, so finer than a tip).
 pub const STENCIL_SIDE: u32 = 1024;
-pub const MAX_STENCIL_SIDE: u32 = 2048;
+/// Longest side a bitmap stencil keeps (Measured on a project painted through photo stencils up to 6K: fingerprints and
+/// chips came out softer from 2048; from the full 6K hardly closer than from this, for four times the pixels).
+pub const MAX_STENCIL_SIDE: u32 = 4096;
 /// Most stamps of a dynamic alpha's cycle rendered.
 pub const MAX_CYCLE: u32 = 256;
 /// A dynamic alpha's inputs (file data: the input names of the alpha graphs): the stamp a dab lays, and how many the

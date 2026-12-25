@@ -25,7 +25,7 @@
 //!   reached the throat's far wall and whitened a mask the reference leaves dark).
 //! - **Dynamic alphas**: dab `k` lays stamp `k + start` of the cycle (`start` drawn from the seed where the alpha says).
 //! - **Stencil**: once a stroke's dabs are laid, its coverage is multiplied by the stencil where each texel lies on the
-//!   stroke's view ([`texturecraft_paint::ViewStencil`]).
+//!   stroke's view ([`texturecraft_paint::ViewStencil`]), minified by how far the next texels lie there.
 //! - **Projection painting** (masks): the grey laid at each texel is the projected image's where the texel lies on the
 //!   stroke's view, placed as a stencil is ([`texturecraft_paint::commit_mask_texels`]).
 //! - **Smudge**: dab by dab, in order, each dab's texels (as the brush lays them, times the effect's opacity) draw what
@@ -71,8 +71,8 @@ use texturecraft_paint::alphas::AlphaImage;
 use texturecraft_paint::jitter::{Jittered, StrokeRandom, cycle_start};
 use texturecraft_paint::{
     Alignment, BrushAlpha, BrushSettings, ChannelTexels, CommitSource, Facing, PickCtx, RasterCtx, Reach, Ribbon, RibbonTiling, SeededJitter, Shape,
-    SpaceCurve, SpacePiece, Staging, Stamp, Stroke, StrokeCanvas, UvStamp, ViewStencil, commit_layer, commit_layer_texels, commit_mask, commit_mask_texels,
-    footprint, footprint_uv, placed_footprint, pressure_scale, rasterize, rasterize_ribbon_at, rasterize_uv_unclipped, smudge_in_place,
+    SpaceCurve, SpacePiece, Staging, Stamp, StencilLevels, Stroke, StrokeCanvas, UvStamp, ViewStencil, commit_layer, commit_layer_texels, commit_mask,
+    commit_mask_texels, footprint, footprint_uv, placed_footprint, pressure_scale, rasterize, rasterize_ribbon_at, rasterize_uv_unclipped, smudge_in_place,
 };
 use texturecraft_texel::TileImage;
 
@@ -395,44 +395,71 @@ struct Tip {
     drawn_start: bool,
 }
 
-/// Tip images made for a job's steps, by the pixels they are made from (their address and count, width and height):
-/// steps share their tips' pixels (one project's biggest mask: 1301 steps, 5 tips), and a tip made per step stretched
-/// its image and built its mips again each time.
+/// The pixels an image is made from: their address and count, width and height.
+type Pixels = (usize, usize, u32, u32);
+
+/// Tip and stencil images made for a job's steps, by the pixels they are made from: steps share their pixels (one
+/// project's biggest mask: 1301 steps, 5 tips), and one made per step stretched its image and built its mips again each
+/// time.
 #[derive(Default)]
-struct TipImages(HashMap<(usize, usize, u32, u32), Option<Arc<AlphaImage>>>);
+struct StepImages {
+    tips: HashMap<Pixels, Option<Arc<AlphaImage>>>,
+    /// Of the batch at hand only: a stencil is far bigger than a tip.
+    stencils: HashMap<Pixels, Option<StencilLevels>>,
+}
 
 /// Tip images kept besides a batch's own.
 const TIP_IMAGES_KEPT: usize = 64;
 
-impl TipImages {
-    fn key(width: u32, height: u32, values: &Arc<[f32]>) -> (usize, usize, u32, u32) {
+impl StepImages {
+    fn key(width: u32, height: u32, values: &Arc<[f32]>) -> Pixels {
         (values.as_ptr() as usize, values.len(), width, height)
     }
 
-    /// Makes the tip images of `steps` not made yet, side by side; past [`TIP_IMAGES_KEPT`], forgets the others.
+    /// Makes the images of `steps` not made yet, side by side; forgets the other stencils, and past
+    /// [`TIP_IMAGES_KEPT`] the other tips.
     fn make(&mut self, steps: &[ReplayStep]) {
         let mut wanted = HashMap::new();
         for step in steps {
             for tip in std::iter::once(&step.brush.tip).chain(&step.brush.cycle) {
                 if let ReplayTip::Image { width, height, values } = tip {
-                    wanted.entry(TipImages::key(*width, *height, values)).or_insert((*width, *height, values));
+                    wanted.entry(StepImages::key(*width, *height, values)).or_insert((*width, *height, values));
                 }
             }
         }
-        if self.0.len() + wanted.len() > TIP_IMAGES_KEPT {
-            self.0.retain(|key, _| wanted.contains_key(key));
+        if self.tips.len() + wanted.len() > TIP_IMAGES_KEPT {
+            self.tips.retain(|key, _| wanted.contains_key(key));
         }
-        let todo: Vec<_> = wanted.into_iter().filter(|(key, _)| !self.0.contains_key(key)).collect();
+        let todo: Vec<_> = wanted.into_iter().filter(|(key, _)| !self.tips.contains_key(key)).collect();
         let made: Vec<_> = todo
             .into_par_iter()
             .map(|(key, (width, height, values))| (key, AlphaImage::from_pixels(width as usize, height as usize, values).map(Arc::new)))
             .collect();
-        self.0.extend(made);
+        self.tips.extend(made);
+
+        let mut wanted = HashMap::new();
+        for stencil in steps.iter().flat_map(|s| s.stencil.iter().chain(&s.projection)) {
+            if let StencilImage::Image { width, height, values } = &stencil.image {
+                wanted.entry(StepImages::key(*width, *height, values)).or_insert((*width, *height, values));
+            }
+        }
+        self.stencils.retain(|key, _| wanted.contains_key(key));
+        for (key, (width, height, values)) in wanted {
+            self.stencils.entry(key).or_insert_with(|| StencilLevels::new(width as usize, height as usize, values.clone()));
+        }
+    }
+
+    /// The levels of a stencil's image: those made, or made now.
+    fn levels(&self, width: u32, height: u32, values: &Arc<[f32]>) -> Option<StencilLevels> {
+        match self.stencils.get(&StepImages::key(width, height, values)) {
+            Some(made) => made.clone(),
+            None => StencilLevels::new(width as usize, height as usize, values.clone()),
+        }
     }
 
     /// The image of a tip's `width × height` `values`: the one made, or made now.
     fn get(&self, width: u32, height: u32, values: &Arc<[f32]>) -> Result<Arc<AlphaImage>, String> {
-        let made = match self.0.get(&TipImages::key(width, height, values)) {
+        let made = match self.tips.get(&StepImages::key(width, height, values)) {
             Some(made) => made.clone(),
             None => AlphaImage::from_pixels(width as usize, height as usize, values).map(Arc::new),
         };
@@ -442,11 +469,11 @@ impl TipImages {
 
 impl Tip {
     fn of(brush: &ReplayBrush) -> Result<Tip, String> {
-        Tip::with(brush, &TipImages::default())
+        Tip::with(brush, &StepImages::default())
     }
 
     /// `brush`'s tip, its images from `images` where they are made.
-    fn with(brush: &ReplayBrush, images: &TipImages) -> Result<Tip, String> {
+    fn with(brush: &ReplayBrush, images: &StepImages) -> Result<Tip, String> {
         let mut cycle = Vec::with_capacity(brush.cycle.len());
         for stamp in &brush.cycle {
             match stamp {
@@ -503,12 +530,13 @@ impl Tip {
 }
 
 /// A step's stencil, ready to sample.
-fn view_stencil(stencil: &ReplayStencil) -> Result<ViewStencil, String> {
+fn view_stencil(stencil: &ReplayStencil, images: &StepImages) -> Result<ViewStencil, String> {
     match &stencil.image {
         StencilImage::Uniform(v) => Ok(ViewStencil::uniform(*v)),
-        StencilImage::Image { width, height, values } => {
-            ViewStencil::image(*width as usize, *height as usize, values.clone(), stencil.matrix).ok_or_else(|| "the stencil image is empty".to_string())
-        }
+        StencilImage::Image { width, height, values } => images
+            .levels(*width, *height, values)
+            .and_then(|levels| ViewStencil::image(levels, stencil.matrix))
+            .ok_or_else(|| "the stencil image is empty".to_string()),
     }
 }
 
@@ -541,13 +569,24 @@ impl OnView<'_> {
             OnView::Texture(set) => Some(set.view_place(x, y)),
         }
     }
+
+    /// How far the texels next to `(x, y)`, which lies at `at` on the view, lie from it there: along its row and its
+    /// column, to the nearer of the two neighbours (the other may be on another island); 0 where neither is on the view.
+    fn steps(&self, canvas: &StrokeCanvas, x: u32, y: u32, at: Vec2) -> [Vec2; 2] {
+        let (w, h) = (canvas.alpha.width(), canvas.alpha.height());
+        let step = |a: Option<(u32, u32)>, b: Option<(u32, u32)>| {
+            let away = |p: Option<(u32, u32)>| p.filter(|(x, y)| *x < w && *y < h).and_then(|(x, y)| self.at(canvas, x, y)).map(|p| p - at);
+            [away(a), away(b)].into_iter().flatten().min_by(|a, b| a.length_squared().total_cmp(&b.length_squared())).unwrap_or(Vec2::ZERO)
+        };
+        [step(x.checked_sub(1).map(|x| (x, y)), Some((x + 1, y))), step(y.checked_sub(1).map(|y| (x, y)), Some((x, y + 1)))]
+    }
 }
 
 /// Multiplies a laid stroke's coverage by `stencil` where each texel lies on the stroke's view (nothing behind the
 /// camera).
 fn through(set: &SetMesh, stroke: &ReplayStroke, stencil: &ViewStencil, canvas: &mut StrokeCanvas) {
     let on = OnView::of(set, stroke);
-    canvas.scale(|canvas, x, y| on.at(canvas, x, y).map_or(0.0, |p| stencil.at(p)));
+    canvas.scale(|canvas, x, y| on.at(canvas, x, y).map_or(0.0, |p| stencil.at(p, on.steps(canvas, x, y, p))));
 }
 
 /// Lays every step of `job` into its target. A stroke's or a path's dabs do not depend on what earlier strokes painted,
@@ -559,7 +598,7 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
     // strokes laid ahead at once; each holds a canvas of the set's size until its commit
     let ahead = rayon::current_num_threads().clamp(1, 16);
     let pieces = |s: &ReplayStep| s.strokes.len() + s.paths.len();
-    let mut tips = TipImages::default();
+    let mut tips = StepImages::default();
     let mut k = 0;
     while k < job.steps.len() {
         // the batch: steps k..end, up to `ahead` strokes (at least one step); a smudge step alone
@@ -620,7 +659,7 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
                 match (&paint.projection, job.target) {
                     (Some(image), ReplayTarget::Mask(id)) => {
                         let on = OnView::of(set, stroke);
-                        let grey = |x: u32, y: u32| Some((on.at(&canvas, x, y).map_or(0.0, |p| image.at(p)), 1.0));
+                        let grey = |x: u32, y: u32| Some((on.at(&canvas, x, y).map_or(0.0, |p| image.at(p, on.steps(&canvas, x, y, p))), 1.0));
                         commit_mask_texels(&mut pixels, id, set.size(), &grey, source(step, &canvas, 1.0));
                     }
                     _ => {
@@ -672,14 +711,14 @@ struct Paint {
 
 impl Ready {
     /// `step` ready to lay; the first error of its tip, sources, stencil and projection, in that order.
-    fn of(step: &ReplayStep, tips: &TipImages) -> Result<Ready, String> {
+    fn of(step: &ReplayStep, tips: &StepImages) -> Result<Ready, String> {
         let tip = Tip::with(&step.brush, tips)?;
         if step.mode == PaintMode::Smudge {
             return Ok(Ready { tip, paint: None });
         }
         let sources = Sources::of(step)?;
-        let stencil = step.stencil.as_ref().map(view_stencil).transpose()?;
-        let projection = step.projection.as_ref().map(view_stencil).transpose()?;
+        let stencil = step.stencil.as_ref().map(|s| view_stencil(s, tips)).transpose()?;
+        let projection = step.projection.as_ref().map(|s| view_stencil(s, tips)).transpose()?;
         Ok(Ready { tip, paint: Some(Paint { sources, stencil, projection }) })
     }
 }
