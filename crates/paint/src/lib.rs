@@ -44,7 +44,7 @@ pub use path::{
 pub use pickup::{CloneSource, PICKUP_SOURCE_REFUSED, Pickup, PickupMode, SmudgeLane, SmudgeSource, smudge_in_place};
 pub use raster::{
     Facing, RasterCtx, Reach, StrokeCanvas, UvStamp, fill_coverage, fill_coverage_surfaces, fill_triangle_surfaces, fill_triangles, footprint, footprint_uv,
-    non_owner_covers, placed_footprint, rasterize, rasterize_uv, rasterize_uv_smudge, rasterize_uv_unclipped, surface_reach,
+    non_owner_covers, placed_footprint, rasterize, rasterize_uv, rasterize_uv_smudge, rasterize_uv_unclipped, round_reach,
 };
 pub use ribbon::{Ribbon, RibbonTiling, rasterize_ribbon, rasterize_ribbon_at};
 pub use stamp_source::StampSource;

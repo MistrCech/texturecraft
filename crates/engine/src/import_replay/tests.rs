@@ -841,7 +841,7 @@ fn replayed_dabs_reach_along_the_surface_and_live_painting_keeps_the_plane() {
     let set = wall_set(&mesh);
     let b = brush(0.1);
     let tip = Tip::of(&b).unwrap();
-    assert_eq!(raster_ctx(&set, &b, Vec3::Z, tip.shape()).reach, Reach::Surface);
+    assert_eq!(raster_ctx(&set, &b, Vec3::Z, tip.shape()).reach, Reach::Round);
     assert_eq!(Reach::default(), Reach::Plane);
 }
 

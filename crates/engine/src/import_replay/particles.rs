@@ -1,6 +1,6 @@
 //! Particle strokes: each stroke's particles spawn at its recorded points and along its path on the mesh, move by
 //! [`texturecraft_paint::particles::simulate`], and their dabs are laid by the same rasteriser as every other replayed
-//! dab (a texel's distance along the surface, no culling: particles lie on the surface they reach). Symmetry copies
+//! dab (the same reach, no culling: particles lie on the surface they reach). Symmetry copies
 //! and the stroke's own dabs are not laid (measured: a mirrored stroke does not mirror its particles).
 
 use texturecraft_geom::glam::{Vec2, Vec3};
