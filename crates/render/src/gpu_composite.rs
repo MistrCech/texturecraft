@@ -907,7 +907,9 @@ fn graph_operation(
         fill_projection::place_image(&Projection::default(), Sampling::SAVED_BEFORE, &mut op, inputs).ok_or(unsupported)?;
         if owner.1.is_some() && alpha.is_none() {
             let normal_or_height = matches!(channel, ChannelKind::NormalMap | ChannelKind::Signed);
-            op.procedural[0] = if normal_or_height && output.is_some_and(|name| graph.colour_outputs.contains(name)) {
+            op.procedural[0] = if graph.filters_coverage(channel, output) {
+                3 // take the content's place, the output's own alpha as the coverage
+            } else if normal_or_height && output.is_some_and(|name| graph.colour_outputs.contains(name)) {
                 2 // use the output's own alpha
             } else if !normal_or_height || graph.inputs.values().any(|input| matches!(input, texturecraft_core::GraphInput::Stack { channel: None })) {
                 1 // use the layer's current coverage
@@ -3850,6 +3852,81 @@ mod procedural_tests {
             }
             for (index, (gpu, cpu)) in actual.iter().zip(expected).enumerate() {
                 assert!(gpu.abs_diff(cpu) <= 2, "scaled graph sample {index}: GPU {gpu}, CPU {cpu}");
+            }
+        }
+    }
+
+    /// A height filter through a grey floating point output takes the content's place, the coverage filtered with it
+    /// ([`texturecraft_core::GraphRef::filters_coverage`]), at any opacity of the effect.
+    #[test]
+    fn a_height_filter_filtering_its_coverage_matches_the_cpu() {
+        use texturecraft_compose::{
+            BakedMaps, GraphStore,
+            display::tile_bytes,
+            eval::{Composite, Inputs, composite_tiles, prepare_texture_set_graphs},
+        };
+        use texturecraft_core::{ChannelBlend, GraphInput, GraphRef};
+
+        let mut gpu = Headless::for_required_tests();
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, TILE, TILE));
+        let mut graphs = GraphStore::default();
+        let quarter = graphs.add_text(concat!(
+            "format 3\nsize 64\nsubgraph fn1\nmeta kind \"function\"\nmeta float32 \"1\"\nnode 2 f_pos\n",
+            "node 3 f_sample_gray a=@2 slot=\"in\" filter=0\nnode 4 f_float v=0.25\nnode 5 f_mul a=@3 b=@4\nnode 1 f_out in=@5\nend\n",
+            "node 1 input idx=0 gray=1\nnode 2 pixel_processor fn=\"fn1\" in=@1\noutput result 2\n"
+        ));
+        for (opacity, height, expected) in [(1.0, 0.8, 0.3 + 0.8 * 0.25 * 0.25), (1.0, -0.8, 0.3 - 0.8 * 0.25 * 0.25), (0.4, 0.8, 0.3 + 0.8 * 0.7 * 0.7)] {
+            let channels = [Channel::Height];
+            let mut project = Project::new("Filtered coverage", "builtin:plane");
+            project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+            for (value, mode) in [(0.3, BlendMode::Normal), (height, BlendMode::LinearDodge)] {
+                let id = project.alloc_id();
+                let fill = Fill { sources: BTreeMap::from([(Channel::Height, Source::Uniform([value; 3]))]), ..Default::default() };
+                let mut layer = Layer::new(id, "Fill", LayerKind::Fill(fill), &channels);
+                layer.channels.insert(Channel::Height, ChannelBlend { mode, opacity: 1.0 });
+                if mode == BlendMode::LinearDodge {
+                    let mut graph = GraphRef::new(quarter.clone(), "Scale");
+                    graph.inputs.insert(0, GraphInput::Stack { channel: None });
+                    graph.outputs.insert(Channel::Height, "result".into());
+                    graph.float_outputs.insert("result".into());
+                    let mut effect = Effect::new(project.alloc_id(), EffectKind::Graph { graph, projection: Projection::default() });
+                    effect.opacity = opacity;
+                    layer.content_effects.push(effect);
+                }
+                project.insert_layer(0, layer, None, true).unwrap();
+            }
+            let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
+            let inputs = Inputs {
+                project: &project,
+                ts: 0,
+                mesh: &mesh,
+                gbuf: &gbuf,
+                pixels: &pixels,
+                baked: &baked,
+                block_scales: project.texture_sets[0].block_scales(),
+                preview: None,
+                images: &images,
+                graphs: &graphs,
+                bounds: mesh.bounds(),
+            };
+            prepare_texture_set_graphs(&inputs);
+            let mut program = CompositeProgram::try_compile_inputs(&inputs, None).unwrap();
+            program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+            let mut cpu = Composite::new(&channels, TILE);
+            composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
+            let value = cpu.value(Channel::Height, 10, 10)[0];
+            assert!((value - expected).abs() < 2e-3, "CPU at opacity {opacity}: {value}, expected {expected}");
+
+            let Some(gpu) = &mut gpu else { continue };
+            gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
+            gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+            let bytes = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::Height, 0, 0);
+            let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][DisplayKind::Height as usize]).unwrap();
+            assert_eq!(actual.len(), bytes.len());
+            for (index, (gpu, cpu)) in actual.as_chunks::<8>().0.iter().zip(bytes.as_chunks::<8>().0).enumerate() {
+                let [gpu, cpu] = [gpu, cpu].map(|texel| half::f16::from_le_bytes([texel[0], texel[1]]).to_f32());
+                assert!((gpu - cpu).abs() <= 2e-3, "opacity {opacity}, texel {index}: GPU {gpu}, CPU {cpu}");
             }
         }
     }

@@ -38,7 +38,7 @@ use crate::fill_depth::FillDepth;
 use crate::fill_place::FillPlace;
 use crate::flatten_folder_error::FlattenFolderError;
 use crate::generator_maps::GeneratorMaps;
-use crate::graphs::{self, Cooked, GraphStore, GraphUse, RenderEnv, TileCook};
+use crate::graphs::{self, Cooked, Given, GraphStore, GraphUse, RenderEnv, TileCook};
 use crate::held_fields::HeldFields;
 use crate::mask_gray::MaskGray;
 use crate::micro_detail::AnchorHeights;
@@ -319,21 +319,34 @@ impl Inputs<'_> {
         let count = self.tile_grid().map_or(1, |grid| grid.cols * grid.rows);
         let tiles = cooked_per_uv_tile(g, projection, count).then(|| uv_tiles_in(self, (0, 0, size.0, size.1))).flatten();
         if let Some(tiles) = tiles {
-            let tiles: Vec<TileCook> = tiles
-                .into_iter()
-                .map(|(x0, y0, side)| {
-                    let mut cook = tile_cook(self, g, &[], (0, 0, size.0), (x0, y0, side));
-                    if g.reads_uv_mask() {
-                        cook.given.push((graphs::UV_MASK_GIVEN, self.uv_mask((x0, y0, side, side), [side as usize; 2])));
-                    }
-                    cook
-                })
-                .collect();
+            let tiles: Vec<TileCook> = tiles.into_iter().map(|tile| tile_cook(self, g, &[], (0, 0, size.0), tile)).collect();
             return self.graphs.cook_tiles_for(use_, g, &self.render_env(), size, &tiles);
         }
         let env = self.render_env();
-        let given: Vec<(u32, Tex)> = g.reads_uv_mask().then(|| (graphs::UV_MASK_GIVEN, self.uv_mask((0, 0, size.0, size.1), env.size))).into_iter().collect();
+        let given = self.mesh_given(g, (0, 0, size.0, size.1), env.size);
         self.graphs.cook_for(use_, g, &env, &given)
+    }
+
+    /// What graph `g` reads of the mesh itself (the UV mask, the surface's position) over atlas region `(x0, y0, w, h)`, by
+    /// its slot of a cook's `given`.
+    fn mesh_given(&self, g: &GraphRef, region: (u32, u32, u32, u32), size: [usize; 2]) -> Vec<(u32, Tex)> {
+        let mask = g.reads_uv_mask().then(|| (graphs::UV_MASK_GIVEN, self.uv_mask(region, size)));
+        let position = g.reads_mesh_position().then(|| (graphs::MESH_POSITION_GIVEN, self.mesh_position(region, size)));
+        mask.into_iter().chain(position).collect()
+    }
+
+    /// Where the set's surface is over atlas region `(x0, y0, w, h)` at `across` × `down` (nearest texel), in the mesh's
+    /// coordinates: the last triangle's where several cover the texel's centre (measured on parts sharing their UVs: the
+    /// surface nearest to the origin gave the noise of another copy), 0 where none does.
+    fn mesh_position(&self, (x0, y0, w, h): (u32, u32, u32, u32), [across, down]: [usize; 2]) -> Tex {
+        let g = self.gbuf;
+        let texel = |i: usize| {
+            let x = x0 + ((i % across) as u64 * u64::from(w) / across as u64) as u32;
+            let y = y0 + ((i / across) as u64 * u64::from(h) / down as u64) as u32;
+            let surface = (x < g.width).then(|| g.surface_last(self.mesh, (y * g.width + x) as usize)).flatten();
+            surface.map_or([0.0, 0.0, 0.0, 1.0], |s| [s.pos.x, s.pos.y, s.pos.z, 1.0])
+        };
+        Tex { w: across, h: down, px: (0..across * down).map(texel).collect() }
     }
 
     /// The set's UV mask over atlas region `(x0, y0, w, h)` at `across` × `down` (nearest texel): white where one of its
@@ -358,16 +371,21 @@ fn laid_one_to_one(projection: &Projection) -> bool {
 }
 
 /// Whether graph `g`, laid on through `projection` on a set of `tiles` UV tiles, is cooked tile by tile (see
-/// `Inputs::static_cook`): read 1:1 on several tiles, it reads the mesh (a baked map, or the UV mask).
+/// `Inputs::static_cook`): read 1:1 on several tiles, it reads the mesh (a baked map, the UV mask or the surface's position).
 fn cooked_per_uv_tile(g: &GraphRef, projection: &Projection, tiles: u32) -> bool {
-    tiles > 1 && laid_one_to_one(projection) && (g.reads_uv_mask() || g.inputs.values().any(|i| matches!(i, GraphInput::Baked(_))))
+    tiles > 1 && laid_one_to_one(projection) && (reads_mesh(g) || g.inputs.values().any(|i| matches!(i, GraphInput::Baked(_))))
 }
 
 /// Whether the cook of graph `g` (reading nothing of the stack), laid on through `projection` on a set of `tiles` UV
-/// tiles, is made from what only the compositor knows (the set's UV mask, or each UV tile's baked maps): the GPU reads
+/// tiles, is made from what only the compositor knows (the set's UV mask or surface position, or each UV tile's baked maps): the GPU reads
 /// the cook its use notes, as it does a graph reading the stack's.
 pub fn cooked_by_compositor(g: &GraphRef, projection: &Projection, tiles: u32) -> bool {
-    g.reads_uv_mask() || cooked_per_uv_tile(g, projection, tiles)
+    reads_mesh(g) || cooked_per_uv_tile(g, projection, tiles)
+}
+
+/// Whether `g` reads what the compositor draws from the mesh (`Inputs::mesh_given`).
+fn reads_mesh(g: &GraphRef) -> bool {
+    g.reads_uv_mask() || g.reads_mesh_position()
 }
 
 /// The composited channels of one texture set.
@@ -2948,6 +2966,9 @@ enum Cover {
     /// A colour output's own alpha, on height and normal (a gradient filter passes its input's alpha, the stack's
     /// coverage, on).
     OutputAlpha,
+    /// What the filter makes of the coverage below, held by its cook as the output's alpha, on height
+    /// ([`GraphRef::filters_coverage`]): the result takes the content's place, coverage and all.
+    Filtered,
     /// The whole layer, on height and normal, for a grey output of a graph that does not read the stack it runs on
     /// (a shut-line filter's height leaves −1 over an empty height, whatever is below).
     Whole,
@@ -2963,6 +2984,9 @@ impl Cover {
         }
         if !matches!(channel.kind(), ChannelKind::Signed | ChannelKind::NormalMap) {
             return Cover::Below;
+        }
+        if g.filters_coverage(channel.kind(), output) {
+            return Cover::Filtered;
         }
         if output.is_some_and(|o| g.colour_outputs.contains(o)) {
             return Cover::OutputAlpha;
@@ -3030,6 +3054,7 @@ fn tile_cook(inp: &Inputs, graph: &GraphRef, given: &[(u32, Tex)], (rx0, ry0, w)
             .collect();
         cropped.push((*k, Tex { w: s, h: s, px }));
     }
+    cropped.extend(inp.mesh_given(graph, (x0, y0, side, side), [s, s]));
     TileCook { origin: (x0, y0), side, given: cropped }
 }
 
@@ -3190,15 +3215,31 @@ fn graph_region(
             (emit.line)(format!("Stack inputs ready for graph {:?} ({})", graphs::trace_name(&graph.name), own.map_or("mask", Channel::label)));
         }
         let size = (inp.gbuf.width, inp.gbuf.height);
-        let cooked = match uv_tiles_in(inp, (rx0, ry0, w, h)) {
+        let laid_on = |given: Vec<(u32, Tex)>| match uv_tiles_in(inp, (rx0, ry0, w, h)) {
             // a UV-tiled set: each tile cooked alone, on its share of the stack
-            Some(tiles) => {
-                let tiles: Vec<TileCook> = tiles.into_iter().map(|tile| tile_cook(inp, graph, &given, (rx0, ry0, w), tile)).collect();
-                inp.graphs.cook_tiles_for(use_.clone(), graph, &env, size, &tiles)
-            }
+            Some(tiles) => Given::Tiles(tiles.into_iter().map(|tile| tile_cook(inp, graph, &given, (rx0, ry0, w), tile)).collect()),
             None => {
-                let given: Vec<(u32, Tex)> = given.into_iter().map(|(k, image)| (k, to_size(image))).collect();
-                inp.graphs.cook_for(use_.clone(), graph, &env, &given)
+                let mut given: Vec<(u32, Tex)> = given.into_iter().map(|(k, image)| (k, to_size(image))).collect();
+                given.extend(inp.mesh_given(graph, (rx0, ry0, w, h), env.size));
+                Given::Whole(given)
+            }
+        };
+        let filtered = own.and_then(|c| graph.output_for(c).flatten().filter(|output| graph.filters_coverage(c.kind(), Some(output))));
+        let cooked = if let Some(output) = filtered {
+            // the stack's coverage (its image's alpha) as the graph reads a height
+            let coverage = given.iter().map(|(k, image)| match graph.inputs.get(k) {
+                Some(GraphInput::Stack { channel: None }) => {
+                    let px = image.px.iter().map(|p| [0.5 + 0.5 * p[3], 0.5 + 0.5 * p[3], 0.5 + 0.5 * p[3], 1.0]).collect();
+                    (*k, Tex { w: image.w, h: image.h, px })
+                }
+                _ => (*k, image.clone()),
+            });
+            let coverage = laid_on(coverage.collect());
+            inp.graphs.cook_covered_for(use_.clone(), graph, &env, size, [&laid_on(given), &coverage], output)
+        } else {
+            match laid_on(given) {
+                Given::Whole(given) => inp.graphs.cook_for(use_.clone(), graph, &env, &given),
+                Given::Tiles(tiles) => inp.graphs.cook_tiles_for(use_.clone(), graph, &env, size, &tiles),
             }
         };
         // a cook that failed now (none, or the one the use read last) may be found later: not kept for other blocks
@@ -3241,11 +3282,12 @@ fn graph_region(
                     let a = match cover_rule {
                         Cover::Alpha => alpha_plane.map_or(1.0, |p| graphs::at_texel(p, x, y, size)[0].clamp(0.0, 1.0)),
                         Cover::OutputAlpha => g[3].clamp(0.0, 1.0),
-                        Cover::Whole => 1.0,
+                        Cover::Whole | Cover::Filtered => 1.0,
                         Cover::Below => cov,
                     };
                     let p = graphs::graph_to_channel(c.kind(), g, linear);
                     let (v, nc) = over_comps(c.components(), inp.project.rules.blend, stores_unit(inp, c), blend.mode, v_in, cov, p, a * opacity);
+                    let nc = if cover_rule == Cover::Filtered { cov + (g[3].clamp(0.0, 1.0) - cov) * opacity } else { nc };
                     if let Some(px) = data.get_mut(i * 4..i * 4 + 4) {
                         px.copy_from_slice(&[v[0] * nc, v[1] * nc, v[2] * nc, nc]);
                     }
@@ -8248,9 +8290,9 @@ mod tests {
         let text = "format 3\nsize 64\nsubgraph fn1\nmeta kind \"function\"\nmeta float32 \"1\"\nnode 2 f_pos\nnode 3 f_sample_gray a=@2 slot=\"in\" filter=0\n\
                     node 4 f_float v=2\nnode 5 f_mul a=@3 b=@4\nnode 1 f_out in=@5\nend\n\
                     node 1 input idx=0 gray=1\nnode 2 pixel_processor fn=\"fn1\" in=@1\noutput result 2\n";
-        let laid = |float: bool, height: f32| {
+        let laid_by = |text: &str, float: bool, height: f32| {
             let mut graphs = GraphStore::default();
-            let mut filter = GraphRef::new(graphs.add_text(text), "Double");
+            let mut filter = GraphRef::new(graphs.add_text(text), "Scale");
             filter.inputs.insert(0, GraphInput::Stack { channel: None });
             filter.outputs.insert(Channel::Height, "result".into());
             if float {
@@ -8266,10 +8308,14 @@ mod tests {
             content_fx(&mut f, id, EffectKind::Graph { graph: filter, projection: Projection::default() });
             run_with(&f, &graphs).value(Channel::Height, 5, 5)[0]
         };
+        let laid = |float: bool, height: f32| laid_by(text, float, height);
         for height in [0.0, 0.25, -0.25] {
             assert!((laid(true, height) - 2.0 * height).abs() < 1e-3, "{height}: {}", laid(true, height));
         }
         assert!((laid(false, -0.25) - 0.5).abs() < 1e-3, "laid over 0..1: 0.375 doubled is 0.75, {}", laid(false, -0.25));
+        // The coverage passes through it as well (doubled, it stays whole): a quarter of the height covers a quarter
+        let quarter = laid_by(&text.replace("f_float v=2", "f_float v=0.25"), true, 0.8);
+        assert!((quarter - 0.8 * 0.25 * 0.25).abs() < 1e-3, "{quarter}");
     }
 
     #[test]
@@ -8849,6 +8895,51 @@ mod tests {
             for ((x, y), want) in [(inside, covered), (outside, 1.0 - covered)] {
                 let got = graphs::at_texel(plane, x, y, (64, 64))[0];
                 assert!((got - want).abs() < 1e-3, "nested {nested}, cook at ({x}, {y}): {got}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_graph_reads_the_surfaces_position_in_the_meshs_coordinates() {
+        use crate::graphs::tests::INVERT;
+        use texturecraft_geom::glam::{Vec2, Vec3};
+        // half the UV square, a quarter of a unit across: a position scaled to its bounds would read 0..1
+        let mut f = fixture();
+        f.mesh = Mesh {
+            positions: vec![Vec3::new(0.5, 0.5, 0.25), Vec3::new(0.75, 0.5, 0.25), Vec3::new(0.5, 0.75, 0.25)],
+            normals: vec![Vec3::Z; 3],
+            uvs: vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)],
+            tangents: vec![Vec3::X.extend(1.0); 3],
+            indices: vec![0, 1, 2],
+            submeshes: vec![texturecraft_geom::SubMesh { name: "Half".into(), material: 0, start: 0, count: 3 }],
+            materials: vec!["m".into()],
+            ..Mesh::default()
+        };
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64);
+        let (x, y) = if f.gbuf.tri[4 * 64 + 4] != NO_TRI { (4u32, 4u32) } else { (60, 60) };
+        let pos = f.gbuf.surface(&f.mesh, (y * 64 + x) as usize).expect("covered").pos;
+
+        // read directly (inverted once) and by a graph nested in another (inverted twice)
+        for nested in [false, true] {
+            let mut graphs = GraphStore::default();
+            let invert = graphs.add_text(INVERT);
+            let mut source = GraphRef::new(invert.clone(), "invert");
+            source.inputs.insert(0, GraphInput::MeshPosition);
+            if nested {
+                let inner = source;
+                source = GraphRef::new(invert, "invert");
+                source.inputs.insert(0, GraphInput::Nested(Box::new(inner)));
+            }
+            let mut f =
+                Fixture { project: f.project.clone(), mesh: f.mesh.clone(), gbuf: f.gbuf.clone(), pixels: PixelStore::default(), baked: BakedMaps::default() };
+            let id = graph_fill(&mut f, Channel::BaseColor, source, Projection::default());
+            run_with(&f, &graphs);
+            let key = graphs.use_cook_key(&GraphUse { set: 0, id, channel: Some(Channel::BaseColor) }).expect("noted");
+            let cooked = graphs.cooked(&key).expect("held");
+            let got = graphs::at_texel(cooked.output(None).expect("output"), x, y, (64, 64));
+            for (got, pos) in got.into_iter().zip(pos.to_array()) {
+                let want = if nested { pos } else { 1.0 - pos };
+                assert!((got - want).abs() < 1e-3, "nested {nested}: {got} for {pos}");
             }
         }
     }

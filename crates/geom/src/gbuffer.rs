@@ -305,6 +305,16 @@ impl UvGBuffer {
         Some(nearest.0)
     }
 
+    /// [`UvGBuffer::surface`], but of all the surfaces that cover texel `i` the last triangle's, as a render of the mesh into
+    /// its UVs leaves it. The owner unless the buffer was made under [`SharedTexel::NearestToOrigin`].
+    pub fn surface_last(&self, mesh: &Mesh, i: usize) -> Option<Surface> {
+        let owner = self.surface(mesh, i)?;
+        let end = self.hidden.partition_point(|(texel, _)| (*texel as usize) <= i);
+        let hidden = end.checked_sub(1).and_then(|last| self.hidden.get(last));
+        let last = hidden.filter(|(texel, triangle)| *texel as usize == i && *triangle > owner.tri);
+        Some(last.and_then(|(_, triangle)| self.cover(mesh, i, *triangle)).unwrap_or(owner))
+    }
+
     /// The surface of `triangle` at the centre of texel `i`, as the rasterizer computes it.
     fn cover(&self, mesh: &Mesh, i: usize, triangle: u32) -> Option<Surface> {
         let size = Vec2::new(self.width as f32, self.height as f32);
@@ -415,6 +425,12 @@ mod tests {
         assert_eq!(shared.surface_nearest(&m, 255, Vec3::ZERO), None);
         let last = UvGBuffer::try_new_shared(&m, 0, 16, 16, SharedTexel::Last).unwrap();
         assert_eq!(last.surface_nearest(&m, 1, Vec3::ZERO), last.surface(&m, 1), "the last triangle's rule knows no other surface");
+        // The last triangle's, whichever owns the texel
+        for i in [1, 13] {
+            assert_eq!(shared.surface_last(&m, i), last.surface(&m, i));
+            assert_eq!(last.surface_last(&m, i), last.surface(&m, i));
+        }
+        assert_eq!(shared.surface_last(&m, 255), None);
         // Copies in the same place: the last one, as before
         assert_eq!(owners([level, level], SharedTexel::NearestToOrigin).tri, owners([level, level], SharedTexel::Last).tri);
     }

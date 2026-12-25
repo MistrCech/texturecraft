@@ -46,6 +46,7 @@ fn graph_json(g: &GraphRef) -> Value {
         GraphInput::Image(name) => json!({ "image": name }),
         GraphInput::Nested(inner) => json!({ "graph": graph_json(inner) }),
         GraphInput::UvMask => json!({ "uvMask": true }),
+        GraphInput::MeshPosition => json!({ "meshPosition": true }),
         GraphInput::Stack { channel } => json!({ "stack": channel.map(|c| c.id()) }),
         GraphInput::StackAlpha { channel } => json!({ "stackAlpha": channel.map(|c| c.id()) }),
         GraphInput::Anchor { anchor, channel, levels } => json!({ "anchor": anchor.0, "channel": channel.map(|c| c.id()), "levels": levels.is_some() }),

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::{LayerId, Levels};
-use crate::{BakedMap, Channel};
+use crate::{BakedMap, Channel, ChannelKind};
 
 /// How deep graphs may feed each other's inputs ([`GraphInput::Nested`]). Deeper references are refused where they are
 /// evaluated (a hostile file can nest as deep as its parser allows).
@@ -75,6 +75,10 @@ pub enum GraphInput {
     /// The texture set's UV mask: white on texels whose centres its triangles cover, black elsewhere; on a UV-tiled set
     /// each UV tile's own where the graph is cooked tile by tile (what the reference app feeds its mask generators).
     UvMask,
+    /// Where the texture set's surface is: x, y and z of the mesh at each texel's centre, in the mesh's own coordinates (no
+    /// normalisation, so values below 0 and above 1), 0 off the mesh. What the reference app feeds its 3D noises; the baked
+    /// [`BakedMap::Position`] is another image, scaled to 0..1 over the set or the scene as it was baked.
+    MeshPosition,
     /// The stack below the graph: the mask it is in, or a layer channel (`None`: the channel it runs on).
     Stack { channel: Option<Channel> },
     /// The coverage of what [`GraphInput::Stack`] with the same channel reads (grey; 0 where nothing is below).
@@ -226,12 +230,32 @@ impl GraphRef {
         self.inputs.values().any(|i| matches!(i, GraphInput::Stack { .. } | GraphInput::StackAlpha { .. } | GraphInput::Anchor { .. }))
     }
 
+    /// Whether the graph, run as a filter on a channel of `kind` through `output`, filters the coverage of the stack below
+    /// it too: a grey floating point output on height, of a graph reading its own stack and naming no coverage output.
+    /// Measured on fills added to the height below: a filter scaling their height by 0.464 (0.337) left 0.46² (0.336²) of
+    /// it, once in the value and once in the coverage.
+    pub fn filters_coverage(&self, kind: ChannelKind, output: Option<&str>) -> bool {
+        kind == ChannelKind::Signed
+            && output.is_some_and(|o| self.float_outputs.contains(o) && !self.colour_outputs.contains(o))
+            && self.inputs.values().any(|i| matches!(i, GraphInput::Stack { channel: None }))
+    }
+
     /// Whether the graph, or a graph nested in it, reads the texture set's UV mask ([`GraphInput::UvMask`]): the
     /// compositor gives it, so its cook is the use's own.
     pub fn reads_uv_mask(&self) -> bool {
         self.inputs.values().any(|i| match i {
             GraphInput::UvMask => true,
             GraphInput::Nested(inner) => inner.reads_uv_mask(),
+            _ => false,
+        })
+    }
+
+    /// Whether the graph, or a graph nested in it, reads the surface's position ([`GraphInput::MeshPosition`]), which the
+    /// compositor gives it as it does the UV mask.
+    pub fn reads_mesh_position(&self) -> bool {
+        self.inputs.values().any(|i| match i {
+            GraphInput::MeshPosition => true,
+            GraphInput::Nested(inner) => inner.reads_mesh_position(),
             _ => false,
         })
     }

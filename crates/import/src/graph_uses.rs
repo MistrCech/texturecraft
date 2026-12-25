@@ -188,6 +188,7 @@ impl Cook<'_, '_> {
             };
             let fed = fed
                 .or_else(|| baked_map_for(name).map(GraphInput::Baked))
+                .or_else(|| crate::mesh_position::feeds(name).then_some(GraphInput::MeshPosition))
                 .or_else(|| if crate::uv_mask::feeds(name) { self.uv_mask() } else { None })
                 .or_else(|| {
                     // nothing feeds it: the colour the input declares
@@ -697,8 +698,8 @@ mod tests {
     }
 
     #[test]
-    fn the_uv_mask_input_reads_the_sets_uv_mask() {
-        let d = graph("stitcher", &["mesh_uv_mask", "curvature"], &["mask"]);
+    fn inputs_of_the_mesh_read_what_the_compositor_draws() {
+        let d = graph("stitcher", &["mesh_uv_mask", "curvature", "mesh_position"], &["mask"]);
         let lib = library(vec![("stitcher", d)]);
         let p = procedural("stitcher");
         let (ch, images, options) = (channels(), ProjectImages::none(), ImportOptions::default());
@@ -719,6 +720,7 @@ mod tests {
         let EffectKind::Graph { graph: r, .. } = &g.effect else { panic!("a graph effect: {g:?}") };
         assert_eq!(r.inputs[&0], GraphInput::UvMask, "the compositor's, drawn from the set's triangles");
         assert_eq!(r.inputs[&1], GraphInput::Baked(texturecraft_core::BakedMap::Curvature));
+        assert_eq!(r.inputs[&2], GraphInput::MeshPosition, "the surface itself, not the baked position map");
         assert!(g.status.is_computable() && !g.status.is_exact());
         assert!(images.files().is_empty(), "no image of the mask");
     }
