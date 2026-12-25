@@ -38,7 +38,7 @@ use std::sync::Arc;
 use texturecraft_core::{Channel, GraphRef};
 use texturecraft_import_reader::blockers::{Blocker, BlockerKey, BlockerKind};
 use texturecraft_import_reader::model::{
-    PaintEffect, PaintTool, ProceduralSource, ProjectBrush, ProjectSource, ProjectStroke, RibbonBrush, StampEmitter, StrokePath3d, StrokeView,
+    PaintEffect, PaintTool, Procedural, ProceduralSource, ProjectBrush, ProjectSource, ProjectStroke, RibbonBrush, StampEmitter, StrokePath3d, StrokeView,
 };
 
 use super::source::{ReplaySource, ReplayTexels};
@@ -64,6 +64,8 @@ const VIEW_STENCIL: [f32; 9] = [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 1.0];
 
 /// The note a step painting a graph carries.
 pub const GRAPH_TEXELS: &str = "brush source graph laid on texel for texel";
+/// The note a step stamping a graph's image in a mask carries.
+pub const GRAPH_STAMPED: &str = "brush source graph stamped whole, its own shape";
 /// The note a step painting an image carries.
 pub const IMAGE_TEXELS: &str = "brush source image laid on texel for texel";
 /// The note a projection step on content carries.
@@ -148,8 +150,13 @@ pub fn step(
 ) -> Result<ReplayStep, Blocker> {
     check(effect)?;
     let mut notes = Vec::new();
-    let (tip, tip_note) = match (own_alpha_tip(effect), super::particles::emitter(effect)) {
-        (Some(full), _) => (full, None),
+    let stamped = stamped_graph(effect, target);
+    let own_tip = match stamped {
+        Some(graph) => Some((tip::own_shape_tip(graph, images, graphs)?, Some(GRAPH_STAMPED.to_string()))),
+        None => own_alpha_tip(effect).map(|full| (full, None)),
+    };
+    let (tip, tip_note) = match (own_tip, super::particles::emitter(effect)) {
+        (Some(own), _) => own,
         (None, particle) => match (tip::tip(&effect.alpha, images, graphs), particle) {
             // particles are small: a soft round dab stands in for a tip that cannot be made
             (Err(b), Some(_)) => (ReplayTip::Round { hardness: 0.5 }, Some(format!("particle tip laid as a soft round dab ({})", b.text))),
@@ -162,7 +169,10 @@ pub fn step(
     if let Some(n) = tip::uncycled(&effect.alpha, brush.cycle.len()) {
         notes.push(n);
     }
-    let Values { mode, values, mask_value, sources, mask_source } = self::values(effect, target, channels, images, sources)?;
+    let Values { mode, values, mask_value, sources, mask_source } = match stamped {
+        Some(_) => Values::of(PaintMode::Paint, Vec::new(), 1.0),
+        None => self::values(effect, target, channels, images, sources)?,
+    };
     // the stencil and the projected image share `projMatrix`
     let matrix = effect.stencil_matrix.filter(|m| m.iter().all(|v| v.is_finite())).unwrap_or(VIEW_STENCIL);
     let stencil = match &effect.stencil {
@@ -248,14 +258,29 @@ pub(super) fn placement(tool: PaintTool, target: StepTarget, sources: &[(Channel
     }
 }
 
-/// A full square tip where a path brush paints a material with a coverage output under a black uniform alpha: the
-/// material's coverage is then the shape (Inferred from the material presets: the reference app paints them, and a black
-/// alpha would paint nothing). `None` otherwise.
-fn own_alpha_tip(effect: &PaintEffect) -> Option<ReplayTip> {
-    let own = effect.colors.iter().any(|c| matches!(c, ProjectSource::Procedural(p) if p.procedural.as_ref().is_some_and(|q| !q.alpha_output.is_empty())));
+/// The first graph with a coverage output of its own `effect` paints under a black uniform alpha. A black alpha would
+/// paint nothing, but the reference app paints these: the graph is the shape.
+fn own_shape(effect: &PaintEffect) -> Option<&Procedural> {
     let black =
         matches!(effect.alpha.first(), Some(ProjectSource::Uniform(u)) if (u.color[0] * u.opacity).partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater));
-    (own && black && !effect.paths.is_empty()).then(|| ReplayTip::Image { width: 1, height: 1, values: Arc::from(vec![1.0]) })
+    let mut graphs = effect.colors.iter().filter_map(|c| match c {
+        ProjectSource::Procedural(p) => p.procedural.as_ref(),
+        _ => None,
+    });
+    graphs.find(|q| !q.alpha_output.is_empty()).filter(|_| black)
+}
+
+/// A full square tip where a path brush paints a graph that is its own shape ([`own_shape`]): the graph's coverage is
+/// then the tip (Inferred from the material presets). `None` otherwise.
+fn own_alpha_tip(effect: &PaintEffect) -> Option<ReplayTip> {
+    (!effect.paths.is_empty()).then(|| own_shape(effect))?.map(|_| ReplayTip::Image { width: 1, height: 1, values: Arc::from(vec![1.0]) })
+}
+
+/// The graph a brush stroke in a mask stamps whole in every dab: one that is its own shape ([`own_shape`]). Measured on
+/// a screw brush over an empty mask ([`tip::own_shape_tip`]); laid as white, so later dabs build up on earlier ones.
+fn stamped_graph(effect: &PaintEffect, target: StepTarget) -> Option<&Procedural> {
+    let stamps = target == StepTarget::Mask && effect.tool == PaintTool::Brush && effect.paths.is_empty();
+    stamps.then(|| own_shape(effect)).flatten()
 }
 
 /// The path stroke as recorded; `None` for one without a finite anchor.

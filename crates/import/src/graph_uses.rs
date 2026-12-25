@@ -430,6 +430,24 @@ pub fn filter(input: &SetInput, anchors: &Anchors, f: &FilterEffect, channels: O
 /// cook key: the library keeps the values and every later call with the same graph, values, seed, inputs and side
 /// shares them ([`GraphLibrary::shared_grey`]).
 pub fn render_grey(lib: &GraphLibrary, p: &Procedural, side: u32, images: &crate::resources::ProjectImages) -> Option<Arc<[f32]>> {
+    render_texels(lib, p, side, images, "", |v| v[0])
+}
+
+/// The shape procedural `p`'s graph stamps in a mask where it is its own alpha, rendered as [`render_grey`] does: the
+/// mean of the output's colours under its alpha. Measured on a graph giving a normal map with the shape in its alpha.
+pub fn render_own_shape(lib: &GraphLibrary, p: &Procedural, side: u32, images: &crate::resources::ProjectImages) -> Option<Arc<[f32]>> {
+    render_texels(lib, p, side, images, "/own-shape", |[r, g, b, a]| (r + g + b) / 3.0 * a)
+}
+
+/// `value` of each texel of `p`'s mono output, 0..1, kept under the cook key and `tag` (one per `value`).
+fn render_texels(
+    lib: &GraphLibrary,
+    p: &Procedural,
+    side: u32,
+    images: &crate::resources::ProjectImages,
+    tag: &str,
+    value: impl Fn([f32; 4]) -> f32,
+) -> Option<Arc<[f32]>> {
     use texturecraft_compose::graphs::{RenderEnv, at_texel};
     use texturecraft_compose::{BakedMaps, GraphStore, ImageStore};
     let mut store = GraphStore::default();
@@ -441,12 +459,12 @@ pub fn render_grey(lib: &GraphLibrary, p: &Procedural, side: u32, images: &crate
         let (_, cooked) = store.cook(&r, &env, &[]).ok()?;
         let out = cooked.output(r.output.as_deref())?;
         let n = side as usize;
-        Some((0..n * n).map(|i| at_texel(out, (i % n) as u32, (i / n) as u32, (side, side))[0].clamp(0.0, 1.0)).collect::<Arc<[f32]>>())
+        Some((0..n * n).map(|i| value(at_texel(out, (i % n) as u32, (i / n) as u32, (side, side))).clamp(0.0, 1.0)).collect::<Arc<[f32]>>())
     };
     // the key read through the library's own caches: this store is new, and would hash the input images again
     let keys = GraphStore { texts: store.texts.clone(), cooks: lib.grey_keys() };
     match keys.cook_key(&r, &env, &[]) {
-        Some(key) => lib.shared_grey(format!("{key}/{side}/{}", r.output.as_deref().unwrap_or_default()), render),
+        Some(key) => lib.shared_grey(format!("{key}/{side}/{}{tag}", r.output.as_deref().unwrap_or_default()), render),
         None => render(),
     }
 }

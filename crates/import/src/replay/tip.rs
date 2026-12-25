@@ -98,10 +98,22 @@ pub fn tip(alpha: &[ProjectSource], images: &ProjectImages, graphs: Option<&Grap
 /// The tip a compiled-graph alpha renders: its grey output with the graph's own tweaks at [`TIP_SIDE`]. Without the
 /// project's graphs decompiled, or when the graph does not render, the graph's blocker.
 pub fn graph_tip(graph: &Procedural, images: &ProjectImages, graphs: Option<&GraphLibrary>) -> Result<ReplayTip, Blocker> {
+    rendered(graph, images, graphs, crate::graph_uses::render_grey)
+}
+
+/// The tip of a graph that is its own shape, stamped whole in a mask ([`crate::graph_uses::render_own_shape`]). Blocked
+/// as [`graph_tip`] is.
+pub fn own_shape_tip(graph: &Procedural, images: &ProjectImages, graphs: Option<&GraphLibrary>) -> Result<ReplayTip, Blocker> {
+    rendered(graph, images, graphs, crate::graph_uses::render_own_shape)
+}
+
+type Render = fn(&GraphLibrary, &Procedural, u32, &ProjectImages) -> Option<Arc<[f32]>>;
+
+fn rendered(graph: &Procedural, images: &ProjectImages, graphs: Option<&GraphLibrary>, render: Render) -> Result<ReplayTip, Blocker> {
     let name = graph.name();
     let blocked = |why: &str| Blocker::new(BlockerKey::new(BlockerKind::BrushAlpha, name), format!("brush alpha \"{name}\" {why}"));
     let lib = graphs.ok_or_else(|| blocked("is a compiled graph (graphs are kept as placeholders)"))?;
-    let values = crate::graph_uses::render_grey(lib, graph, TIP_SIDE, images).ok_or_else(|| blocked("is a compiled graph that does not render"))?;
+    let values = render(lib, graph, TIP_SIDE, images).ok_or_else(|| blocked("is a compiled graph that does not render"))?;
     Ok(ReplayTip::Image { width: TIP_SIDE, height: TIP_SIDE, values })
 }
 

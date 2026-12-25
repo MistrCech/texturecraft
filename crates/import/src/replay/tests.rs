@@ -537,6 +537,41 @@ fn a_material_with_its_own_coverage_is_the_tip_of_a_path_under_a_black_alpha() {
 }
 
 #[test]
+fn a_graph_with_its_own_coverage_is_stamped_whole_in_a_mask_under_a_black_alpha() {
+    use crate::graph_library::GraphLibrary;
+    use texturecraft_import_reader::decompile::Decompiled;
+    let mut lib = GraphLibrary::default();
+    // a colour whose alpha is another node's grey: mean 0.5, under half
+    let shaped = Decompiled {
+        text: "format 3\nsize 8\nnode 1 color r=0.2 g=0.4 b=0.9\nnode 2 color r=0.5 g=0.5 b=0.5\n\
+               node 3 channel_shuffle in=@1 in2=@2 src_r=0 src_g=1 src_b=2 src_a=4\noutput output 3\n"
+            .into(),
+        images: vec![],
+        image_defaults: vec![],
+        outputs: vec![("output".into(), 3)],
+        warnings: vec![],
+        colour_outputs: vec![],
+    };
+    lib.insert_as(&["screw".to_string()], "", shaped);
+    let ProjectSource::Procedural(mut p) = shape("screw", vec![]) else { panic!("a procedural") };
+    if let Some(q) = &mut p.procedural {
+        q.alpha_output = "channels_Alpha".into();
+    }
+    let mut e = effect(PaintTool::Brush);
+    e.colors = vec![ProjectSource::Procedural(p)];
+    e.alpha = vec![uniform(0, [0.0; 3], 1.0)];
+    let s = step(&e, StepTarget::Mask, &channels(), &ProjectImages::none(), Some(&lib), None).unwrap();
+    let ReplayTip::Image { values, .. } = &s.brush.tip else { panic!("an image") };
+    assert!(values.iter().all(|v| (v - 0.25).abs() < 0.01), "{:?}", &values[..4]);
+    assert_eq!((s.mode, s.mask_value), (PaintMode::Paint, 1.0));
+    assert!(s.notes.iter().any(|n| n == brush::GRAPH_STAMPED), "{:?}", s.notes);
+    // under an alpha that is not black the graph is a colour as before
+    e.alpha = vec![uniform(0, [1.0; 3], 1.0)];
+    let laid = step(&e, StepTarget::Mask, &channels(), &ProjectImages::none(), Some(&lib), None);
+    assert!(laid.is_err() || laid.is_ok_and(|s| !s.notes.iter().any(|n| n == brush::GRAPH_STAMPED)));
+}
+
+#[test]
 fn the_legacy_gaussian_alpha_is_drawn_from_its_name() {
     let mut e = effect(PaintTool::Brush);
     let ProjectSource::Procedural(mut p) = shape("gaussian", vec![]) else { panic!("a procedural") };
