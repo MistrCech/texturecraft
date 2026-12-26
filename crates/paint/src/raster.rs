@@ -2116,8 +2116,10 @@ impl UvStamp {
         let (sin, cos) = self.angle.to_radians().sin_cos();
         let tangent = (right * cos + up * sin).try_normalize()?;
         let radius = self.radius * world_per_uv;
+        // the surface is the one under the texel's middle, the centre anywhere within the texel
+        let (du, dv) = (self.center.x - (x.floor() + 0.5) / w as f32, self.center.y - (y.floor() + 0.5) / h as f32);
         (radius.is_finite() && radius > 0.0).then_some(Stamp {
-            center: surface.pos,
+            center: surface.pos + along_u * du + along_v * dv,
             normal,
             tangent,
             bitangent: normal.cross(tangent),

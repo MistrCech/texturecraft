@@ -283,7 +283,9 @@ fn a_2d_view_dab_on_shared_uvs_is_sized_by_the_meshs_first_surface_there() {
     }
     mesh.submeshes.iter_mut().for_each(|s| s.material = 0);
     mesh.materials.truncate(1);
-    let out = replay(&mesh, &[mask_job(vec![stroke(StrokeSpace::Uv, &[[0.25, 0.5], [0.75, 0.5]])])]);
+    let mut job = mask_job(vec![stroke(StrokeSpace::Uv, &[[0.25, 0.5], [0.75, 0.5]])]);
+    job.steps[0].brush.alignment = TipAlignment::Uv;
+    let out = replay(&mesh, &[job]);
     let c = RES / 2;
     assert!(mask_at(&out[0], c, c - 5).1 > 0.9, "a radius of 0.1 on the 2 wide wall is 6.4 texels");
     assert_eq!(mask_at(&out[0], c, c - 8).1, 0.0);
@@ -619,6 +621,45 @@ fn a_tip_aligned_to_the_texture_lies_flat_on_it_where_the_pen_hits() {
 }
 
 #[test]
+fn a_2d_view_stroke_of_a_tip_on_the_surface_is_laid_on_the_mesh() {
+    // a unit wall in two halves meeting at x = 0, apart in the texture: the left one on its left, the right one on its right
+    let mut mesh = Mesh::default();
+    let (v, w) = (Vec3::new, Vec2::new);
+    let half = |x: f32| [v(x, 0.5, 0.0), v(x, -0.5, 0.0), v(x + 0.5, -0.5, 0.0), v(x + 0.5, 0.5, 0.0)];
+    let island = |u: f32| [w(u, 0.0), w(u, 0.5), w(u + 0.25, 0.5), w(u + 0.25, 0.0)];
+    quad(&mut mesh, half(-0.5), island(0.0));
+    quad(&mut mesh, half(0.0), island(0.5));
+    mesh.submeshes.push(SubMesh { name: "wall".into(), material: 0, start: 0, count: mesh.indices.len() as u32 });
+    // a dab of radius 0.1 (6.4 texels) 0.05 left of the joint, mirrored to y = -0.25 → 0.25
+    let stamp = |alignment: TipAlignment| {
+        let mut stroke = stroke(StrokeSpace::Uv, &[[0.225, 0.375]]);
+        stroke.copies = 1;
+        stroke.copy_matrix = Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0)).to_cols_array();
+        let mut s = step(PaintMode::Paint, vec![stroke]);
+        (s.brush.radius, s.brush.alignment) = (0.1, alignment);
+        s
+    };
+    let at = |out: &[Result<ReplayedPixels, String>], u: f32, v: f32| mask_at(&out[0], (u * RES as f32) as u32, (v * RES as f32) as u32).1;
+    let laid = replay(&mesh, &[job_of(stamp(TipAlignment::Tangent))]);
+    let flat = replay(&mesh, &[job_of(stamp(TipAlignment::Uv))]);
+    for y in [0.375, 0.125] {
+        assert!(at(&laid, 0.225, y) > 0.9 && at(&flat, 0.225, y) > 0.9, "under the dab and its copy");
+        assert!(at(&laid, 0.505, y) > 0.9, "over the joint, on the other island");
+        assert_eq!((at(&laid, 0.56, y), at(&flat, 0.505, y)), (0.0, 0.0), "not past its radius, nor from the texture");
+    }
+    // a source stamped with it is read in the square of the dab on the mesh
+    let (set, s) = (wall_set(&mesh), stamp(TipAlignment::Tangent));
+    let mut canvas = StrokeCanvas::new(RES, RES);
+    let places = lay_stamped_stroke(&set, &s.brush, &Tip::of(&s.brush).unwrap(), &s.strokes[0], &mut canvas).unwrap();
+    let (x, y) = (RES / 2 + 1, RES * 3 / 8);
+    // the texel's centre lies 1.5 / 64 right of the joint, 0.0734 of the dab's 0.2 from its centre
+    let place = places[&set.index(x, y)];
+    assert!((place.uv[0] - 0.867).abs() < 0.001, "{place:?}");
+    let s = stamp(TipAlignment::Uv);
+    assert!(lay_stamped_stroke(&set, &s.brush, &Tip::of(&s.brush).unwrap(), &s.strokes[0], &mut canvas).is_none());
+}
+
+#[test]
 fn a_2d_view_symmetry_copy_is_a_2d_view_dab_where_its_place_moves() {
     // a 2 × 2 wall on the texture's left half, and a small patch 0.02 in front of its right half on the texture's right
     let mut mesh = Mesh::default();
@@ -630,7 +671,9 @@ fn a_2d_view_symmetry_copy_is_a_2d_view_dab_where_its_place_moves() {
     let mut s = stroke(StrokeSpace::Uv, &[[0.125, 0.5]]);
     s.copies = 1;
     s.copy_matrix = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)).to_cols_array();
-    let out = replay(&mesh, &[mask_job(vec![s])]);
+    let mut job = mask_job(vec![s]);
+    job.steps[0].brush.alignment = TipAlignment::Uv;
+    let out = replay(&mesh, &[job]);
     let line = row(&out[0], RES / 2);
     assert!(line[(RES / 8) as usize] > 0.95, "the dab itself");
     assert!(line[(RES * 3 / 8) as usize] > 0.95, "its copy where the wall's mirrored place lies in the texture");

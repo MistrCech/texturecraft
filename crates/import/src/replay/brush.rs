@@ -10,7 +10,7 @@
 //! | `randomSeed` | the stroke's seed: TextureCraft's brush draws the jitter from it as the file's app does |
 //! | `rotation`, `followPath` | the tip's turn (clockwise on the screen) and whether it follows the stroke |
 //! | `pressureSizeEnabled`/`Minimum`, `pressureFlowEnabled`/`Minimum` | linear in the pen's pressure: the minimum at 0 |
-//! | `alignment` 3, 1 / 4 / 2 | tangent plane / facing the view / the texture's axes |
+//! | `alignment` 3, 1 / 4 / 2 | tangent plane / facing the view / the texture's axes; a 2D-view stroke of the first two is laid on the mesh (measured) |
 //! | `cullingEnabled`, `cullingAngle` | a fade by the turn between the texel's normal and the dab's (measured) |
 //! | `lazyDistance` | the lazy mouse's string, a share of the view's height |
 //! | 3D-view points | normalised device coordinates: the file stores 0..1 with y up (measured) |
