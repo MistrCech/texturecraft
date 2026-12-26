@@ -840,6 +840,10 @@ fn overlay(a: f32, b: f32) -> f32 {
 override enable_extended_blend_modes: bool = false;
 override measured_blend: bool = false;
 
+// texturecraft_core::rules::MEASURED_GRAPH_FOOTPRINT: under the measured rules a graph fill and an image tiled over the UVs
+// read a sharper mip level
+const MEASURED_GRAPH_FOOTPRINT: f32 = 0.5358867;
+
 fn blend_scalar(mode: u32, a: f32, b: f32) -> f32 {
     switch mode {
         case 1u, 31u: { return a; }

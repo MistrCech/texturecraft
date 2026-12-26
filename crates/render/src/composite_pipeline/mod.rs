@@ -80,10 +80,10 @@ mod tests {
     }
 
     #[test]
-    fn the_graph_prefilter_shader_takes_the_measured_graph_footprint() {
+    fn the_composite_shader_takes_the_measured_graph_footprint() {
         let share = format!("const MEASURED_GRAPH_FOOTPRINT: f32 = {};", texturecraft_core::rules::MEASURED_GRAPH_FOOTPRINT);
 
-        assert!(include_str!("../shaders/graph_prefilter.wgsl").contains(&share), "{share}");
+        assert!(include_str!("../shaders/composite.wgsl").contains(&share), "{share}");
     }
 
     fn entry_points(features: PipelineFeatures) -> Vec<&'static str> {

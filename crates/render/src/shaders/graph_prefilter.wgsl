@@ -3,9 +3,6 @@ fn graph_finite(value: f32) -> bool {
     return abs(value) <= 3.402823466e38;
 }
 
-// texturecraft_core::rules::MEASURED_GRAPH_FOOTPRINT: under the measured rules a graph fill reads a sharper mip level
-const MEASURED_GRAPH_FOOTPRINT: f32 = 0.5358867;
-
 // A graph's cooked output read through its mip chain (ext.x 1), or an authored image read Bilinear HQ through a placed
 // projection (ext.x 1, or 2 for an sRGB colour read on its linear levels; gpu_composite.rs placed_image_levels)
 fn graph_prefilters(layer: Operation) -> bool {

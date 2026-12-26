@@ -839,6 +839,7 @@ fn p1_uv_footprint(op: Operation, uv: vec2<f32>, size: vec2<f32>, tile: bool) ->
         let down = length(p1_place(vec2(0.0, uv_step.y), scale, turn, vec2(0.0)) * size);
         span = max(across, down);
     }
+    span *= select(1.0, MEASURED_GRAPH_FOOTPRINT, measured_blend);
     return select(1.0, max(span, 1.0), p1_finite(span));
 }
 

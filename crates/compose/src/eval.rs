@@ -4846,6 +4846,7 @@ impl<'a, 'b> Texel<'a, 'b> {
             } else {
                 (step * size).max_element()
             };
+            let span = self.inp.project.rules.blend.graph_footprint(span);
             return [if span.is_finite() { span.max(1.0) } else { 1.0 }, 1.0, 1.0];
         }
 
@@ -12840,6 +12841,30 @@ soft {soft:?}"
         let color = read(Filtering::BilinearHq, Channel::BaseColor, 0.8, true);
         let linear = texturecraft_texel::srgb_to_linear(0.8) * 0.5;
         assert!((color - linear).abs() < 0.02, "an sRGB colour averages in linear light: {color} against {linear}");
+    }
+
+    #[test]
+    fn images_tiled_over_the_uvs_read_a_sharper_level_under_the_measured_rules() {
+        // one-texel stripes, two image texels per texel of the set, each texel's centre on a white one
+        const SIDE: u32 = 128;
+        let stripes = (0..SIDE * SIDE).map(|i| if i % 2 == 1 { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] }).collect();
+        let images = ImageStore::from([("stripes".to_owned(), Arc::new(ImageRes::new(SIDE, SIDE, stripes, false)))]);
+        let read = |rules: CompositeRules| {
+            let mut f = fixture();
+            f.project.rules = rules;
+            let id = fill_layer(&mut f.project, [0.0; 3], 0.0);
+            if let Some(LayerKind::Fill(fill)) = f.project.layers.get_mut(&id).map(|l| &mut l.kind) {
+                fill.sources.insert(Channel::Roughness, Source::image("stripes"));
+                fill.projection = Projection::Uv { scale: [1.0; 2], rotation: 0.0, offset: [0.5 / SIDE as f32, 0.0] };
+                fill.sampling.filtering = Filtering::BilinearHq;
+            }
+            run_with_images(&f, None, &images).value(Channel::Roughness, 10, 10)[0]
+        };
+        let native = read(CompositeRules::default());
+        assert!((native - 0.5).abs() < 1e-2, "the half-sized level: {native}");
+        // 0.1 of the way to it: the mean on that level, white on the image itself
+        let measured = read(CompositeRules::measured(HeightNormal::Native));
+        assert!((measured - 0.95).abs() < 1e-2, "{measured}");
     }
 
     #[test]

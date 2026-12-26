@@ -1194,6 +1194,10 @@ mod tests {
         ];
         for (label, mesh, projection, sampling, flips) in cases {
             assert_fill_matches_material(&mut gpu, &mesh, &projection, sampling, flips, &format!("bilinear HQ {label}"));
+            // The measured rules read a sharper level over the UVs, and the same as before elsewhere
+            let (mut project, owner) = fill_project(&projection, sampling, Some(NormalFormat::DirectX));
+            project.rules = texturecraft_core::CompositeRules::measured(texturecraft_core::HeightNormal::Backward);
+            assert_project_matches(&mut gpu, &mesh, (project, owner), Tolerance::BILINEAR.with_flips(flips), (true, false), &format!("measured {label}"));
         }
     }
 

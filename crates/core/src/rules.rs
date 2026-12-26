@@ -55,7 +55,8 @@ pub enum BlendRules {
     ///   `t w (1 - a) + b a (1 - w) + f(b, t) w a` ([`mix_over`]), so over nothing it shows its own value whatever its
     ///   mode. A folder that does not pass through composites its children on their own, from nothing, and lays the
     ///   result over the stack below with its own mode.
-    /// - A graph fill read smaller than it was cooked takes a sharper mip level ([`MEASURED_GRAPH_FOOTPRINT`]).
+    /// - A graph fill read smaller than it was cooked, and an image tiled over the UVs, takes a sharper mip level
+    ///   ([`MEASURED_GRAPH_FOOTPRINT`]).
     Measured,
 }
 
@@ -64,11 +65,16 @@ pub enum BlendRules {
 /// (each with tiled fabric graphs): in each the error is least at a level
 /// 0.9 to 1.0 sharper and grows on both sides (0.7, 1.25). Height mean error 2.31, 1.87, 1.82 at the texel's own
 /// level against 0.50, 0.60, 0.46 at this one.
+///
+/// Images tiled over the UVs follow it too: on a set of a fourth project whose masks tile 4096 px scratch images over 1024
+/// texels, the roughness error is least at this very share (standard deviation in 8-bit steps: 6.04 at the texel's own
+/// level, 3.26 at 0.57, 3.16 here, 3.19 at 0.5, 4.19 at 0.4), where the finest detail also is as strong as the original's.
 pub const MEASURED_GRAPH_FOOTPRINT: f32 = 0.535_886_7;
 
 impl BlendRules {
-    /// The footprint a prefiltered graph fill reads its mip levels by under these rules: `footprint` (image units per
-    /// texel) as TextureCraft's own rules take it, [`MEASURED_GRAPH_FOOTPRINT`] of it under the measured ones.
+    /// The footprint a prefiltered graph fill or an image tiled over the UVs reads its mip levels by under these rules:
+    /// `footprint` (image units per texel) as TextureCraft's own rules take it, [`MEASURED_GRAPH_FOOTPRINT`] of it under
+    /// the measured ones.
     pub fn graph_footprint(self, footprint: f32) -> f32 {
         match self {
             BlendRules::Native => footprint,
