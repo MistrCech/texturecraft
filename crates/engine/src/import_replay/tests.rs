@@ -46,6 +46,7 @@ fn stroke(space: StrokeSpace, points: &[[f32; 2]]) -> ReplayStroke {
         lazy: 0.0,
         copies: 0,
         copy_matrix: [0.0; 16],
+        clone: [0.0; 2],
     }
 }
 
@@ -95,7 +96,13 @@ fn step(mode: PaintMode, strokes: Vec<ReplayStroke>) -> ReplayStep {
 }
 
 fn mask_job(strokes: Vec<ReplayStroke>) -> ReplayJob {
-    ReplayJob { target: ReplayTarget::Mask(LayerId(7)), label: "test".into(), steps: vec![step(PaintMode::Paint, strokes)], laid: Vec::new() }
+    ReplayJob {
+        target: ReplayTarget::Mask(LayerId(7)),
+        label: "test".into(),
+        steps: vec![step(PaintMode::Paint, strokes)],
+        laid: Vec::new(),
+        ground: Vec::new(),
+    }
 }
 
 fn replay(mesh: &Mesh, jobs: &[ReplayJob]) -> Vec<Result<ReplayedPixels, String>> {
@@ -422,6 +429,7 @@ fn content_paints_values_and_the_eraser_lowers_coverage() {
         label: "test".into(),
         steps: vec![step(PaintMode::Paint, vec![line(0.5)]), step(PaintMode::Erase, vec![stroke(StrokeSpace::Uv, &[[0.5, 0.3], [0.5, 0.7]])])],
         laid: Vec::new(),
+        ground: Vec::new(),
     };
     let out = replay(&mesh, &[job]);
     let Ok(ReplayedPixels::Content(images)) = &out[0] else { panic!("content: {:?}", out[0]) };
@@ -445,6 +453,7 @@ fn a_mask_group_eraser_lowers_coverage_and_keeps_the_grey() {
             step(PaintMode::Erase, vec![stroke(StrokeSpace::Uv, &[[0.5, 0.3], [0.5, 0.7]])]),
         ],
         laid: Vec::new(),
+        ground: Vec::new(),
     };
     let out = replay(&mesh, &[job]);
     let (grey, cover) = mask_at(&out[0], 40, RES / 2);
@@ -474,6 +483,7 @@ fn pixels_laid_among_a_mask_groups_steps_lie_under_the_strokes_after_them() {
             step(PaintMode::Erase, vec![stroke(StrokeSpace::Uv, &[[0.5, 0.3], [0.5, 0.7]])]),
         ],
         laid: vec![(at, white())],
+        ground: Vec::new(),
     };
     let out = replay(&mesh, &[job(1), job(2), job(5)]);
     let (grey, cover) = mask_at(&out[0], RES / 2, RES / 2);
@@ -504,7 +514,7 @@ fn hostile_jobs_do_not_crash() {
     tiny.brush.tip = ReplayTip::Image { width: 0, height: 0, values: Arc::from(Vec::new()) };
     let jobs = vec![
         mask_job(vec![stroke(nan, &[[0.0, 0.0]]), stroke(flat, &[[0.0, 0.0]]), copies, stroke(StrokeSpace::Uv, &[])]),
-        ReplayJob { target: ReplayTarget::Mask(LayerId(1)), label: String::new(), steps: vec![tiny], laid: Vec::new() },
+        ReplayJob { target: ReplayTarget::Mask(LayerId(1)), label: String::new(), steps: vec![tiny], laid: Vec::new(), ground: Vec::new() },
     ];
     let out = replay(&mesh, &jobs);
     assert!(out[0].is_ok());
@@ -534,7 +544,7 @@ fn row(r: &Result<ReplayedPixels, String>, y: u32) -> Vec<f32> {
 }
 
 fn job_of(step: ReplayStep) -> ReplayJob {
-    ReplayJob { target: ReplayTarget::Mask(LayerId(7)), label: "test".into(), steps: vec![step], laid: Vec::new() }
+    ReplayJob { target: ReplayTarget::Mask(LayerId(7)), label: "test".into(), steps: vec![step], laid: Vec::new(), ground: Vec::new() }
 }
 
 #[test]
@@ -761,7 +771,7 @@ fn smudge_job(target: ReplayTarget, space: StrokeSpace, band: [[f32; 2]; 2], smu
     let mut smudging = step(PaintMode::Smudge, vec![stroke(space, &smudge)]);
     smudging.values = vec![(Channel::BaseColor, [0.0; 3], 1.0)];
     (smudging.brush.spacing, smudging.brush.culling) = (0.05, None);
-    ReplayJob { target, label: "test".into(), steps: vec![paint, smudging], laid: Vec::new() }
+    ReplayJob { target, label: "test".into(), steps: vec![paint, smudging], laid: Vec::new(), ground: Vec::new() }
 }
 
 #[test]
@@ -803,6 +813,56 @@ fn a_smudge_moves_content_values_with_their_coverage_and_alone_moves_nothing() {
     let out = replay(&mesh, &[alone]);
     let Ok(ReplayedPixels::Mask(img)) = &out[0] else { panic!("a mask: {:?}", out[0]) };
     assert_eq!(img.allocated_count(), 0);
+}
+
+/// Base colour's red (straight) and coverage at texel `(x, y)`.
+fn red_at(r: &Result<ReplayedPixels, String>, x: u32, y: u32) -> (f32, f32) {
+    let Ok(ReplayedPixels::Content(images)) = r else { panic!("content: {r:?}") };
+    let t = images.iter().find(|(c, _)| *c == Channel::BaseColor).map(|(_, i)| i.get(x, y)).unwrap_or_default();
+    let cover = from_u16(t[3]);
+    (from_u16(t[0]) / cover.max(1e-6), cover)
+}
+
+#[test]
+fn a_clone_lays_what_lies_at_its_offset_on_the_view() {
+    let mesh = wall();
+    let c = RES / 2;
+    // the ground: red growing along u
+    let mut ramp = TileImage::new(RES, RES, 3);
+    for y in 0..RES {
+        for x in 0..RES {
+            ramp.set(x, y, &[texturecraft_texel::to_u16((x as f32 + 0.5) / RES as f32), 0, 0]);
+        }
+    }
+    let there = |x: f32| (x + 0.5) / RES as f32;
+    let cloning = |space: StrokeSpace, points: &[[f32; 2]], clone: [f32; 2]| {
+        let mut stroke = stroke(space, points);
+        stroke.clone = clone;
+        ReplayJob { target: ReplayTarget::Content(LayerId(7)), ..job_of(step(PaintMode::Clone, vec![stroke])) }
+    };
+    // 3D view: 0.2 of the view's half width is 0.2 · 5 · tan 20° of the wall, half of it in the texture
+    let mut job = cloning(camera(Vec3::Y), &[[0.0, 0.0]], [0.2, 0.0]);
+    job.ground = vec![(Channel::BaseColor, ramp.clone())];
+    let shift = 0.2 * 5.0 * 20f32.to_radians().tan() * 0.5 * RES as f32;
+    let (red, cover) = red_at(&replay(&mesh, &[job.clone()])[0], c, c);
+    assert!(cover > 0.95 && (red - there(c as f32 + shift)).abs() < 0.005, "{red} {cover}");
+    // an offset past the wall: nothing is seen there, nothing is laid
+    job.steps[0].strokes[0].clone = [0.9, 0.0];
+    assert_eq!(red_at(&replay(&mesh, &[job])[0], c, c).1, 0.0);
+    // 2D view: the offset in the texture
+    let mut job = cloning(StrokeSpace::Uv, &[[0.5, 0.5]], [-0.25, 0.0]);
+    job.ground = vec![(Channel::BaseColor, ramp)];
+    let (red, cover) = red_at(&replay(&mesh, &[job.clone()])[0], c, c);
+    assert!(cover > 0.95 && (red - there(c as f32 - 0.25 * RES as f32)).abs() < 0.005, "{red} {cover}");
+    // without a ground it reads the job's own strokes, with their coverage: one at the offset, nothing elsewhere
+    job.ground.clear();
+    let blank = red_at(&replay(&mesh, &[job.clone()])[0], c, c);
+    assert_eq!(blank.1, 0.0);
+    let mut dab = step(PaintMode::Paint, vec![stroke(StrokeSpace::Uv, &[[0.25, 0.5]])]);
+    dab.values[0].1 = [0.6, 0.0, 0.0];
+    job.steps.insert(0, dab);
+    let (red, cover) = red_at(&replay(&mesh, &[job])[0], c, c);
+    assert!(cover > 0.95 && (red - 0.6).abs() < 0.005, "{red} {cover}");
 }
 
 #[test]
@@ -1023,7 +1083,7 @@ fn path_strokes_and_ribbons_paint_into_their_target() {
     assert!(mask_at(&out[0], c, c + 5).1 > 0.5 || mask_at(&out[0], c + 2, c + 5).1 > 0.5, "the band's width");
     assert_eq!(mask_at(&out[0], c, c + 8).1, 0.0);
     // content targets take the band too
-    let content = ReplayJob { target: ReplayTarget::Content(LayerId(3)), label: String::new(), steps: vec![s], laid: Vec::new() };
+    let content = ReplayJob { target: ReplayTarget::Content(LayerId(3)), label: String::new(), steps: vec![s], laid: Vec::new(), ground: Vec::new() };
     let Ok(ReplayedPixels::Content(images)) = &replay(&mesh, &[content])[0] else { panic!("content") };
     assert!(images.iter().any(|(ch, img)| *ch == Channel::BaseColor && from_u16(img.get(c + 1, c)[3]) > 0.5));
 }
@@ -1044,7 +1104,7 @@ fn halves(x: u32, _y: u32) -> f32 {
 fn source_job(mut s: ReplayStep, source: ReplaySource) -> ReplayJob {
     s.values.clear();
     s.sources = vec![(Channel::Roughness, source, 1.0)];
-    ReplayJob { target: ReplayTarget::Content(LayerId(3)), label: "test".into(), steps: vec![s], laid: Vec::new() }
+    ReplayJob { target: ReplayTarget::Content(LayerId(3)), label: "test".into(), steps: vec![s], laid: Vec::new(), ground: Vec::new() }
 }
 
 /// Roughness (straight value, coverage) at texel `(x, y)`.

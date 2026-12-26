@@ -19,6 +19,7 @@
 //! | `sourceStencil`, `projMatrix` | the stencil the strokes go through, placed on the view ([`tip::stencil`]) |
 //! | projection tool | a mask's strokes paint the grey of the first `sourceColor`, placed on the view by `projMatrix`; content channels their own source placed the same way (Inferred) |
 //! | smudge tool | each dab draws what lies at the previous dab's place over its own, values and coverage (measured) |
+//! | clone tool, `cloneTranslation` | each texel takes what the stroke's view shows at the offset from it, below the effect and in its earlier strokes: a share of the view (3D) or of the UV tile (2D), as the points are stored (measured on three projects) |
 //! | `strokes3D` (path strokes) | cubic pieces through the stored anchors and handles in the mesh's space; dabs walked along them ([`ReplayPath`]) |
 //! | anchors' `size` | the pen's pressure along a path, linear between anchors |
 //! | `upVector` | where an unturned tip's top points along a path (Inferred) |
@@ -101,15 +102,15 @@ pub fn refused(what: &str, text: impl Into<String>) -> Blocker {
 /// Why `effect` cannot be replayed, if it cannot (its tip and values are checked by [`step`]).
 pub fn check(effect: &PaintEffect) -> Result<(), Blocker> {
     match effect.tool {
-        PaintTool::Brush | PaintTool::Eraser | PaintTool::Smudge => {}
+        PaintTool::Brush | PaintTool::Eraser | PaintTool::Smudge | PaintTool::Clone => {}
         PaintTool::Projection if effect.colors.is_empty() => return Err(refused("projection", "projection painting without an image")),
         PaintTool::Projection => {}
     }
     if !effect.paths.is_empty() && effect.tool == PaintTool::Projection {
         return Err(refused("3d-path", "3D path strokes with projection painting"));
     }
-    if !effect.paths.is_empty() && effect.tool == PaintTool::Smudge {
-        return Err(refused("3d-path", "3D path strokes with the smudge tool"));
+    if !effect.paths.is_empty() && matches!(effect.tool, PaintTool::Smudge | PaintTool::Clone) {
+        return Err(refused("3d-path", format!("3D path strokes with the {} tool", effect.tool.name())));
     }
     if let Some(b) = &effect.brush {
         match &b.emitter {
@@ -407,7 +408,14 @@ pub fn stroke(s: &ProjectStroke, pressure: bool) -> Option<ReplayStroke> {
         })
         .collect();
     let lazy = if s.lazy_distance.is_finite() && s.lazy_distance > 0.0 { s.lazy_distance } else { 0.0 };
-    Some(ReplayStroke { space, points, seed: s.random_seed, lazy, copies: s.duplicate_count.min(MAX_COPIES), copy_matrix: s.duplicate_matrix })
+    let [x, y] = s.clone_translation.map(|v| if v.is_finite() { v } else { 0.0 });
+    // in the units of the points, as mapped above
+    let clone = match space {
+        StrokeSpace::Mesh { .. } => [2.0 * x, 2.0 * y],
+        StrokeSpace::Uv => [x, -y],
+    };
+    let copies = s.duplicate_count.min(MAX_COPIES);
+    Some(ReplayStroke { space, points, seed: s.random_seed, lazy, copies, copy_matrix: s.duplicate_matrix, clone })
 }
 
 /// What a step lays: the tool's mode, values per channel (content), sources per channel (content painted with an
@@ -441,6 +449,11 @@ fn values(
     let library = |p: &ProceduralSource| graphs.ok_or_else(|| paints_source(&ProjectSource::Procedural(p.clone())));
     match (target, effect.tool) {
         (StepTarget::Mask, PaintTool::Projection) => Ok(Values::of(PaintMode::Paint, Vec::new(), 1.0)),
+        (StepTarget::Mask, PaintTool::Clone) => Err(refused("clone-mask", "the clone tool in a mask")),
+        (StepTarget::Content, PaintTool::Clone) => {
+            let worked = worked(effect, channels).into_iter().map(|c| (c, [0.0; 3], 1.0)).collect();
+            Ok(Values::of(PaintMode::Clone, worked, 0.0))
+        }
         (StepTarget::Mask, PaintTool::Smudge) => Ok(Values::of(PaintMode::Smudge, Vec::new(), 0.0)),
         (StepTarget::Content, PaintTool::Smudge) => {
             let worked = worked(effect, channels).into_iter().map(|c| (c, [0.0; 3], 1.0)).collect();

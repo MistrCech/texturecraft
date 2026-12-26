@@ -14,9 +14,12 @@
 //! placeholders with a precise `brush:` or `brush-alpha:` reason. Path strokes (curves on the mesh) are replayed as dabs
 //! walked along the curve ([`ReplayPath`]), or, with a ribbon brush, as a band ([`ReplayRibbon`]). Brushes painting an
 //! image or a compiled graph paint it per texel ([`source`]).
+//! Clone strokes take their values from what the compositor shows below them and what their job painted before them
+//! ([`ground`]): jobs holding them are replayed after the others, bottom to top.
 //! Particle brushes lay the dabs of a small simulation per stroke ([`ReplayParticles`], approximated: [`particles`]).
 
 pub mod brush;
+pub mod ground;
 pub mod particles;
 pub mod record;
 pub mod source;
@@ -44,6 +47,9 @@ pub enum PaintMode {
     /// Moves what the job's earlier steps laid (values and coverage, on the step's channels): each dab draws what lies
     /// at the previous dab's place over its own.
     Smudge,
+    /// Lays what is at an offset from the brush on the view ([`ReplayStroke::clone`]) over what is there, on the step's
+    /// channels: the job's ground with what its earlier strokes laid.
+    Clone,
 }
 
 /// What a brush's size is measured in.
@@ -168,6 +174,9 @@ pub struct ReplayStroke {
     /// Symmetry: `copies` further copies, each `copy_matrix` (column-major, mesh space) applied once more.
     pub copies: u32,
     pub copy_matrix: [f32; 16],
+    /// A clone step: from each texel's place on the view to the place it takes its values from, in the units of the
+    /// points.
+    pub clone: [f32; 2],
 }
 
 /// One cubic piece of a path stroke: from `points[0]` to `points[3]` through the handles `points[1]`, `points[2]` (the
@@ -318,9 +327,23 @@ pub struct ReplayJob {
     /// painted and under step `k` and the steps after it (`k` the step count: over them all). A mask group's polygon
     /// fills at their place among its strokes, as premultiplied grey and coverage. Stroke records leave them out.
     pub laid: Vec<(usize, TileImage)>,
+    /// What a job with clone steps works on, per channel as the compositor gives it (values without coverage): the stack
+    /// below its target. Filled just before it is replayed; empty where only the job's own strokes are cloned.
+    pub ground: Vec<(Channel, TileImage)>,
 }
 
 impl ReplayJob {
+    /// The channels its clone steps read; empty for a job without one.
+    pub fn cloned(&self) -> Vec<Channel> {
+        let mut out: Vec<Channel> = Vec::new();
+        for (c, ..) in self.steps.iter().filter(|s| s.mode == PaintMode::Clone).flat_map(|s| &s.values) {
+            if !out.contains(c) {
+                out.push(*c);
+            }
+        }
+        out
+    }
+
     /// Strokes in the job, path strokes included.
     pub fn strokes(&self) -> usize {
         self.steps.iter().map(|s| s.strokes.len() + s.paths.len()).sum()

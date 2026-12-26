@@ -44,6 +44,7 @@ fn stroke() -> ProjectStroke {
         duplicate_matrix: [0.0; 16],
         random_seed: 1,
         lazy_distance: 0.0,
+        clone_translation: [0.0; 2],
     }
 }
 

@@ -147,8 +147,24 @@ mod tests {
         let mesh = StrokeSpace::Mesh { view: view.to_cols_array(), projection: projection.to_cols_array() };
         let points = |ps: &[[f32; 2]]| ps.iter().enumerate().map(|(i, p)| StrokePoint { position: *p, pressure: 0.5 + 0.1 * i as f32 }).collect();
         vec![
-            ReplayStroke { space: mesh, points: points(&[[-0.3, 0.0], [0.0, 0.1], [0.3, 0.0]]), seed: 5, lazy: 0.0, copies: 0, copy_matrix: [0.0; 16] },
-            ReplayStroke { space: StrokeSpace::Uv, points: points(&[[0.2, 0.8], [0.6, 0.7]]), seed: 6, lazy: 0.0, copies: 0, copy_matrix: [0.0; 16] },
+            ReplayStroke {
+                space: mesh,
+                points: points(&[[-0.3, 0.0], [0.0, 0.1], [0.3, 0.0]]),
+                seed: 5,
+                lazy: 0.0,
+                copies: 0,
+                copy_matrix: [0.0; 16],
+                clone: [0.0; 2],
+            },
+            ReplayStroke {
+                space: StrokeSpace::Uv,
+                points: points(&[[0.2, 0.8], [0.6, 0.7]]),
+                seed: 6,
+                lazy: 0.0,
+                copies: 0,
+                copy_matrix: [0.0; 16],
+                clone: [0.0; 2],
+            },
         ]
     }
 
@@ -176,6 +192,7 @@ mod tests {
                 label: "Paint".into(),
                 steps: vec![step(PaintMode::Paint, strokes(), vec![path()]), step(PaintMode::Erase, strokes()[1..].to_vec(), vec![])],
                 laid: Vec::new(),
+                ground: Vec::new(),
             },
             ReplayJob {
                 target: ReplayTarget::Mask(effect),
@@ -185,6 +202,7 @@ mod tests {
                     ReplayStep { particles: Some(particles()), ..step(PaintMode::Paint, strokes(), vec![]) },
                 ],
                 laid: Vec::new(),
+                ground: Vec::new(),
             },
         ];
         let scene = ReplayScene::square(&mesh, 0, RES);
@@ -197,7 +215,7 @@ mod tests {
                 }
             }
         }
-        let strokes = jobs.iter().map(|j| (j.target.id(), record::record(j).into())).collect();
+        let strokes = jobs.iter().map(|j| (j.target.id(), record::record(j).unwrap().into())).collect();
         let imported =
             Imported { project, pixels, baked: BTreeMap::new(), mesh, resources: BTreeMap::new(), graphs: Default::default(), sets: Vec::new(), strokes };
         (imported, [paint, effect])

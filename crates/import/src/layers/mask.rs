@@ -208,6 +208,7 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
                                 label: format!("{} / painted mask", self.path),
                                 steps: vec![step],
                                 laid: Vec::new(),
+                                ground: Vec::new(),
                             };
                             self.note(on, &replay_status(&job));
                             self.jobs.push(job);
@@ -347,7 +348,8 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
         }
         self.push(Some(&g.header), EffectKind::Paint, on);
         let id = self.effects.last().map_or(texturecraft_core::LayerId(0), |e| e.id);
-        let job = ReplayJob { target: ReplayTarget::Mask(id), label: format!("{} / painted mask group", self.path), steps, laid: Vec::new() };
+        let job =
+            ReplayJob { target: ReplayTarget::Mask(id), label: format!("{} / painted mask group", self.path), steps, laid: Vec::new(), ground: Vec::new() };
         status.and(&replay_status(&job));
         self.note(on, &status);
         self.jobs.push(job);

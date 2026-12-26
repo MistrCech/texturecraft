@@ -36,6 +36,10 @@
 //!   coverage alike ([`texturecraft_paint::smudge_in_place`], the rule measured on the file's app). A dab further than
 //!   [`SMUDGE_JUMP`] radii from the previous one on the mesh, or [`SMUDGE_SEAM`] radii away in the texture (a seam),
 //!   moves nothing; symmetry copies are not smudged.
+//! - **Clone**: laid as paint; each texel takes what lies on the stroke's view at the recorded offset from it (3D view:
+//!   on the surface the camera sees there; 2D view: at that place of the texture), from the job's ground with what its
+//!   earlier strokes laid over it, read between texels ([`cloned_from`], [`commit_clone`]). Nothing where the view shows
+//!   no surface there.
 //! - **Path strokes** (curves on the mesh, no view): dabs walked along the stored cubic curve by its length in the
 //!   mesh's space, the first on the first anchor, each next `spacing × diameter` further, none forced onto the last
 //!   (measured to 0.02 texels on flat paths); each dab where the curve's normal through its place meets the surface,
@@ -62,6 +66,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
+use texturecraft_compose::store::decode;
 use texturecraft_compose::{MaskGray, PixelStore};
 use texturecraft_core::{Channel, ChannelKind, TextureSet, TileGrid, udim_at};
 use texturecraft_geom::glam::{Mat3, Mat4, Vec2, Vec3};
@@ -685,8 +690,12 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
                 if stop() {
                     return Err("cancelled".into());
                 }
-                let Laid { canvas, places } = take(&mut laid)?;
+                let Laid { canvas, places, from } = take(&mut laid)?;
                 if canvas.dirty.is_empty() {
+                    continue;
+                }
+                if step.mode == PaintMode::Clone {
+                    commit_clone(&mut pixels, set, job, step, &canvas, &from);
                     continue;
                 }
                 match (&paint.projection, job.target) {
@@ -709,7 +718,7 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
                 if stop() {
                     return Err("cancelled".into());
                 }
-                let Laid { canvas, places } = take(&mut laid)?;
+                let Laid { canvas, places, .. } = take(&mut laid)?;
                 if !canvas.dirty.is_empty() {
                     commit(&mut pixels, set, job.target, step, &canvas, &paint.sources, &Reading::Places(places));
                 }
@@ -774,13 +783,16 @@ enum Laying<'a> {
 struct Laid {
     canvas: StrokeCanvas,
     places: HashMap<usize, Place>,
+    /// A clone stroke's: where each texel takes its values from, in texels ([`cloned_from`]).
+    from: HashMap<usize, Vec2>,
 }
 
 impl Piece<'_> {
     fn lay(&self, set: &SetMesh) -> Laid {
         let (step, tip, sources) = (self.step, self.tip, &self.paint.sources);
         let mut canvas = StrokeCanvas::new(set.width, set.height);
-        if self.paint.stencil.is_some() || self.paint.projection.is_some() || step.placed.is_some() {
+        let clone = step.mode == PaintMode::Clone;
+        if clone || self.paint.stencil.is_some() || self.paint.projection.is_some() || step.placed.is_some() {
             // the view's image is read where the stroke painted, on whichever of the surfaces sharing a texel
             canvas = canvas.keep_places();
         }
@@ -819,7 +831,106 @@ impl Piece<'_> {
                 }
             },
         };
-        Laid { canvas, places }
+        let from = match self.what {
+            Laying::Stroke(stroke) if clone => cloned_from(set, stroke, &canvas),
+            _ => HashMap::new(),
+        };
+        Laid { canvas, places, from }
+    }
+}
+
+/// Where each texel `canvas` painted takes a clone stroke's values from, in texels (a texel's middle at .5): at the
+/// stroke's offset from it on the stroke's view, on the surface seen there. Texels whose place shows no surface are left
+/// out.
+fn cloned_from(set: &SetMesh, stroke: &ReplayStroke, canvas: &StrokeCanvas) -> HashMap<usize, Vec2> {
+    let on = OnView::of(set, stroke);
+    let camera = match &stroke.space {
+        StrokeSpace::Mesh { view, projection } => match ViewCamera::new(view, projection, set.center, set.radius) {
+            Some(camera) => Some(camera),
+            None => return HashMap::new(),
+        },
+        StrokeSpace::Uv => None,
+    };
+    let pick = camera.as_ref().map(|camera| (camera, set.pick_ctx(camera)));
+    let shift = Vec2::from(stroke.clone);
+    let (w, h) = set.size();
+    let side = texturecraft_texel::TILE;
+    let tiles: Vec<(u32, u32)> = canvas.dirty.iter().copied().collect();
+    let texels = |(tx, ty): (u32, u32)| (ty * side..((ty + 1) * side).min(h)).flat_map(move |y| (tx * side..((tx + 1) * side).min(w)).map(move |x| (x, y)));
+    tiles
+        .into_par_iter()
+        .flat_map_iter(|tile| {
+            texels(tile).filter(|&(x, y)| canvas.alpha.get(x, y)[0] > 0).filter_map(|(x, y)| {
+                let at = on.at(canvas, x, y)?;
+                let uv = match &pick {
+                    Some((camera, ctx)) => texturecraft_paint::pick(ctx, camera.screen((at + shift).to_array()))?.uv * Vec2::new(w as f32, h as f32),
+                    // the 2D view's points have V down
+                    None => set.uv_texel(Vec2::new(at.x, 1.0 - at.y) + shift),
+                };
+                uv.is_finite().then(|| (set.index(x, y), uv))
+            })
+        })
+        .collect()
+}
+
+/// Commits a clone stroke: each texel's values from its place in `from`, as `job`'s ground and its earlier strokes show
+/// them there before this one.
+fn commit_clone(pixels: &mut PixelStore, set: &SetMesh, job: &ReplayJob, step: &ReplayStep, canvas: &StrokeCanvas, from: &HashMap<usize, Vec2>) {
+    let id = job.target.id();
+    let shown: Vec<(Channel, f32, Shown)> = step
+        .values
+        .iter()
+        .map(|(c, _, o)| {
+            let ground = job.ground.iter().find(|(g, _)| g == c).map(|(_, image)| image);
+            (*c, *o, Shown { set, kind: c.kind(), values: c.components(), ground, laid: pixels.layers.get(&(id, *c)).cloned() })
+        })
+        .collect();
+    for (c, o, shown) in &shown {
+        let read = |x: u32, y: u32| shown.at(*from.get(&set.index(x, y))?);
+        commit_layer_texels(pixels, id, set.size(), &[(*c, &read as ChannelTexels)], source(step, canvas, *o));
+    }
+}
+
+/// One channel as a clone reads it: what a job's strokes laid so far over its ground.
+struct Shown<'a> {
+    set: &'a SetMesh,
+    kind: ChannelKind,
+    values: usize,
+    ground: Option<&'a TileImage>,
+    laid: Option<TileImage>,
+}
+
+impl Shown<'_> {
+    /// The value and coverage at `place` (texels, a texel's middle at .5), between the texels there that lie on the mesh.
+    fn at(&self, place: Vec2) -> Option<([f32; 3], f32)> {
+        let (w, h) = self.set.size();
+        let corner = place - Vec2::splat(0.5);
+        let (low, part) = (corner.floor(), corner - corner.floor());
+        // premultiplied
+        let (mut value, mut cover, mut weight) = ([0.0f32; 3], 0.0f32, 0.0f32);
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let share = (if dx == 1 { part.x } else { 1.0 - part.x }) * (if dy == 1 { part.y } else { 1.0 - part.y });
+            let (x, y) = (low.x as i64 + dx, low.y as i64 + dy);
+            if share <= 0.0 || x < 0 || y < 0 || x >= i64::from(w) || y >= i64::from(h) {
+                continue;
+            }
+            let (x, y) = (x as u32, y as u32);
+            if self.set.gbuf.tri.get(self.set.index(x, y)).is_none_or(|t| *t == NO_TRI) {
+                continue;
+            }
+            // a tile never written holds nothing (signed channels' zero is not the stored 0)
+            let texel = |image: &TileImage| image.tile(x / texturecraft_texel::TILE, y / texturecraft_texel::TILE).map(|_| image.get(x, y));
+            let laid = self.laid.as_ref().and_then(texel);
+            let over = laid.map_or(0.0, |t| texturecraft_texel::from_u16(t[self.values]));
+            let ground = self.ground.and_then(texel);
+            for (i, v) in value.iter_mut().enumerate().take(self.values) {
+                let top = laid.map_or(0.0, |t| decode(self.kind, t[i]));
+                *v += share * (top + ground.map_or(0.0, |g| decode(self.kind, g[i]) * (1.0 - over)));
+            }
+            cover += share * if self.ground.is_some() { 1.0 } else { over };
+            weight += share;
+        }
+        (cover > 1e-6 && weight > 0.0).then(|| (value.map(|v| v / cover), cover / weight))
     }
 }
 

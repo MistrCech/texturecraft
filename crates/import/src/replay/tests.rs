@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use texturecraft_core::{Channel, ChannelFormat};
+use texturecraft_core::{Channel, ChannelFormat, LayerId};
 use texturecraft_import_reader::blockers::BlockerKind;
 use texturecraft_import_reader::model::{
     ChannelMask, EffectHeader, PaintEffect, PaintTool, PressureResponse, Procedural, ProceduralSource, ProjectBrush, ProjectSource, ProjectStroke,
@@ -57,6 +57,7 @@ fn stroke(view: StrokeView, points: &[[f32; 2]]) -> ProjectStroke {
         duplicate_matrix: [3.0; 16],
         random_seed: 42,
         lazy_distance: 0.08,
+        clone_translation: [0.0; 2],
     }
 }
 
@@ -340,6 +341,28 @@ fn a_smudge_moves_what_is_there_on_the_channels_it_works_on() {
     assert!(s.notes.iter().any(|n| n.contains("symmetry copies")), "{:?}", s.notes);
     let s = of(&e, StepTarget::Mask).unwrap();
     assert_eq!((s.mode, s.values.len()), (PaintMode::Smudge, 0));
+}
+
+#[test]
+fn a_clone_keeps_its_offset_in_the_units_of_its_view() {
+    let mut e = effect(PaintTool::Clone);
+    for s in &mut e.strokes {
+        s.clone_translation = [0.1, -0.2];
+    }
+    let s = of(&e, StepTarget::Content).unwrap();
+    assert_eq!(s.mode, PaintMode::Clone);
+    assert_eq!(s.values, vec![(Channel::BaseColor, [0.0; 3], 1.0), (Channel::Roughness, [0.0; 3], 1.0)], "every channel it works on, no value");
+    assert!(s.sources.is_empty());
+    assert_eq!(s.strokes.iter().map(|s| s.clone).collect::<Vec<_>>(), [[0.2, -0.4], [0.1, 0.2]], "3D view, 2D view");
+    let job = |mode| {
+        let step = ReplayStep { mode, ..s.clone() };
+        ReplayJob { target: ReplayTarget::Content(LayerId(1)), label: String::new(), steps: vec![step], laid: Vec::new(), ground: Vec::new() }
+    };
+    assert_eq!(job(PaintMode::Clone).cloned(), [Channel::BaseColor, Channel::Roughness]);
+    assert!(job(PaintMode::Paint).cloned().is_empty());
+    assert!(record::record(&job(PaintMode::Clone)).is_none(), "its ground is not kept with the strokes");
+    assert!(record::record(&job(PaintMode::Paint)).is_some());
+    assert_eq!(of(&e, StepTarget::Mask).unwrap_err().key.to_string(), "brush:clone-mask");
 }
 
 #[test]
@@ -705,6 +728,7 @@ fn particle_speeds_in_the_imported_files_units_shrink_by_its_radius() {
         label: String::new(),
         steps: vec![s.clone()],
         laid: Vec::new(),
+        ground: Vec::new(),
     };
     let mut jobs = vec![job(&s)];
     particles::in_file_units(&mut jobs, Some(1730.0));

@@ -9,7 +9,10 @@
 //!   effects further up become content paint effects the same way. A paint effect that cannot be replayed (or any
 //!   paint effect when there is no replayer) is a placeholder and locks the layer: `brush:<what>` /
 //!   `brush-alpha:<graph>` for why it cannot be replayed, `strokes:<tool>` when replay is off; one that cannot be
-//!   replayed keeps the rest of its layer's brush work a placeholder too (they paint one image in order).
+//!   replayed keeps the rest of its layer's brush work a placeholder too (they paint one image in order). A group of
+//!   strokes further up is one content paint effect with the group's blending, its erasers taking away what the group
+//!   painted; strokes themselves lie plainly over what is below them. Outside such a group, consecutive paint effects
+//!   with a clone among them become one content paint effect.
 //! - Every other effect becomes one of TextureCraft's: a fill becomes one material fill effect per distinct blend
 //!   mode and opacity among its channels (TextureCraft's effects have one blend each) plus one placeholder per compiled
 //!   graph it uses ([`crate::graph_uses`]); levels and anchors keep their kind; filters are placeholders (or a close
@@ -136,9 +139,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
             }
             _ => {}
         }
-        for e in rest {
-            self.effect(e, true);
-        }
+        self.effects_of(rest, true);
         // A fill layer whose effects write channels its fill does not hold (a filter on every channel over a fill of base
         // colour only): the original's fill covers nothing on those channels, so a filter there works on nothing and
         // leaves the stack below as it is. TextureCraft's fill layer lays a channel's default where it has no source;
@@ -166,22 +167,55 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
     /// order. False when there is no replayer, the group holds other effects, or one of them cannot be replayed (the
     /// caller then lays them as placeholders, each with its reason).
     fn replay_brush_work(&mut self, g: &EffectGroup, id: LayerId) -> bool {
+        let Some(steps) = self.group_steps(g) else { return false };
+        self.add_job(ReplayTarget::Content(id), "brush work", steps);
+        true
+    }
+
+    /// The steps of a group of nothing but brush work: every switched-on paint effect with strokes, in order. None when
+    /// there is no replayer, the group holds no strokes or other effects, or one of them cannot be replayed.
+    fn group_steps(&self, g: &EffectGroup) -> Option<Vec<(ReplayStep, Status)>> {
         if !self.input.replay {
-            return false;
+            return None;
         }
         let mut paints = Vec::new();
         for e in &g.effects {
             match e {
                 ProjectEffect::Paint(p) if p.header.enabled && p.stroke_count() > 0 => paints.push(p),
                 ProjectEffect::Paint(_) => {}
-                _ => return false,
+                _ => return None,
             }
         }
-        if paints.is_empty() {
+        (!paints.is_empty()).then(|| paints.iter().map(|p| self.step(p)).collect::<Result<Vec<_>, _>>().ok()).flatten()
+    }
+
+    /// A switched-on group of brush work above other effects: one paint effect holding all its strokes, as the original
+    /// shows it (an eraser lowers what the group painted, never what lies below it; measured on one project, whose
+    /// strokes stayed where its erasers had taken them away). It blends with the group's mode and opacity. False (nothing
+    /// pushed) when the group's strokes cannot be replayed together ([`Self::group_steps`]), its channels blend
+    /// differently, or it clones without passing through.
+    fn replay_group(&mut self, g: &EffectGroup) -> bool {
+        if self.in_brush_work {
             return false;
         }
-        let Ok(steps) = paints.iter().map(|p| self.step(p)).collect::<Result<Vec<_>, _>>() else { return false };
-        self.add_job(ReplayTarget::Content(id), "brush work", steps);
+        let Some(steps) = self.group_steps(g) else { return false };
+        let painted = steps.iter().filter(|(s, _)| s.mode != PaintMode::Erase);
+        let channels = painted.flat_map(|(s, _)| s.values.iter().map(|v| v.0).chain(s.sources.iter().map(|v| v.0)));
+        let mut blends = channels.map(|c| ResolvedBlend::of(&g.header.blending, self.input.channels.project_channel(c), Holder::EffectGroup));
+        let Some(blend) = blends.next() else { return false };
+        if blends.any(|b| (b.mode(), b.opacity) != (blend.mode(), blend.opacity)) {
+            return false;
+        }
+        let through = blend.mode() == BlendMode::Passthrough;
+        if !through && steps.iter().any(|(s, _)| s.mode == PaintMode::Clone) {
+            return false;
+        }
+        let id = self.ids.alloc();
+        let mut e = effect(id, &g.header.label, EffectKind::Paint, true);
+        e.blend = if through { BlendMode::Normal } else { blend.mode() };
+        e.opacity = blend.opacity;
+        self.effects.push(e);
+        self.add_job(ReplayTarget::Content(id), "paint effect", steps);
         true
     }
 
@@ -193,7 +227,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
         let mut status = Status::Exact;
         let channels = step.values.iter_mut().map(|(c, _, o)| (*c, o)).chain(step.sources.iter_mut().map(|(c, _, o)| (*c, o)));
         for (c, opacity) in channels {
-            let blend = ResolvedBlend::of(&p.header.blending, self.input.channels.project_channel(c), Holder::Layer);
+            let blend = ResolvedBlend::of(&p.header.blending, self.input.channels.project_channel(c), Holder::Paint);
             *opacity *= blend.opacity.clamp(0.0, 1.0);
             if !matches!(blend.mode(), BlendMode::Normal | BlendMode::Replace) {
                 status.and(&Status::approximated(format!("a paint effect blending {:?} laid as normal", blend.mode())));
@@ -215,7 +249,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
             }
         }
         let steps: Vec<ReplayStep> = steps.into_iter().map(|(s, _)| s).collect();
-        let job = ReplayJob { target, label: format!("{} / {what}", self.path), steps, laid: Vec::new() };
+        let job = ReplayJob { target, label: format!("{} / {what}", self.path), steps, laid: Vec::new(), ground: Vec::new() };
         status.and(&replay_status(&job));
         for c in channels {
             self.note(c, &status);
@@ -252,13 +286,19 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
         let id = self.ids.alloc();
         let mut e = effect(id, &p.header.label, EffectKind::Paint, on);
         if let Some(c) = step.values.first().map(|v| v.0).or_else(|| step.sources.first().map(|v| v.0)) {
-            e.blend = ResolvedBlend::of(&p.header.blending, self.input.channels.project_channel(c), Holder::Layer).mode();
+            e.blend = ResolvedBlend::of(&p.header.blending, self.input.channels.project_channel(c), Holder::Paint).mode();
         }
         self.effects.push(e);
         if on {
             self.add_job(ReplayTarget::Content(id), "paint effect", vec![(step, status)]);
         } else {
-            let job = ReplayJob { target: ReplayTarget::Content(id), label: format!("{} / paint effect", self.path), steps: vec![step], laid: Vec::new() };
+            let job = ReplayJob {
+                target: ReplayTarget::Content(id),
+                label: format!("{} / paint effect", self.path),
+                steps: vec![step],
+                laid: Vec::new(),
+                ground: Vec::new(),
+            };
             self.jobs.push(job);
         }
         Ok(())
@@ -334,6 +374,52 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
         }
     }
 
+    /// `effects` in their order (`on`: what holds them is switched on); painting with the clone tool in it is laid with
+    /// the brush work around it, as one effect: a repair takes hundreds of strokes, each reading those before it.
+    fn effects_of(&mut self, effects: &[ProjectEffect], on: bool) {
+        let mut rest = effects;
+        while !rest.is_empty() {
+            let run = if on && self.input.replay && !self.in_brush_work { self.cloning_run(rest) } else { Vec::new() };
+            let (now, after) = rest.split_at(run.len().clamp(1, rest.len()));
+            if run.is_empty() || !self.replay_run(&run) {
+                for e in now {
+                    self.effect(e, on);
+                }
+            }
+            rest = after;
+        }
+    }
+
+    /// The paint effects `effects` start with that lay their strokes plainly over what is below them, when one of them
+    /// clones; empty otherwise.
+    fn cloning_run<'e>(&self, effects: &'e [ProjectEffect]) -> Vec<&'e PaintEffect> {
+        let plain = |p: &PaintEffect| {
+            let blend = |c: &Channel| ResolvedBlend::of(&p.header.blending, self.input.channels.project_channel(*c), Holder::Paint).mode();
+            p.header.enabled
+                && p.stroke_count() > 0
+                && matches!(p.tool, PaintTool::Brush | PaintTool::Projection | PaintTool::Clone)
+                && self.channels_of(Some(&p.header)).iter().all(|c| blend(c) == BlendMode::Normal)
+        };
+        let run: Vec<&PaintEffect> = effects
+            .iter()
+            .map_while(|e| match e {
+                ProjectEffect::Paint(p) if plain(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        if run.iter().any(|p| p.tool == PaintTool::Clone) { run } else { Vec::new() }
+    }
+
+    /// Replays `run` into one content paint effect; false when one of them cannot be.
+    fn replay_run(&mut self, run: &[&PaintEffect]) -> bool {
+        let Ok(steps) = run.iter().map(|p| self.step(p)).collect::<Result<Vec<_>, _>>() else { return false };
+        let id = self.ids.alloc();
+        let label = run.iter().map(|p| p.header.label.as_str()).find(|l| !l.is_empty()).unwrap_or_default();
+        self.effects.push(effect(id, label, EffectKind::Paint, true));
+        self.add_job(ReplayTarget::Content(id), "paint effects", steps);
+        true
+    }
+
     /// One effect of the content (`on`: it and everything holding it is switched on).
     fn effect(&mut self, e: &ProjectEffect, on: bool) {
         // An effect of a class the reader does not know has no switch to read: it counts as on.
@@ -341,15 +427,14 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
         let on = on && (e.is_enabled() || matches!(e, ProjectEffect::Other(_) | ProjectEffect::Anchor(_)));
         match e {
             ProjectEffect::Fill(fill) => self.fill(fill, on),
+            ProjectEffect::Group(g) if on && self.replay_group(g) => {}
             ProjectEffect::Group(g) => {
                 let channels = self.channels_of(Some(&g.header));
                 let passthrough = channels.iter().all(|c| {
                     ResolvedBlend::of(&g.header.blending, self.input.channels.project_channel(*c), Holder::EffectGroup).mode() == BlendMode::Passthrough
                 });
                 let before = self.written.keys().copied().collect::<Vec<_>>();
-                for inner in &g.effects {
-                    self.effect(inner, on);
-                }
+                self.effects_of(&g.effects, on);
                 if !passthrough && on {
                     let why = Status::approximated("effect group with its own blending laid flat");
                     let touched: Vec<Channel> = self.written.keys().copied().filter(|c| !before.contains(c) || channels.contains(c)).collect();

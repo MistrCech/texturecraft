@@ -15,6 +15,8 @@ use crate::resources::ProjectImages;
 const BASE: u64 = 1;
 const HEIGHT: u64 = 2;
 const ROUGH: u64 = 128;
+/// The file's code for the pass-through blend.
+const PASSTHROUGH: u64 = 25;
 
 fn channels() -> SetChannels {
     let mut c = SetChannels::default();
@@ -78,6 +80,7 @@ fn stroke() -> ProjectStroke {
         duplicate_matrix: [0.0; 16],
         random_seed: 0,
         lazy_distance: 0.0,
+        clone_translation: [0.0; 2],
     }
 }
 
@@ -985,4 +988,73 @@ fn a_smudge_moves_the_brush_work_before_it_and_alone_changes_nothing() {
     assert!(ours.lock.is_none() && ours.placeholders().count() == 0, "{:?}", ours.lock);
     assert!(stack.jobs.is_empty(), "nothing replayed into them");
     assert_eq!(ours.content_effects.iter().filter(|e| matches!(e.kind, EffectKind::Paint)).count(), 2, "{:?}", ours.content_effects);
+}
+
+#[test]
+fn strokes_above_other_effects_replace_what_is_below_on_every_channel() {
+    let strokes = |uid, tool| painting(uid, HEIGHT, tool, if tool == PaintTool::Clone { vec![] } else { vec![uniform(HEIGHT, [0.5; 3])] });
+    let effects = |last| vec![fill(2, HEIGHT, vec![uniform(HEIGHT, [0.25; 3])], vec![]), strokes(3, PaintTool::Brush), strokes(4, last)];
+    for (last, paints) in [(PaintTool::Brush, 2), (PaintTool::Clone, 1)] {
+        let stack = build_replaying(vec![layer(1, "Dents", ProjectLayerKind::Paint, effects(last))]);
+        let ours = by_name(&stack, "Dents");
+        let modes: Vec<_> = ours.content_effects.iter().filter(|e| matches!(e.kind, EffectKind::Paint)).map(|e| e.blend).collect();
+        assert_eq!(modes, vec![BlendMode::Normal; paints], "{ours:?}");
+    }
+}
+
+#[test]
+fn a_group_of_strokes_above_other_effects_is_one_paint_effect_with_its_erasers() {
+    use crate::replay::PaintMode;
+    let strokes = |uid, tool| painting(uid, BASE, tool, if tool == PaintTool::Brush { vec![uniform(BASE, [1.0; 3])] } else { vec![] });
+    let work = |second, blending| {
+        let effects = vec![strokes(4, PaintTool::Brush), strokes(5, second), strokes(6, PaintTool::Brush)];
+        let group = ProjectEffect::Group(EffectGroup { header: header(3, u64::MAX, blending), effects });
+        build_replaying(vec![layer(1, "Paint", ProjectLayerKind::Paint, vec![fill(2, BASE, vec![uniform(BASE, [0.5; 3])], vec![]), group])])
+    };
+    let paints = |stack: &ImportedStack| -> Vec<_> {
+        by_name(stack, "Paint").content_effects.iter().filter(|e| matches!(e.kind, EffectKind::Paint)).map(|e| (e.blend, e.opacity)).collect()
+    };
+    let through = work(PaintTool::Eraser, vec![]);
+    assert_eq!(paints(&through), [(BlendMode::Normal, 1.0)]);
+    assert_eq!(through.jobs.len(), 1);
+    assert_eq!(through.jobs[0].steps.iter().map(|s| s.mode).collect::<Vec<_>>(), [PaintMode::Paint, PaintMode::Erase, PaintMode::Paint]);
+    assert_eq!(paints(&work(PaintTool::Eraser, vec![blend(u64::MAX, 4, 0.5)])), [(BlendMode::Multiply, 0.5)], "the group's own blending");
+    // clones read what lies below the group only when it passes through
+    assert_eq!(paints(&work(PaintTool::Clone, vec![])).len(), 1);
+    assert!(paints(&work(PaintTool::Clone, vec![blend(u64::MAX, 4, 0.5)])).iter().all(|p| p.0 == BlendMode::Normal), "laid flat");
+}
+
+#[test]
+fn clones_wait_for_what_lies_below_them_and_read_it() {
+    use crate::replay::ground::{take_clones, under_target};
+    let base = |uid| layer(uid, &format!("Base {uid}"), ProjectLayerKind::Fill, vec![fill(uid + 1, BASE, vec![uniform(BASE, [0.5; 3])], vec![])]);
+    let plain = |uid| painting(uid, BASE, PaintTool::Brush, vec![uniform(BASE, [1.0; 3])]);
+    let clone = |uid| painting(uid, BASE, PaintTool::Clone, vec![]);
+    let group = |uid, effects| ProjectEffect::Group(EffectGroup { header: header(uid, u64::MAX, vec![]), effects });
+    // effects of a fill layer: the strokes around the clones and they are one effect, the levels end the run
+    let levels = ProjectEffect::Levels(LevelsEffect { header: header(38, BASE, vec![]), levels: None });
+    let effects = vec![fill(31, BASE, vec![uniform(BASE, [0.5; 3])], vec![]), plain(32), clone(33), clone(34), levels, plain(35)];
+    let effects = layer(30, "Effects", ProjectLayerKind::Fill, effects);
+    // a paint layer passing through on base colour, in a folder that passes through; one that blends normally
+    let mut repair = layer(20, "Repair", ProjectLayerKind::Paint, vec![group(21, vec![clone(22), clone(23)])]);
+    repair.blending = vec![blend(BASE, PASSTHROUGH, 1.0)];
+    let mut folder = layer(40, "Folder", ProjectLayerKind::Group(vec![base(41), repair, base(44)]), vec![]);
+    folder.blending = vec![blend(BASE, PASSTHROUGH, 1.0)];
+    let alone = layer(50, "Alone", ProjectLayerKind::Paint, vec![group(51, vec![plain(52), clone(53)])]);
+    let mut stack = build_replaying(vec![base(10), effects, folder, alone]);
+    let ids = |stack: &ImportedStack, names: &[&str]| names.iter().map(|n| by_name(stack, n).id).collect::<Vec<_>>();
+    let ours = by_name(&stack, "Effects").clone();
+    assert!(ours.lock.is_none() && ours.placeholders().count() == 0, "{ours:?}");
+    let paints: Vec<_> = ours.content_effects.iter().filter(|e| matches!(e.kind, EffectKind::Paint)).map(|e| e.id).collect();
+    assert_eq!(paints.len(), 2, "{:?}", ours.content_effects);
+    let clones = take_clones(&mut stack);
+    assert_eq!(stack.jobs.len(), 1, "the paint effect above the levels is laid with the others");
+    assert_eq!(
+        clones.iter().map(|j| (j.target.id(), j.steps.len())).collect::<Vec<_>>(),
+        [(paints[0], 3), (by_name(&stack, "Repair").id, 2), (by_name(&stack, "Alone").id, 2)]
+    );
+    let under = |job: usize| under_target(&stack, clones[job].target.id(), Channel::BaseColor);
+    assert_eq!(under(0), Some(ids(&stack, &["Base 10", "Effects"])));
+    assert_eq!(under(1), Some(ids(&stack, &["Base 10", "Effects", "Base 41"])), "through the folder");
+    assert_eq!(under(2), None, "a layer that starts from nothing");
 }

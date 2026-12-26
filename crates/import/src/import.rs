@@ -857,6 +857,7 @@ fn build_set(
         // particle speeds in the stored mesh's units first: the records keep what the replay reads
         crate::replay::particles::in_file_units(&mut stack.jobs, ctx.normalization.map(|n| n.radius));
         record_strokes(stack, ctx.graphs, out);
+        keep_graph_texts(stack, ctx.graphs, out);
     }
     let mut replayed = ReplayCount::default();
     if let Some(stack) = stack.as_mut()
@@ -883,8 +884,32 @@ fn build_set(
                 progress(at(from + (1.0 - BRUSH_GRAPHS) * REPLAYING.1 * share(now.saturating_sub(base) as f32, strokes)), step);
             }
         };
-        let pixels = &mut out.pixels;
-        replayed = watching(WATCH_PERIOD, &poll, || replay_stack(stack, replayer, &scene, pixels, &|what: &str| item(what), report));
+        let (pixels, graphs) = (&mut out.pixels, &out.graphs);
+        let label = |what: &str| item(what);
+        replayed = watching(WATCH_PERIOD, &poll, || -> Result<ReplayCount, ImportError> {
+            // what clones waits for the pixels below it
+            let clones = crate::replay::ground::take_clones(stack);
+            let mut count = replay_stack(stack, replayer, &scene, pixels, &label, report);
+            if clones.is_empty() {
+                return Ok(count);
+            }
+            let images: ImageStore = ctx.images.store();
+            let defaults = defaults_layer(LayerId(stack.next_id.max(project.next_id)), &declared, shader_model);
+            let mut done = std::mem::take(&mut stack.jobs);
+            for mut job in clones {
+                ctx.hooks.check()?;
+                let below = SetScene { project, ts, mesh: set_mesh, pixels, baked: &baked, images: &images, graphs };
+                crate::replay::ground::fill(&mut job, stack, &defaults, &below)?;
+                stack.jobs = vec![job];
+                count.add(replay_stack(stack, replayer, &scene, pixels, &label, report));
+                done.append(&mut stack.jobs);
+                if let Some(job) = done.last_mut() {
+                    job.ground = Vec::new();
+                }
+            }
+            stack.jobs = done;
+            Ok(count)
+        })?;
         // a replayer stopped by the flag fails its remaining jobs: they are not reported as failures
         ctx.hooks.check()?;
     }
@@ -896,16 +921,7 @@ fn build_set(
     // layer's overlay)
     let defaults_id = (!provides_base(project, ts, &declared)).then(|| {
         let id = project.alloc_id();
-        let mut fill = Fill::default();
-        for c in declared.all() {
-            fill.sources.insert(c, Source::Uniform(uncovered_default(c, shader_model)));
-        }
-        let channels: Vec<Channel> = declared.all().collect();
-        let mut layer = Layer::new(id, DEFAULTS_LAYER_NAME, LayerKind::Fill(fill), &channels);
-        for blend in layer.channels.values_mut() {
-            blend.mode = BlendMode::Behind;
-        }
-        project.layers.insert(id, layer);
+        project.layers.insert(id, defaults_layer(id, &declared, shader_model));
         if let Ok(set) = project.texture_set_mut(ts) {
             set.stack.push(id);
         }
@@ -919,14 +935,6 @@ fn build_set(
             Fidelity::Approximated,
             "uncovered texels show the original's channel defaults (uniform fill layer behind the stack)",
         );
-    }
-    // the texts of the graphs the stack runs
-    if let (Some(lib), Some(s)) = (ctx.graphs, &stack) {
-        for key in s.layers.iter().flat_map(|l| l.graphs()).flat_map(|g| g.text_keys()) {
-            if let Some(text) = lib.text(key) {
-                out.graphs.texts.entry(key.to_string()).or_insert(text);
-            }
-        }
     }
     // the safety net; the composite also cooks every graph of the set once, for every channel, so that the project
     // opens without rendering them
@@ -1147,11 +1155,13 @@ fn render_brush_sources(
     crate::replay::source::render(&mut stack.jobs, &store, &env);
 }
 
-/// Keeps the record of every replay job of `stack` (taken before brush graphs render, so they keep their references), and
-/// the texts of the graphs they paint.
+/// Keeps the record of every replay job of `stack` that has one (taken before brush graphs render, so they keep their
+/// references), and the texts of the graphs they paint.
 fn record_strokes(stack: &ImportedStack, lib: Option<&GraphLibrary>, out: &mut Imported) {
     for job in &stack.jobs {
-        out.strokes.insert(job.target.id(), crate::replay::record::record(job).into());
+        if let Some(record) = crate::replay::record::record(job) {
+            out.strokes.insert(job.target.id(), record.into());
+        }
     }
     for key in crate::replay::source::text_keys(&stack.jobs) {
         if let Some(text) = lib.and_then(|l| l.text(&key)) {
@@ -1160,12 +1170,44 @@ fn record_strokes(stack: &ImportedStack, lib: Option<&GraphLibrary>, out: &mut I
     }
 }
 
+/// Keeps the texts of the graphs `stack`'s layers run.
+fn keep_graph_texts(stack: &ImportedStack, lib: Option<&GraphLibrary>, out: &mut Imported) {
+    let Some(lib) = lib else { return };
+    for key in stack.layers.iter().flat_map(|l| l.graphs()).flat_map(|g| g.text_keys()) {
+        if let Some(text) = lib.text(key) {
+            out.graphs.texts.entry(key.to_string()).or_insert(text);
+        }
+    }
+}
+
+/// The fill showing the channels' defaults behind every layer.
+fn defaults_layer(id: LayerId, declared: &SetChannels, shader_model: Option<u64>) -> Layer {
+    let mut fill = Fill::default();
+    for c in declared.all() {
+        fill.sources.insert(c, Source::Uniform(uncovered_default(c, shader_model)));
+    }
+    let channels: Vec<Channel> = declared.all().collect();
+    let mut layer = Layer::new(id, DEFAULTS_LAYER_NAME, LayerKind::Fill(fill), &channels);
+    for blend in layer.channels.values_mut() {
+        blend.mode = BlendMode::Behind;
+    }
+    layer
+}
+
 /// What a set's stroke replay painted: paint effects and strokes, and jobs that failed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReplayCount {
     pub effects: usize,
     pub strokes: usize,
     pub failed: usize,
+}
+
+impl ReplayCount {
+    fn add(&mut self, other: ReplayCount) {
+        self.effects += other.effects;
+        self.strokes += other.strokes;
+        self.failed += other.failed;
+    }
 }
 
 /// Lays `stack`'s replay jobs with `replayer`: their pixels go into `pixels`; a job that fails becomes a placeholder
@@ -1446,7 +1488,7 @@ mod tests {
         };
         // a mask group's job and a fill before its second step; a fill of a plain paint effect keeps its own pixels
         let (group, own) = (LayerId(7), LayerId(8));
-        let job = ReplayJob { target: ReplayTarget::Mask(group), label: String::new(), steps: Vec::new(), laid: Vec::new() };
+        let job = ReplayJob { target: ReplayTarget::Mask(group), label: String::new(), steps: Vec::new(), laid: Vec::new(), ground: Vec::new() };
         let run = || FillRun { color: [0.0; 3], triangles: [0u32].into_iter().collect() };
         let fill = |effect, before_step| FillJob { effect, channel: None, runs: vec![run()], label: String::new(), before_step };
         let mut stack = ImportedStack { fills: vec![fill(group, Some(1)), fill(own, None)], jobs: vec![job], ..ImportedStack::default() };

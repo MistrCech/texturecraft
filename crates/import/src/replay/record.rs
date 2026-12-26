@@ -24,13 +24,14 @@ use super::{
 /// What a record says of a brush image it does not keep.
 pub const IMAGE_NOT_KEPT: &str = "the image the brush paints is not kept with the strokes";
 
-/// The record of `job`.
-pub fn record(job: &ReplayJob) -> StrokeRecord {
+/// The record of `job`; `None` for one that clones, which reads the stack below it and cannot be laid from its strokes
+/// alone.
+pub fn record(job: &ReplayJob) -> Option<StrokeRecord> {
     let target = match job.target {
         ReplayTarget::Content(_) => StrokeTarget::Content,
         ReplayTarget::Mask(_) => StrokeTarget::Mask,
     };
-    StrokeRecord { target, label: job.label.clone(), steps: job.steps.iter().map(step).collect() }
+    Some(StrokeRecord { target, label: job.label.clone(), steps: job.steps.iter().map(step).collect::<Option<_>>()? })
 }
 
 /// The job `record` stands for, painting into `id`.
@@ -39,15 +40,16 @@ pub fn job(id: LayerId, record: &StrokeRecord) -> ReplayJob {
         StrokeTarget::Content => ReplayTarget::Content(id),
         StrokeTarget::Mask => ReplayTarget::Mask(id),
     };
-    ReplayJob { target, label: record.label.clone(), steps: record.steps.iter().map(replay_step).collect(), laid: Vec::new() }
+    ReplayJob { target, label: record.label.clone(), steps: record.steps.iter().map(replay_step).collect(), laid: Vec::new(), ground: Vec::new() }
 }
 
-fn step(s: &ReplayStep) -> StrokeStep {
-    StrokeStep {
+fn step(s: &ReplayStep) -> Option<StrokeStep> {
+    Some(StrokeStep {
         mode: match s.mode {
             PaintMode::Paint => StrokeMode::Paint,
             PaintMode::Erase => StrokeMode::Erase,
             PaintMode::Smudge => StrokeMode::Smudge,
+            PaintMode::Clone => return None,
         },
         values: s.values.clone(),
         sources: s.sources.iter().map(|(c, src, o)| (*c, source(src), *o)).collect(),
@@ -102,7 +104,7 @@ fn step(s: &ReplayStep) -> StrokeStep {
             step: p.step,
             file_units: p.file_units,
         }),
-    }
+    })
 }
 
 fn replay_step(s: &StrokeStep) -> ReplayStep {
@@ -308,6 +310,7 @@ fn replay_stroke(s: &RecordedStroke) -> ReplayStroke {
         lazy: s.lazy,
         copies: s.copies,
         copy_matrix: s.copy_matrix,
+        clone: [0.0; 2],
     }
 }
 
@@ -375,6 +378,7 @@ mod tests {
             lazy: 0.1,
             copies: 2,
             copy_matrix: [3.0; 16],
+            clone: [0.0; 2],
         };
         let path = ReplayPath {
             pieces: vec![PathPiece { points: [[0.1; 3]; 4], normals: [[0.0, 1.0, 0.0]; 2], size: [1.0, 0.5] }],
@@ -443,15 +447,23 @@ mod tests {
             erase.brush.alignment = TipAlignment::Camera;
             smudge.brush.size_space = SizeSpace::Viewport;
             erase.brush.size_space = SizeSpace::Texture;
-            let original = ReplayJob { target, label: "Layer / effect".into(), steps: vec![step(PaintMode::Paint), smudge, erase], laid: Vec::new() };
-            assert_eq!(job(id, &record(&original)), original);
+            let original =
+                ReplayJob { target, label: "Layer / effect".into(), steps: vec![step(PaintMode::Paint), smudge, erase], laid: Vec::new(), ground: Vec::new() };
+            assert_eq!(job(id, &record(&original).unwrap()), original);
         }
     }
 
     #[test]
     fn a_record_shares_its_tips_with_the_job() {
         let s = step(PaintMode::Paint);
-        let r = record(&ReplayJob { target: ReplayTarget::Content(LayerId(1)), label: String::new(), steps: vec![s.clone()], laid: Vec::new() });
+        let r = record(&ReplayJob {
+            target: ReplayTarget::Content(LayerId(1)),
+            label: String::new(),
+            steps: vec![s.clone()],
+            laid: Vec::new(),
+            ground: Vec::new(),
+        })
+        .unwrap();
         let (ReplayTip::Image { values, .. }, Some(kept)) = (&s.brush.tip, r.steps[0].brush.tip.values()) else { panic!("an image tip") };
         assert!(Arc::ptr_eq(values, kept));
     }
@@ -463,8 +475,8 @@ mod tests {
         let image = ImageRes::new(1, 1, vec![[1.0; 4]], false);
         s.sources.push((Channel::Metallic, ReplaySource::Texels(Arc::new(ReplayTexels::Image(Arc::new(image)))), 1.0));
         s.sources.push((Channel::Height, ReplaySource::Failed("did not render".into()), 1.0));
-        let original = ReplayJob { target: ReplayTarget::Content(LayerId(1)), label: String::new(), steps: vec![s], laid: Vec::new() };
-        let back = job(LayerId(1), &record(&original));
+        let original = ReplayJob { target: ReplayTarget::Content(LayerId(1)), label: String::new(), steps: vec![s], laid: Vec::new(), ground: Vec::new() };
+        let back = job(LayerId(1), &record(&original).unwrap());
         let step = &back.steps[0];
         assert!(step.notes.is_empty());
         assert_eq!(step.sources[1].1, ReplaySource::Failed(IMAGE_NOT_KEPT.into()));

@@ -101,6 +101,10 @@ pub fn map_single_valued(mode: ProjectBlendMode) -> BlendMapping {
 pub enum Holder {
     /// A layer, folder or content effect.
     Layer,
+    /// A brush, clone, eraser, smudge or projection effect: the file stores no blending for one, its strokes lie plainly
+    /// over what is below (measured on one project: where the reference shows a stroke's own normal, map detail would
+    /// have added it to the normal under it).
+    Paint,
     /// An effect group (`DataActionGroup`).
     EffectGroup,
     /// A filter-like effect that transforms what is below it (levels, filters): normal at full strength.
@@ -109,11 +113,11 @@ pub enum Holder {
 
 /// The file's default mode for a channel missing from a blending list (newer formats store only entries that differ):
 /// normal except height = linear dodge, normal = normal map detail, ambient occlusion = multiply; effect groups default
-/// to passthrough, filters to normal.
+/// to passthrough, filters and painting to normal.
 pub fn default_mode(channel: ProjectChannel, holder: Holder) -> ProjectBlendMode {
     match (holder, channel) {
         (Holder::EffectGroup, _) => ProjectBlendMode::Passthrough,
-        (Holder::Filter, _) => ProjectBlendMode::Normal,
+        (Holder::Filter | Holder::Paint, _) => ProjectBlendMode::Normal,
         (_, ProjectChannel::Height) => ProjectBlendMode::LinearDodge,
         (_, ProjectChannel::Normal) => ProjectBlendMode::NormalMapDetail,
         (_, ProjectChannel::AmbientOcclusion) => ProjectBlendMode::Multiply,
@@ -219,6 +223,9 @@ mod tests {
         assert_eq!((height.mode(), height.defaulted), (BlendMode::LinearDodge, true));
         assert!(ResolvedBlend::of(&[], ProjectChannel::Normal, Holder::Layer).status().is_exact());
         assert_eq!(ResolvedBlend::of(&[], ProjectChannel::Height, Holder::EffectGroup).mode(), BlendMode::Passthrough);
+        for channel in [ProjectChannel::Height, ProjectChannel::Normal, ProjectChannel::AmbientOcclusion] {
+            assert_eq!(ResolvedBlend::of(&[], channel, Holder::Paint).mode(), BlendMode::Normal, "strokes lie over what is below");
+        }
         let detail_on_colour = ResolvedBlend::of(&[entry(1, 27, 1.0)], ProjectChannel::BaseColor, Holder::Layer);
         assert!(!detail_on_colour.status().is_exact(), "normal-map modes are only measured on normals");
     }
