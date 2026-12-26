@@ -2,8 +2,8 @@
 //! frames, jitter and symmetry.
 
 use serde::{Deserialize, Serialize};
-use texturecraft_geom::glam::{Mat3, Quat, Vec2, Vec3};
-use texturecraft_geom::{Bvh, Mesh, OrbitCamera, surface_at};
+use texturecraft_geom::glam::{Mat3, Mat4, Quat, Vec2, Vec3};
+use texturecraft_geom::{Bvh, Mesh, OrbitCamera, Ray, surface_at};
 use texturecraft_texel::noise::pcg3d;
 
 use crate::brush::{Alignment, BrushSettings, pressure_scale};
@@ -39,14 +39,37 @@ pub fn pick(ctx: &PickCtx, screen: Vec2) -> Option<SurfaceHit> {
     pick_filtered(ctx, screen, &|_| true)
 }
 
-/// Pick the nearest triangle accepted by `filter` at a viewport pixel.
-pub fn pick_filtered(ctx: &PickCtx, screen: Vec2, filter: &dyn Fn(u32) -> bool) -> Option<SurfaceHit> {
+/// The ray through a viewport pixel
+fn pen_ray(ctx: &PickCtx, screen: Vec2) -> Ray {
     let vp = ctx.viewport.max(Vec2::ONE);
     let ndc = Vec2::new(screen.x / vp.x * 2.0 - 1.0, 1.0 - screen.y / vp.y * 2.0);
-    let ray = ctx.camera.ray(ndc, vp.x / vp.y);
+    ctx.camera.ray(ndc, vp.x / vp.y)
+}
+
+/// Pick the nearest triangle accepted by `filter` at a viewport pixel.
+pub fn pick_filtered(ctx: &PickCtx, screen: Vec2, filter: &dyn Fn(u32) -> bool) -> Option<SurfaceHit> {
+    let ray = pen_ray(ctx, screen);
     let hit = ctx.bvh.closest_filtered(ray.origin, ray.dir, f32::MAX, filter)?;
     let s = surface_at(ctx.mesh, hit.tri, hit.u, hit.v)?;
     Some(SurfaceHit { pos: s.pos, nrm: s.nrm, tri: hit.tri, uv: s.uv, material: ctx.mesh.material_of(hit.tri as usize).unwrap_or(0), screen })
+}
+
+/// [`pick`] with the pen moved: the ray goes out moved, and what it hits is given moved back.
+fn pick_moved(ctx: &PickCtx, screen: Vec2, moved: Option<&Moved>) -> Option<SurfaceHit> {
+    let Some(moved) = moved else { return pick(ctx, screen) };
+    let ray = pen_ray(ctx, screen);
+    let direction = moved.by.transform_vector3(ray.dir).try_normalize()?;
+    let hit = ctx.bvh.closest(moved.by.transform_point3(ray.origin), direction, f32::MAX)?;
+    let s = surface_at(ctx.mesh, hit.tri, hit.u, hit.v)?;
+    let (pos, nrm) = (moved.back.transform_point3(s.pos), moved.back.transform_vector3(s.nrm).try_normalize()?);
+    Some(SurfaceHit { pos, nrm, tri: hit.tri, uv: s.uv, material: ctx.mesh.material_of(hit.tri as usize).unwrap_or(0), screen })
+}
+
+/// How a stroke's pen is moved on the mesh ([`Stroke::moved_by`]), and the way back.
+#[derive(Clone, Copy, Debug)]
+struct Moved {
+    by: Mat4,
+    back: Mat4,
 }
 
 /// Viewport pixel of world point `p`, or None behind the camera
@@ -136,6 +159,8 @@ pub struct Stroke {
     on_view: bool,
     /// Where such a walk stands.
     view: Option<ViewWalk>,
+    /// The pen moved on the mesh ([`Stroke::moved_by`]).
+    moved: Option<Moved>,
     /// Every stamp emitted so far (for replay, inspect and tests).
     pub stamps: Vec<Stamp>,
 }
@@ -180,6 +205,7 @@ impl Stroke {
             level: None,
             on_view: false,
             view: None,
+            moved: None,
             stamps: Vec::new(),
         }
     }
@@ -190,6 +216,15 @@ impl Stroke {
     pub fn level_with(mut self, right: Vec3) -> Stroke {
         self.level = right.try_normalize();
         self
+    }
+
+    /// This stroke with its pen moved by `by`, a rigid move or a mirror: a symmetry copy, which meets the surface that
+    /// lies there. Its stamps stay in the frame of the unmoved pen; `by` takes them to the mesh. `None` when `by` has
+    /// no inverse.
+    pub fn moved_by(mut self, by: Mat4) -> Option<Stroke> {
+        let back = by.inverse();
+        self.moved = Some(Moved { by, back });
+        back.is_finite().then_some(self)
     }
 
     /// This stroke with its jitter drawn from `jitter`'s seed: the same seed lays the same jitter, stamp for stamp
@@ -291,7 +326,8 @@ impl Stroke {
         const SUBDIVIDE_RADIUS_MULTIPLIER: f32 = 4.0;
         const SNAP_RADIUS_MULTIPLIER: f32 = 2.0;
 
-        let Some(hit) = pick(ctx, screen) else {
+        let moved = self.moved;
+        let Some(hit) = pick_moved(ctx, screen, moved.as_ref()) else {
             self.last = None;
             return;
         };
@@ -316,7 +352,11 @@ impl Stroke {
             hit,
             (radius, pressure),
             stamps,
-            |point| to_screen(ctx, point).and_then(|screen| pick(ctx, screen)).filter(|hit| hit.pos.distance(point) < radius * SNAP_RADIUS_MULTIPLIER),
+            |point| {
+                to_screen(ctx, point)
+                    .and_then(|screen| pick_moved(ctx, screen, moved.as_ref()))
+                    .filter(|hit| hit.pos.distance(point) < radius * SNAP_RADIUS_MULTIPLIER)
+            },
             false,
         );
     }

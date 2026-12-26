@@ -23,9 +23,11 @@
 //!   A tip not aligned to the texture's axes, its size in the mesh's units, is laid on the mesh instead, as the 3D view
 //!   lays it, at the surface under each of those dabs ([`uv_dabs_on_mesh`]).
 //! - **Symmetry**: copies of either view's dabs are the recorded matrix applied once more per copy. A 3D-view copy is
-//!   laid on the mesh; a 2D-view copy is a 2D-view dab again, at the UV of the surface its place on the mesh
-//!   ([`texturecraft_paint::UvStamp::on_mesh`]) moves to (measured: laid on the mesh, a copy in a narrow throat
-//!   reached the throat's far wall and whitened a mask the reference leaves dark).
+//!   the recorded pen moved over the mesh, laid on what its own ray meets first (measured: on a mesh whose halves
+//!   differ, the dabs moved from where the recorded pen met it lay off the reference's); a 2D-view copy is a 2D-view
+//!   dab again, at the UV of the surface its place on the mesh ([`texturecraft_paint::UvStamp::on_mesh`]) moves to
+//!   (measured: laid on the mesh, a copy in a narrow throat reached the throat's far wall and whitened a mask the
+//!   reference leaves dark).
 //! - **Dynamic alphas**: dab `k` lays stamp `k + start` of the cycle (`start` drawn from the seed where the alpha says).
 //! - **Stencil**: once a stroke's dabs are laid, its coverage is multiplied by the stencil where each texel lies on the
 //!   stroke's view ([`texturecraft_paint::ViewStencil`]), minified by how far the next texels lie there.
@@ -1413,21 +1415,19 @@ fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStrok
     };
     let mut pen = Stroke::new(&settings, &set.mesh).seeded(seeded(brush, stroke)).level_with(camera.right()).stepped_on_view();
     pen.radius = radius * size_scale;
-    let copies = if copies { symmetry(stroke) } else { Vec::new() };
+    // a copy's pen goes over the mesh on its own
+    let mut copies: Vec<(Mat4, Stroke)> =
+        if copies { symmetry(stroke).into_iter().filter_map(|m| Some((m, pen.clone().moved_by(m)?))).collect() } else { Vec::new() };
     let mut laid = 0usize;
     for points in stroke.points.chunks(POINTS_PER_BATCH) {
-        let mut dabs = Vec::new();
-        for p in points {
-            dabs.extend(pen.add(&ctx, camera.screen(p.position), p.pressure));
-        }
-        pen.stamps.clear();
-        let originals = dabs.len();
-        for m in &copies {
-            for i in 0..originals {
-                if let Some(d) = dabs.get(i).copied().and_then(|d| copied(&d, m)) {
-                    dabs.push(d);
-                }
-            }
+        let walk = |pen: &mut Stroke| -> Vec<Stamp> {
+            let dabs = points.iter().flat_map(|p| pen.add(&ctx, camera.screen(p.position), p.pressure)).collect();
+            pen.stamps.clear();
+            dabs
+        };
+        let mut dabs = walk(&mut pen);
+        for (m, pen) in &mut copies {
+            dabs.extend(walk(pen).iter().filter_map(|d| copied(d, m)));
         }
         laid = laid.saturating_add(dabs.len());
         lay(&dabs);

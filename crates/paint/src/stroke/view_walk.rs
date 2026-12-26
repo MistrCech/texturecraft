@@ -8,7 +8,7 @@
 
 use texturecraft_geom::glam::{Vec2, Vec3};
 
-use super::{PickCtx, Stamp, Stroke, SurfaceHit, pick};
+use super::{PickCtx, Stamp, Stroke, SurfaceHit, pick_moved};
 
 /// Least cosine between the surface's normal and the view's ray a step is measured with: a steeper surface counts as
 /// this steep, as its plane says little about where the pen goes next.
@@ -68,7 +68,7 @@ impl Stroke {
         }
         let Some(ViewWalk { mut at, mut left, stamp: Some(mut from), mut steps }) = self.view else {
             // the stroke starts where the pen first meets the model
-            let stamp = pick(ctx, screen);
+            let stamp = pick_moved(ctx, screen, self.moved.as_ref());
             let left = stamp.map_or(0.0, |hit| self.stamp_on_view(ctx, hit, pressure, stamps));
             self.view = Some(ViewWalk { at: screen, left, stamp, steps: 0 });
             return;
@@ -85,7 +85,7 @@ impl Stroke {
                 break;
             }
             at += along * step_px;
-            left = match pick(ctx, at) {
+            left = match pick_moved(ctx, at, self.moved.as_ref()) {
                 Some(hit) => {
                     let direction = along_surface(ctx, across_view(ctx, along, hit.pos), &hit);
                     self.last_direction = direction.try_normalize().or(self.last_direction);
@@ -117,6 +117,7 @@ impl Stroke {
 
 #[cfg(test)]
 mod tests {
+    use texturecraft_geom::glam::Mat4;
     use texturecraft_geom::{Bvh, Mesh, OrbitCamera, primitives};
 
     use super::*;
@@ -208,6 +209,24 @@ mod tests {
         assert_eq!(stamps.len(), expected.len());
         assert!(stamps.iter().zip(&expected).all(|(s, e)| s.center.distance(*e) < 1e-3));
         assert!(drag(&split, &camera, true, [495.0, 505.0]).is_empty(), "a stroke in the gap lays nothing");
+    }
+
+    #[test]
+    fn a_moved_pen_meets_the_surface_that_lies_there() {
+        // the left half at z 0, the right at −1
+        let mesh = walls(&[([-1.0, 0.0], [0.0, 0.0]), ([0.0, -1.0], [1.0, -1.0])]);
+        let (bvh, camera) = (Bvh::new(&mesh), camera(true));
+        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(1000.0) };
+        let mirror = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let pen = || Stroke::new(&BrushSettings { spacing: SPACING, ..BrushSettings::default() }, &mesh).stepped_on_view();
+        let walk = |mut pen: Stroke| [350.0, 450.0].into_iter().flat_map(|x| pen.add(&ctx, Vec2::new(x, 500.0), 1.0)).collect::<Vec<Stamp>>();
+        let (own, moved) = (walk(pen()), walk(pen().moved_by(mirror).unwrap()));
+        assert_eq!(own.len(), moved.len());
+        for (a, b) in own.iter().zip(&moved) {
+            assert!(a.center.z.abs() < 1e-4 && (b.center.z + 1.0).abs() < 1e-4, "{} and {}", a.center, b.center);
+            assert!((a.center.x - b.center.x).abs() < 1e-3, "given in the unmoved pen's frame");
+        }
+        assert!(pen().moved_by(Mat4::ZERO).is_none(), "no way back");
     }
 
     #[test]
