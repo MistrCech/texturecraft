@@ -4586,13 +4586,19 @@ fn over(c: &ChanPlan, mode: BlendMode, v: [f32; 3], cov: f32, p: [f32; 3], a: f3
     over_comps(c.comps, c.rules, c.unit, mode, v, cov, p, a)
 }
 
-/// [`over`] for a channel of `comps` components under `rules` (`unit`: the channel stores 0..1).
+/// [`over`] for a channel of `comps` components under `rules` (`unit`: the channel stores 0..1). Under the measured
+/// rules `mode` acts only as far as something is below, as between layers ([`texturecraft_core::rules::mix_over`]):
+/// over partial coverage the rest of `p` shows its own value (measured on one project, whose soft strokes under a
+/// multiplied fill had hard edges).
 #[allow(clippy::too_many_arguments)]
 fn over_comps(comps: usize, rules: BlendRules, unit: bool, mode: BlendMode, v: [f32; 3], cov: f32, p: [f32; 3], a: f32) -> ([f32; 3], f32) {
     if a <= 0.0 {
         return (v, cov);
     }
-    let b = if cov > 0.0 { if comps == 3 { rules.blended3(mode, v, p, unit) } else { [rules.blended1(mode, v[0], p[0], unit); 3] } } else { p };
+    let mut b = if cov > 0.0 { if comps == 3 { rules.blended3(mode, v, p, unit) } else { [rules.blended1(mode, v[0], p[0], unit); 3] } } else { p };
+    if rules.is_measured() && cov > 0.0 && cov < 1.0 && mode != BlendMode::Disable {
+        b = mix3(p, b, cov);
+    }
     let nc = a + cov * (1.0 - a);
     (mix3(v, b, a / nc.max(1e-5)), nc)
 }
@@ -10189,6 +10195,24 @@ soft {soft:?}"
         let eid = f.project.alloc_id();
         f.project.layer_mut(id).unwrap().content_effects.push(Effect::new(eid, kind));
         eid
+    }
+
+    #[test]
+    fn an_effects_mode_acts_as_far_as_something_is_below() {
+        let over = |rules, mode, cov, a| {
+            let (v, cov) = over_comps(1, rules, true, mode, [0.6; 3], cov, [0.5; 3], a);
+            (v[0], cov)
+        };
+        let near = |(v, c): (f32, f32), (w, d): (f32, f32)| (v - w).abs() < 1e-5 && (c - d).abs() < 1e-5;
+        let (native, measured) = (BlendRules::Native, BlendRules::Measured);
+        // over soft paint the measured multiply shows the fill's own value where the paint leaves room
+        assert!(near(over(measured, BlendMode::Multiply, 0.4, 1.0), (0.6 * 0.5 + 0.4 * 0.3, 1.0)));
+        assert!(near(over(native, BlendMode::Multiply, 0.4, 1.0), (0.3, 1.0)));
+        for rules in [native, measured] {
+            assert!(near(over(rules, BlendMode::Multiply, 1.0, 1.0), (0.3, 1.0)), "full coverage: all of it");
+            assert!(near(over(rules, BlendMode::Multiply, 0.0, 1.0), (0.5, 1.0)), "nothing below: its own value");
+            assert!(near(over(rules, BlendMode::Normal, 0.4, 0.5), ((0.4 * 0.5 * 0.6 + 0.5 * 0.5) / 0.7, 0.7)));
+        }
     }
 
     #[test]

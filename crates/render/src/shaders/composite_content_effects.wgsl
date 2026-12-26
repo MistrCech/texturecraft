@@ -9,6 +9,10 @@ fn content_over(content: vec4<f32>, source: vec4<f32>, effect: Operation, channe
         let mode = u32(effect.balance.z);
         if measured_blend {
             blended = layer_blended_color(mode, content.rgb, source.rgb, channel);
+            // The mode acts only as far as something is below (compose/src/eval.rs `over_comps`)
+            if mode != 1u {
+                blended = mix(source.rgb, blended, min(content.a, 1.0));
+            }
         } else if group_color_slot(channel) {
             blended = blend_rgb(mode, content.rgb, source.rgb);
         } else {

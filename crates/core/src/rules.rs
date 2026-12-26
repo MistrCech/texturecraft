@@ -53,8 +53,8 @@ pub enum BlendRules {
     ///   the blended normal back ([`weaken_normal`]).
     /// - Mode only where something is below: a layer laid over partial coverage `a` gives
     ///   `t w (1 - a) + b a (1 - w) + f(b, t) w a` ([`mix_over`]), so over nothing it shows its own value whatever its
-    ///   mode. A folder that does not pass through composites its children on their own, from nothing, and lays the
-    ///   result over the stack below with its own mode.
+    ///   mode, and so does an effect over the content below it in its layer. A folder that does not pass through
+    ///   composites its children on their own, from nothing, and lays the result over the stack below with its own mode.
     /// - A graph fill read smaller than it was cooked, and an image tiled over the UVs, takes a sharper mip level
     ///   ([`MEASURED_GRAPH_FOOTPRINT`]).
     Measured,

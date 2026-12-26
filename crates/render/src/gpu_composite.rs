@@ -3778,6 +3778,70 @@ mod procedural_tests {
     }
 
     #[test]
+    fn a_layers_effects_blend_where_something_is_below_as_on_the_cpu() {
+        use texturecraft_compose::{Composite, composite_tiles, tile_bytes};
+        use texturecraft_core::{CompositeRules, HeightNormal};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, TILE, TILE));
+        let (pixels, baked, images, graphs) = (PixelStore::default(), BakedMaps::default(), ImageStore::default(), GraphStore::default());
+        let channels = [Channel::BaseColor, Channel::Roughness];
+        let fill = |value: f32| Fill { sources: channels.map(|c| (c, Source::Uniform([value; 3]))).into(), ..Fill::default() };
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
+        let flat = |value: f32| EffectKind::Fill { source: Source::Uniform([value; 3]), projection: Projection::default(), sampling: Sampling::SAVED_BEFORE };
+        // 0.6 at coverage 0.4, multiplied by 0.5 over a layer of 0.2
+        let measured = CompositeRules::measured(HeightNormal::Backward);
+        for (rules, opacity, shown) in [
+            (measured, 1.0, 0.6 * 0.5 + 0.4 * 0.3),
+            (measured, 0.5, 0.4 * 0.5 * 0.6 + 0.5 * (0.6 * 0.5 + 0.4 * 0.3) + 0.3 * 0.2),
+            // TextureCraft's own rules multiply all of it
+            (CompositeRules::default(), 1.0, 0.3),
+        ] {
+            let mut project = Project::new("Multiplied soft paint", "builtin:plane");
+            project.rules = rules;
+            project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+            let base = Layer::new(project.alloc_id(), "Base", LayerKind::Fill(fill(0.2)), &channels);
+            project.insert_layer(0, base, None, false).unwrap();
+            let mut layer = Layer::new(project.alloc_id(), "Soft", LayerKind::Paint, &channels);
+            let mut soft = Effect::new(project.alloc_id(), flat(0.6));
+            soft.opacity = 0.4;
+            let mut multiplied = Effect::new(project.alloc_id(), flat(0.5));
+            (multiplied.blend, multiplied.opacity) = (BlendMode::Multiply, opacity);
+            layer.content_effects = vec![soft, multiplied];
+            project.insert_layer(0, layer, None, false).unwrap();
+            let inputs = Inputs {
+                project: &project,
+                ts: 0,
+                mesh: &mesh,
+                gbuf: &gbuf,
+                pixels: &pixels,
+                baked: &baked,
+                block_scales: project.texture_sets[0].block_scales(),
+                preview: None,
+                images: &images,
+                graphs: &graphs,
+                bounds: mesh.bounds(),
+            };
+            let mut cpu = Composite::new(&channels, TILE);
+            composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
+            for channel in channels {
+                let value = cpu.value(channel, 9, 9)[0];
+                assert!((value - shown).abs() < 2e-3, "{channel:?} at opacity {opacity}: {value}, not {shown}");
+            }
+            let mut program = CompositeProgram::try_compile_inputs(&inputs, None).unwrap();
+            program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+            gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+            for (kind, display) in [DisplayKind::BaseColor, DisplayKind::Orm].into_iter().enumerate() {
+                let expected = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, display, 0, 0);
+                let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][kind]).unwrap();
+                let worst = expected.iter().zip(&actual).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(worst.is_some_and(|d| d <= 1), "{display:?} at opacity {opacity}: {worst:?}");
+            }
+        }
+    }
+
+    #[test]
     fn imported_graph_sources_and_stack_effects_keep_gpu_compositing() {
         use texturecraft_compose::{Composite, composite_tiles, eval::prepare_texture_set_graphs, tile_bytes};
         use texturecraft_core::{CompositeRules, GraphInput, HeightNormal, ImagePlacement, PlacedProjection, Volume};
