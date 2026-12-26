@@ -450,7 +450,7 @@ fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface, raw: bool, cont
         // With P1 disabled, flagged fills use the original UV
         if source.ext.y != 0u {
             if PROJECTION_FILLS {
-                return projection_fill_value(source, uv, surface);
+                return projection_fill_value(source, uv, surface, content && measured_blend);
             }
         } else if !enable_authored_images || source.procedural.w != DECAL_PROJECTION {
             // P8: the mesh's own UV on a UV tile atlas, so projections repeat per tile

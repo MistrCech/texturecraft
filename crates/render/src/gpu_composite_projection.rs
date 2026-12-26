@@ -67,7 +67,7 @@ pub(super) const WGSL: &str = concat!(include_str!("shaders/composite_projection
 pub(super) const WGSL_STUB: &str = concat!(
     include_str!("shaders/composite_projection_shared.wgsl"),
     "const PROJECTION_FILLS: bool = false;\n",
-    "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return vec4(0.0); }\n"
+    "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface, with_alpha: bool) -> vec4<f32> { return vec4(0.0); }\n"
 );
 
 /// `procedural[3]` of a tri-planar projection

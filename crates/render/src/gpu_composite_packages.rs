@@ -260,9 +260,9 @@ pub(super) fn shader_sources(flags: ShaderFlags) -> [&'static str; 9] {
         if !flags.projection {
             ""
         } else if flags.projection_uv_images {
-            "const PROJECTION_FILLS: bool = true;\nfn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return p1_uv_image_fill(layer, uv); }"
+            "const PROJECTION_FILLS: bool = true;\nfn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface, with_alpha: bool) -> vec4<f32> { return p1_uv_image_fill(layer, uv, with_alpha); }"
         } else {
-            "const PROJECTION_FILLS: bool = true;\nfn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return p1_projected_fill(layer, uv, surface); }"
+            "const PROJECTION_FILLS: bool = true;\nfn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface, with_alpha: bool) -> vec4<f32> { return p1_projected_fill(layer, uv, surface, with_alpha); }"
         },
         pick(flags.point, point::WGSL, point::WGSL_STUB),
         pick(flags.stack, stack::WGSL, stack::WGSL_STUB),
