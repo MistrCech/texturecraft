@@ -6,7 +6,7 @@
 //! | `projection` 0, identity UV transform | UV, identity | exact |
 //! | `projection` 0 with tiling, offset or rotation | UV with that placement about the texture's centre, v up ([`uv_placement`]) | exact |
 //! | `projection` 0 with `uvSamplingWrap` 0, 1, 2 | the same placement as a [`PlacedMode::Uv`] repeating along none, u or v | as above; 1 and 2 approximated (which is u and which v is not verified) |
-//! | `projection` 2 (tri-planar) | [`PlacedMode::TriPlanar`]: the volume ([`volume`]), `sideHardness` as the blend hardness, UV tiling and rotation as the image placement | exact (measured, see below); approximated with a UV offset (left out: its direction is not measured on tri-planar), tiling uneven and rotation together (their order is unmeasured), a size mode other than tiling, or a clipped volume |
+//! | `projection` 2 (tri-planar) | [`PlacedMode::TriPlanar`]: the volume ([`volume`]), `sideHardness` as the blend hardness, UV tiling, rotation and offset as the image placement | exact (measured, see below); approximated with a UV offset along v (its direction is planar's, not measured on tri-planar), tiling uneven and rotation together (their order is unmeasured), a size mode other than tiling, or a clipped volume |
 //! | `projection` 1 (planar) | [`PlacedMode::Planar`] with the depth (`depthCulling*`) and facing (`backfaceCulling*`, angle × 180°) falloffs | exact without falloffs or clipping (the volume and image placement measured as tri-planar's); approximated with them (the falloff curves are not measured) |
 //! | `projection` 3, 4 (spherical, cylindrical) | [`PlacedMode::Spherical`], [`PlacedMode::Cylindrical`] (`cylinderCullingAngle` × 360°, `cylinderHideCaps`) | approximated: the modes are not measured |
 //! | `projection` 7 (warp) + `dddGrid` | [`PlacedMode::Warp`]: the volume as above, `gridSize` (columns, rows), the vertices row by row with `position3D` as grid positions, `positionUV` (v up) as the image coordinate (u, 1 − v), the four tangents as handles; `depth` the projection depth, `depthCulling*` its falloff | approximated: TextureCraft's own Bézier warp, not measured |
@@ -152,14 +152,16 @@ fn in_mesh_frame(volume: &mut Volume, mesh: &Mesh) {
     volume.size = volume.size.map(|size| size * (SCENE_UNIT / extent));
 }
 
-/// The image placement of a volume-mode fill: tiling as is, rotation the other way, offset with v up.
-fn image(uv: Option<UvTransform>, offset: bool) -> ImagePlacement {
+/// The image placement of a volume-mode fill: tiling as is, rotation the other way, offset with v up. The offset comes
+/// before the turn and the tiling (measured on three tri-planar fills offset along u, two of them turned about 90°: their
+/// fine patterns correlate 0.6 to 0.9 with the original so, under 0.4 along v, the other way, or counted in tiles).
+fn image(uv: Option<UvTransform>) -> ImagePlacement {
     let Some(t) = uv else { return ImagePlacement::default() };
     let finite = |v: f32, d: f32| if v.is_finite() { v } else { d };
     ImagePlacement {
         tiling: t.scale.map(|v| finite(v, 1.0)),
         rotation: -finite(t.rotation, 0.0).to_degrees(),
-        offset: if offset { [finite(t.translation[0], 0.0), -finite(t.translation[1], 0.0)] } else { [0.0; 2] },
+        offset: [finite(t.translation[0], 0.0), -finite(t.translation[1], 0.0)],
     }
 }
 
@@ -201,12 +203,12 @@ pub fn map(fill: &FillEffect, mesh: Option<&Mesh>) -> MappedProjection {
     let uv = fill.uv_transform.filter(|t| !t.is_identity());
     let p = &fill.placement;
     let approx = |what: &str| Status::approximated(what.to_string());
-    let placed = |mode: PlacedMode, offset: bool| {
+    let placed = |mode: PlacedMode| {
         let mut volume = volume(p);
         if let Some(mesh) = mesh {
             in_mesh_frame(&mut volume, mesh);
         }
-        Projection::Placed(Box::new(PlacedProjection { mode, volume, image: image(uv, offset), repeat: repeat(p.uv_wrap) }))
+        Projection::Placed(Box::new(PlacedProjection { mode, volume, image: image(uv), repeat: repeat(p.uv_wrap) }))
     };
     let wrap = p.uv_wrap.unwrap_or(WRAP_BOTH);
     let one_axis =
@@ -235,8 +237,8 @@ pub fn map(fill: &FillEffect, mesh: Option<&Mesh>) -> MappedProjection {
             let hardness = p.side_hardness.filter(|h| h.is_finite()).unwrap_or(DEFAULT_HARDNESS).clamp(0.0, 1.0);
             let mut status = Status::Exact;
             if let Some(t) = uv {
-                if t.translation != [0.0, 0.0] {
-                    status.and(&approx("UV offset of a tri-planar fill left out (its direction is not measured on tri-planar)"));
+                if t.translation[1] != 0.0 {
+                    status.and(&approx("tri-planar UV offset along v (its direction is not measured on tri-planar)"));
                 }
                 if t.rotation != 0.0 && t.scale[0] != t.scale[1] {
                     status.and(&approx("tri-planar UV rotation with uneven tiling (their order is not measured)"));
@@ -248,7 +250,7 @@ pub fn map(fill: &FillEffect, mesh: Option<&Mesh>) -> MappedProjection {
             if p.volume_wrap == Some(0) {
                 status.and(&approx("tri-planar volume clipped at its edge (not measured)"));
             }
-            (placed(PlacedMode::TriPlanar { hardness }, false), status, true)
+            (placed(PlacedMode::TriPlanar { hardness }), status, true)
         }
         PROJECTION_PLANAR => {
             let (depth, facing) = (falloff(p.depth_culling, p.depth_culling_hardness), facing(p));
@@ -256,18 +258,18 @@ pub fn map(fill: &FillEffect, mesh: Option<&Mesh>) -> MappedProjection {
             if depth.on || facing.on || p.volume_wrap == Some(0) {
                 status.and(&approx("planar projection's depth or facing falloff or clipping (their curves are not measured)"));
             }
-            (placed(PlacedMode::Planar { depth, facing }, true), status, true)
+            (placed(PlacedMode::Planar { depth, facing }), status, true)
         }
-        PROJECTION_SPHERICAL => (placed(PlacedMode::Spherical, true), approx("spherical projection (the mode is not measured)"), true),
+        PROJECTION_SPHERICAL => (placed(PlacedMode::Spherical), approx("spherical projection (the mode is not measured)"), true),
         PROJECTION_CYLINDRICAL => {
             let coverage = p.cylinder_culling_angle.filter(|a| a.is_finite()).unwrap_or(1.0) * WHOLE_TURN_DEGREES;
             let mode = PlacedMode::Cylindrical { facing: facing(p), coverage, hide_caps: p.cylinder_hide_caps.unwrap_or(false) };
-            (placed(mode, true), approx("cylindrical projection (the mode is not measured)"), true)
+            (placed(mode), approx("cylindrical projection (the mode is not measured)"), true)
         }
         PROJECTION_WARP => match p.grid.as_ref().map_or(Ok(DEFAULT_GRID), warp_grid) {
             Ok(grid) => {
                 let mode = PlacedMode::Warp { depth: falloff(p.depth_culling, p.depth_culling_hardness), grid };
-                (placed(mode, true), approx("warp grid laid on by TextureCraft's own Bézier warp (not measured)"), true)
+                (placed(mode), approx("warp grid laid on by TextureCraft's own Bézier warp (not measured)"), true)
             }
             Err(why) => (identity, Status::approximated(format!("warp projection with {why}; imported as texture space")), false),
         },
@@ -467,10 +469,12 @@ mod tests {
         let l = (pos - Vec3::new(2.0, 0.7, -1.0) - Vec3::new(0.4, 0.0, -0.2) * 0.5 * 1.6) / (Vec3::new(0.5, 1.0, 2.0) * 1.6);
         let uv = tri_at(&unrotated, bounds, pos, Vec3::Z);
         assert!((uv - Vec2::new(0.5 + l.x, 0.5 - l.y)).length() < 1e-5, "{uv:?} vs {l:?}");
-        // the offset is left out and reported
-        let moved = map(&fill(2, Some(UvTransform { scale: [1.0, 1.0], translation: [0.1, 0.2], rotation: 0.0 })));
-        assert!(!moved.status.is_exact());
-        assert_eq!(placed_of(&moved).image.offset, [0.0, 0.0]);
+        // the offset moves the image as a planar fill's; along v that is reported
+        let moved = |translation: [f32; 2]| map(&fill(2, Some(UvTransform { scale: [7.38, 7.38], translation, rotation: 1.46 })));
+        assert!(moved([-0.41, 0.0]).status.is_exact());
+        assert_eq!(placed_of(&moved([-0.41, 0.0])).image.offset, [-0.41, 0.0]);
+        assert!(!moved([0.1, 0.2]).status.is_exact());
+        assert_eq!(placed_of(&moved([0.1, 0.2])).image.offset, [0.1, -0.2]);
         assert!(placed_of(&map(&fill(2, None))).mode == PlacedMode::TriPlanar { hardness: DEFAULT_HARDNESS });
     }
 
