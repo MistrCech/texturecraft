@@ -15,8 +15,9 @@ use texturecraft_geom::glam::{Vec2, Vec3};
 use super::{PickCtx, Stamp, Stroke, SurfaceHit, pick_moved};
 
 /// Least cosine between the surface's normal and the view's ray a step is measured with: a steeper surface counts as
-/// this steep, as its plane says little about where the pen goes next.
-const MIN_FACING: f32 = 0.3;
+/// this steep, as its plane says little about where the pen goes next (measured on seven projects: with 0.3 the strokes
+/// down a steep horn ran short of the reference's shape, with 0.1 they fill it).
+const MIN_FACING: f32 = 0.1;
 /// Shortest step on the view, in pixels: bounds the stamps between two samples.
 const MIN_STEP_PX: f32 = 0.05;
 /// Most steps one stroke walks, laid or off the model (a guard against samples far off the view); it lays nothing after.
@@ -188,8 +189,8 @@ mod tests {
 
     #[test]
     fn a_surface_turned_from_the_view_takes_its_stamps_a_step_apart_along_it() {
-        // 0, 45 and 63 degrees
-        for depth in [0.0, 1.0, 2.0] {
+        // 0, 45, 63 and 79 degrees
+        for depth in [0.0, 1.0, 2.0, 5.0] {
             let mesh = walls(&[([-1.0, depth], [1.0, -depth])]);
             for ortho in [true, false] {
                 let stamps = drag(&mesh, &camera(ortho), true, [400.0, 600.0]);
