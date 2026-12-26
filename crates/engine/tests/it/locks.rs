@@ -239,7 +239,9 @@ fn geometry_masks_by_uv_tile_through_layer_set() {
 fn imported_blend_modes_are_set_by_command() {
     let mut s = session();
     let fill = execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap()["layer"].as_u64().unwrap();
-    for (mode, stored) in [("Hue", "Hue"), ("HSV tint", "HsvTint"), ("hsvSaturation", "HsvSaturation"), ("HsvColor", "HsvColor"), ("HSV value", "HsvValue")] {
+    for (mode, stored) in
+        [("Hue", "Hue"), ("HSV tint", "HsvTint"), ("hsvSaturation", "HsvSaturation"), ("HsvColor", "HsvColor"), ("HSV value", "HsvValue"), ("behind", "Behind")]
+    {
         execute(&mut s, "layer.blend", &json!({"layer": fill, "channel": "baseColor", "mode": mode})).unwrap();
         let b = s.doc.project.layer(LayerId(fill)).unwrap().channels[&Channel::BaseColor];
         assert_eq!(serde_json::to_value(b.mode).unwrap(), json!(stored));

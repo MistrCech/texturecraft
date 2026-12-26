@@ -46,7 +46,7 @@ fn measured_scalar(mode: u32, a: f32, b: f32) -> f32 {
 
 fn layer_blended_scalar(mode: u32, a: f32, b: f32, unit: bool) -> f32 {
     let blended = measured_scalar(mode, a, b);
-    return select(blended, clamp(blended, 0.0, 1.0), unit && mode > 2u);
+    return select(blended, clamp(blended, 0.0, 1.0), unit && mode > 2u && mode != 31u);
 }
 
 fn layer_blended_color(mode: u32, a: vec3<f32>, b: vec3<f32>, channel: u32) -> vec3<f32> {

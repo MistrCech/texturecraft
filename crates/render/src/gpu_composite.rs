@@ -835,6 +835,7 @@ fn blend_code(mode: BlendMode) -> Option<u32> {
         NormalMapCombine => 27,
         NormalMapDetail => 28,
         NormalMapInverseDetail => 29,
+        Behind => 31,
         Hue | HsvTint | HsvSaturation | HsvColor | HsvValue => return None,
     })
 }
@@ -3715,6 +3716,63 @@ mod procedural_tests {
                     let actual = rgba[index * 4];
                     assert!(actual.abs_diff(expected) <= 3, "{shape:?}, mask={in_mask}, texel {index}: {actual} instead of {expected}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fill_behind_the_stack_composites_as_on_the_cpu() {
+        use texturecraft_compose::{Composite, composite_tiles, tile_bytes};
+        use texturecraft_core::{ChannelBlend, CompositeRules, HeightNormal};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, TILE, TILE));
+        let (pixels, baked, images, graphs) = (PixelStore::default(), BakedMaps::default(), ImageStore::default(), GraphStore::default());
+        let channels = [Channel::BaseColor, Channel::Roughness];
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
+        for (rules, opacity, shown) in [
+            (CompositeRules::measured(HeightNormal::Backward), 1.0, 0.54),
+            (CompositeRules::measured(HeightNormal::Backward), 0.25, 0.25 * 0.54 + 0.75 * 0.3),
+            // TextureCraft's own rules hold no coverage: the fill behind shows nowhere
+            (CompositeRules::default(), 1.0, 0.54),
+        ] {
+            let mut project = Project::new("Fill behind", "builtin:plane");
+            project.rules = rules;
+            project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+            for (value, blend) in [(0.54, ChannelBlend { mode: BlendMode::Overlay, opacity }), (0.3, ChannelBlend { mode: BlendMode::Behind, opacity: 1.0 })] {
+                let fill = Fill { sources: channels.map(|c| (c, Source::Uniform([value; 3]))).into(), ..Fill::default() };
+                let mut layer = Layer::new(project.alloc_id(), "Fill", LayerKind::Fill(fill), &channels);
+                layer.channels = channels.map(|c| (c, blend)).into();
+                project.insert_layer(0, layer, None, false).unwrap();
+            }
+            let inputs = Inputs {
+                project: &project,
+                ts: 0,
+                mesh: &mesh,
+                gbuf: &gbuf,
+                pixels: &pixels,
+                baked: &baked,
+                block_scales: project.texture_sets[0].block_scales(),
+                preview: None,
+                images: &images,
+                graphs: &graphs,
+                bounds: mesh.bounds(),
+            };
+            let mut cpu = Composite::new(&channels, TILE);
+            composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
+            for channel in channels {
+                let value = cpu.value(channel, 9, 9)[0];
+                assert!((value - shown).abs() < 2e-3, "{channel:?} at opacity {opacity}: {value}, not {shown}");
+            }
+            let mut program = CompositeProgram::try_compile_inputs(&inputs, None).unwrap();
+            program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+            gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+            for (kind, display) in [DisplayKind::BaseColor, DisplayKind::Orm].into_iter().enumerate() {
+                let expected = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, display, 0, 0);
+                let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][kind]).unwrap();
+                let worst = expected.iter().zip(&actual).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(worst.is_some_and(|d| d <= 1), "{display:?} at opacity {opacity}: {worst:?}");
             }
         }
     }

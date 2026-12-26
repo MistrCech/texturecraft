@@ -54,6 +54,9 @@ pub enum BlendMode {
     HsvColor,
     /// HSV form: twice the value of the layer; hue and saturation of what is below.
     HsvValue,
+    /// Keeps what is below. Under the measured rules, where a mode applies only over what covers, the layer so shows
+    /// behind the stack: at its own value where nothing covers.
+    Behind,
 }
 
 impl BlendMode {
@@ -101,7 +104,8 @@ impl BlendMode {
     ];
 
     /// Modes that imported projects use but the blend menu does not offer (yet).
-    pub const IMPORTED: [BlendMode; 5] = [BlendMode::Hue, BlendMode::HsvTint, BlendMode::HsvSaturation, BlendMode::HsvColor, BlendMode::HsvValue];
+    pub const IMPORTED: [BlendMode; 6] =
+        [BlendMode::Hue, BlendMode::HsvTint, BlendMode::HsvSaturation, BlendMode::HsvColor, BlendMode::HsvValue, BlendMode::Behind];
 
     /// The menu's modes, in menu order.
     pub fn all() -> impl Iterator<Item = BlendMode> {
@@ -152,6 +156,7 @@ impl BlendMode {
             BlendMode::HsvSaturation => "HSV saturation",
             BlendMode::HsvColor => "HSV color",
             BlendMode::HsvValue => "HSV value",
+            BlendMode::Behind => "Behind",
         }
     }
 
@@ -195,6 +200,7 @@ impl BlendMode {
             BlendMode::HsvSaturation => "HSat",
             BlendMode::HsvColor => "HCol",
             BlendMode::HsvValue => "HVal",
+            BlendMode::Behind => "Bhnd",
         }
     }
 
@@ -263,7 +269,7 @@ fn overlay(a: f32, b: f32) -> f32 {
 pub fn blend1(mode: BlendMode, a: f32, b: f32) -> f32 {
     match mode {
         BlendMode::Normal | BlendMode::Passthrough | BlendMode::Replace => b,
-        BlendMode::Disable => a,
+        BlendMode::Disable | BlendMode::Behind => a,
         BlendMode::Multiply => a * b,
         BlendMode::Divide => a / b.max(1e-6),
         BlendMode::InverseDivide => b / a.max(1e-6),
@@ -553,7 +559,7 @@ mod tests {
         );
         assert!(close3(blend3(BlendMode::HsvValue, a, [0.1, 0.1, 0.1]), [0.1, 0.2, 0.2]), "value 0.2 with the hue and saturation below");
         assert!(close3(blend3(BlendMode::HsvColor, [0.0; 3], b), [0.0; 3]), "black below stays black");
-        for m in BlendMode::IMPORTED {
+        for m in BlendMode::IMPORTED.into_iter().filter(|m| *m != BlendMode::Behind) {
             assert!(m.is_non_separable() && blend1(m, 0.3, 0.7) == 0.7);
             assert!(blend3(m, [f32::NAN, 2.0, -1.0], [f32::INFINITY, 0.5, f32::NAN]).iter().all(|v| v.is_finite() || m == BlendMode::Hue), "{m:?}");
         }
@@ -569,7 +575,7 @@ mod tests {
             assert_eq!(serde_json::from_value::<BlendMode>(json).unwrap(), m);
         }
         assert_eq!(serde_json::to_value(BlendMode::HsvTint).unwrap(), serde_json::json!("HsvTint"));
-        assert_eq!(BlendMode::every().count(), 37);
+        assert_eq!(BlendMode::every().count(), 38);
     }
 
     #[test]

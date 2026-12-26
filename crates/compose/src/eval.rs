@@ -9170,6 +9170,25 @@ mod tests {
         assert!(close(out.value(Channel::BaseColor, 5, 5), [0.0, 0.0, 0.0]));
     }
 
+    #[test]
+    fn a_fill_behind_the_stack_is_nothing_to_the_blends_and_shows_where_nothing_covers() {
+        let mut f = fixture();
+        f.project.rules = CompositeRules::measured(HeightNormal::Native);
+        let lowest = fill_layer(&mut f.project, [0.1, 0.4, 0.7], 0.54);
+        let behind = fill_layer(&mut f.project, [0.3; 3], 0.3);
+        for (id, mode) in [(lowest, BlendMode::Overlay), (behind, BlendMode::Behind)] {
+            f.project.layer_mut(id).unwrap().channels.values_mut().for_each(|b| b.mode = mode);
+        }
+        let out = run(&f, None);
+        assert!(close(out.value(Channel::Roughness, 5, 5), [0.54; 3]), "over nothing the overlay shows its own value");
+        assert!(close(out.value(Channel::BaseColor, 5, 5), [0.1, 0.4, 0.7]));
+        f.project.layer_mut(lowest).unwrap().channels.values_mut().for_each(|b| b.opacity = 0.25);
+        let out = run(&f, None);
+        assert!(close(out.value(Channel::Roughness, 5, 5), [0.36; 3]), "a quarter of the overlay over the fill behind");
+        f.project.layer_mut(lowest).unwrap().visible = false;
+        assert!(close(run(&f, None).value(Channel::Roughness, 5, 5), [0.3; 3]));
+    }
+
     /// Height To Normal reads its layer's Height after the Height's own neighbourhood stages,
     /// whatever order the set lists Normal and Height in.
     #[test]

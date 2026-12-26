@@ -106,7 +106,9 @@ impl BlendRules {
     }
 
     fn clamps(self, mode: BlendMode, unit: bool) -> bool {
-        self == BlendRules::Measured && unit && !matches!(mode, BlendMode::Normal | BlendMode::Passthrough | BlendMode::Replace | BlendMode::Disable)
+        self == BlendRules::Measured
+            && unit
+            && !matches!(mode, BlendMode::Normal | BlendMode::Passthrough | BlendMode::Replace | BlendMode::Disable | BlendMode::Behind)
     }
 
     pub fn is_measured(self) -> bool {
@@ -367,6 +369,20 @@ mod tests {
         let (v, a) = mix_over(BlendMode::Multiply, below, 0.5, [0.5; 3], 1.0, 1.0, [0.0; 3], true, 1);
         assert!(close(v[0], 0.5 * 0.5 + 0.6 * 0.5 * 0.5) && close(a, 1.0), "{v:?}");
         assert_eq!(mix_over(BlendMode::Disable, below, 0.5, [0.9; 3], 1.0, 1.0, empty, true, 1), (below, 0.5));
+    }
+
+    #[test]
+    fn a_layer_behind_shows_only_where_nothing_covers() {
+        let empty = [0.5; 3];
+        for comps in [1, 3] {
+            let behind = |below, a, w| mix_over(BlendMode::Behind, below, a, [0.3; 3], 1.0, w, empty, true, comps);
+            assert_eq!(behind([1.2; 3], 1.0, 1.0), ([1.2; 3], 1.0), "covered: the stack as it is");
+            assert_eq!(behind(empty, 0.0, 1.0), ([0.3; 3], 1.0), "nothing below: the layer's own value");
+            // straight 0.8 at half coverage shows 0.65 over 0.5; over 0.3 it is 0.55
+            let (v, a) = behind([0.65; 3], 0.5, 1.0);
+            assert!(close(v[0], 0.55) && close(a, 1.0), "{v:?}");
+        }
+        assert!(close(BlendRules::Native.blend1(BlendMode::Behind, 0.2, 0.9), 0.2), "TextureCraft's own rules hold no coverage: nothing shows");
     }
 
     #[test]

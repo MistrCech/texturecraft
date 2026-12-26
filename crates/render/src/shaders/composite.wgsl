@@ -842,7 +842,7 @@ override measured_blend: bool = false;
 
 fn blend_scalar(mode: u32, a: f32, b: f32) -> f32 {
     switch mode {
-        case 1u: { return a; }
+        case 1u, 31u: { return a; }
         case 3u: { return a * b; }
         case 4u: { return a / max(b, 1e-6); }
         case 5u: { return b / max(a, 1e-6); }

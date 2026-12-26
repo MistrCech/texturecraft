@@ -891,7 +891,9 @@ fn build_set(
     if let Some(stack) = &stack {
         insert_stack(project, ts, stack, report);
     }
-    // channel defaults under every layer, unless a full uniform fill covers each channel
+    // channel defaults behind every layer, unless a full uniform fill covers each channel: they show where nothing covers
+    // but count as nothing for the layers' blends, whose lowest ones show their own value there (measured: the lowest
+    // layer's overlay)
     let defaults_id = (!provides_base(project, ts, &declared)).then(|| {
         let id = project.alloc_id();
         let mut fill = Fill::default();
@@ -899,17 +901,24 @@ fn build_set(
             fill.sources.insert(c, Source::Uniform(uncovered_default(c, shader_model)));
         }
         let channels: Vec<Channel> = declared.all().collect();
-        let layer = Layer::new(id, DEFAULTS_LAYER_NAME, LayerKind::Fill(fill), &channels);
+        let mut layer = Layer::new(id, DEFAULTS_LAYER_NAME, LayerKind::Fill(fill), &channels);
+        for blend in layer.channels.values_mut() {
+            blend.mode = BlendMode::Behind;
+        }
         project.layers.insert(id, layer);
         if let Ok(set) = project.texture_set_mut(ts) {
-            set.stack.insert(0, id);
+            set.stack.push(id);
         }
         report.layer_mut(id).role = LayerRole::ChannelDefaults;
         report.layer_mut(id).fidelity = Fidelity::Approximated;
         id
     });
     if defaults_id.is_some() {
-        report.add(item(DEFAULTS_LAYER_NAME), Fidelity::Approximated, "uncovered texels show the original's channel defaults (uniform fill layer)");
+        report.add(
+            item(DEFAULTS_LAYER_NAME),
+            Fidelity::Approximated,
+            "uncovered texels show the original's channel defaults (uniform fill layer behind the stack)",
+        );
     }
     // the texts of the graphs the stack runs
     if let (Some(lib), Some(s)) = (ctx.graphs, &stack) {
