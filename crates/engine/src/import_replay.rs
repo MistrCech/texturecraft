@@ -56,13 +56,13 @@
 //! Everything runs on rayon; no files, threads or clocks, so it works in the web build.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 use texturecraft_compose::{MaskGray, PixelStore};
 use texturecraft_core::{Channel, ChannelKind, TextureSet, TileGrid, udim_at};
 use texturecraft_geom::glam::{Mat3, Mat4, Vec2, Vec3};
-use texturecraft_geom::{Bvh, Hit, Mesh, NO_TRI, OrbitCamera, SubMesh, UvGBuffer};
+use texturecraft_geom::{Bvh, Hit, Mesh, NO_TRI, OrbitCamera, SubMesh, UvGBuffer, triangle_texels};
 use texturecraft_import::replay::{
     PaintMode, ReplayBrush, ReplayJob, ReplayPath, ReplayRibbon, ReplayScene, ReplaySource, ReplayStencil, ReplayStep, ReplayStroke, ReplayTarget,
     ReplayTexels, ReplayTip, ReplayedPixels, RibbonTiling as ReplayTiling, SizeSpace, StencilImage, StrokeReplayer, StrokeSpace, TipAlignment,
@@ -241,6 +241,8 @@ struct SetMesh {
     atlas: Option<(TileGrid, TextureSet)>,
     /// A texel's side on the mesh, on average over the set.
     world_per_texel: f32,
+    /// A texel's side on the mesh at each texel, once asked for ([`SetMesh::world_per_texel_at`]).
+    densities: OnceLock<Vec<f32>>,
     center: Vec3,
     radius: f32,
 }
@@ -290,6 +292,7 @@ impl SetMesh {
             height,
             atlas: scene.tiles.and_then(|set| Some((set.tile_grid()?, set.clone()))),
             world_per_texel: world_per_texel.max(1e-9),
+            densities: OnceLock::new(),
             center: (lo + hi) * 0.5,
             radius,
             mesh,
@@ -344,6 +347,34 @@ impl SetMesh {
             None => hit.uv,
         };
         Some(per_texel * self.texels_per_uv_at(place)).filter(|r| r.is_finite())
+    }
+
+    /// A texel's side on the mesh at texel `i`, `None` off the islands: of several surfaces sharing the texel, the
+    /// mesh's first one's (measured on one project: where six overlap at densities up to 2.7 times apart, an eraser
+    /// reaches as far as the first one's has it; and a copy of its head two hundred times smaller on the head's UVs,
+    /// after it in the mesh, sizes nothing).
+    fn world_per_texel_at(&self, i: usize) -> Option<f32> {
+        let densities = self.densities.get_or_init(|| {
+            let mut out = vec![0.0f32; self.gbuf.tri.len()];
+            for t in self.mesh.triangles_of(self.material) {
+                let Some([a, b, c]) = self.mesh.tri(t) else { continue };
+                let corner = |i: usize| Some((*self.mesh.positions.get(i)?, *self.mesh.uvs.get(i)?));
+                let (Some((pa, ua)), Some((pb, ub)), Some((pc, uc))) = (corner(a), corner(b), corner(c)) else { continue };
+                let (world, uv) = ((pb - pa).cross(pc - pa).length(), (ub - ua).perp_dot(uc - ua).abs());
+                let side = (world / (uv * self.width as f32 * self.height as f32)).sqrt();
+                if side.is_finite() {
+                    triangle_texels(&self.mesh, t, self.width, self.height, |x, y| {
+                        if let Some(o) = out.get_mut(self.index(x, y))
+                            && *o == 0.0
+                        {
+                            *o = side;
+                        }
+                    });
+                }
+            }
+            out
+        });
+        densities.get(i).copied().filter(|side| *side > 0.0)
     }
 
     /// A brush's radius in the mesh's units: a size on the texture through the set's average density (a 3D-view stroke
@@ -1397,11 +1428,22 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
         SizeSpace::Texture | SizeSpace::Viewport => brush.radius * per_uv,
         SizeSpace::Object => brush.radius / set.world_per_texel,
     };
-    let on_surface = |at: Vec2| {
+    let texel = |at: Vec2| {
         let p = laid(at, 0.0).0;
         let (x, y) = (p.x.floor(), p.y.floor());
-        x >= 0.0 && y >= 0.0 && x < width && y < height && set.gbuf.tri.get(set.index(x as u32, y as u32)).is_some_and(|t| *t != NO_TRI)
+        (x >= 0.0 && y >= 0.0 && x < width && y < height).then(|| set.index(x as u32, y as u32))
     };
+    let on_surface = |at: Vec2| texel(at).and_then(|i| set.gbuf.tri.get(i)).is_some_and(|t| *t != NO_TRI);
+    // a size in the mesh's units: each dab at the density of the surface under it, off the islands at the last one's
+    // (measured on one project's 700 strokes over islands from a fourth to nearly twice the set's average density: at
+    // the average a fifth of the texture the reference paints stayed bare, at the density under each stroke's start a
+    // fifteenth, under each dab half a hundredth)
+    let object_radius = |at: Vec2| {
+        let tile = if set.atlas.is_some() { set.texels_per_uv_at(at / per_uv) / per_uv } else { 1.0 };
+        Some(brush.radius / (set.world_per_texel_at(texel(at)?)? * tile))
+    };
+    let by_place = brush.size_space == SizeSpace::Object;
+    let mut radius = if by_place { points.iter().find_map(|(at, _)| object_radius(*at)).unwrap_or(radius) } else { radius };
     // a dab whose centre is off the islands is laid when it reaches one (measured on one project: the discs beside its
     // irises take their dark tops from a line drawn just above them, between the islands)
     let reaches = |at: Vec2, r: f32| {
@@ -1424,6 +1466,9 @@ fn uv_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke)
     let mut spots = 0u32;
     let mut lay = |at: Vec2, heading: Vec2, pressure: f32, dabs: &mut Vec<UvStamp>| -> f32 {
         let d = random.draw(jittered);
+        if by_place {
+            radius = object_radius(at).unwrap_or(radius);
+        }
         let r = radius * pressure_scale(brush.size_pressure.unwrap_or(1.0), pressure) * (1.0 - brush.size_jitter * (1.0 - d.size));
         let flow = brush.flow * pressure_scale(brush.flow_pressure.unwrap_or(1.0), pressure) * (1.0 - brush.flow_jitter * (1.0 - d.flow));
         // moved by shares of the diameter: along both axes in a drawn direction, or across the stroke (rows down)

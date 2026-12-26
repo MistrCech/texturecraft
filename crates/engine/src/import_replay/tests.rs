@@ -246,6 +246,49 @@ fn a_3d_view_strokes_size_on_the_texture_is_taken_at_the_density_where_it_starts
     assert_eq!(mask_at(&out[0], c, c - 8).1, 0.0);
 }
 
+#[test]
+fn a_2d_view_strokes_size_in_the_meshs_units_is_taken_at_the_density_under_each_dab() {
+    // the wall on the texture's left half (32 texels a unit), one twice its size on the right half (16 texels a unit)
+    let mut mesh = wall();
+    mesh.map_material_uvs(0, |uv| uv * 0.5);
+    let mut large = wall();
+    for p in &mut large.positions {
+        *p = *p * 2.0 + Vec3::new(100.0, 0.0, 0.0);
+    }
+    large.map_material_uvs(0, |uv| uv * 0.5 + Vec2::new(0.5, 0.0));
+    mesh.append(&large);
+    mesh.submeshes.iter_mut().for_each(|s| s.material = 0);
+    mesh.materials.truncate(1);
+    // one line across both: 0.2 units are 6.4 texels on the first and 3.2 on the second (4 at the set's average)
+    let mut job = mask_job(vec![stroke(StrokeSpace::Uv, &[[0.1, 0.25], [0.9, 0.25]])]);
+    job.steps[0].brush.radius = 0.2;
+    let out = replay(&mesh, &[job]);
+    let y = RES / 4;
+    assert!(mask_at(&out[0], 32, y - 5).1 > 0.9);
+    assert_eq!(mask_at(&out[0], 32, y - 8).1, 0.0);
+    assert!(mask_at(&out[0], 96, y - 2).1 > 0.9);
+    assert_eq!(mask_at(&out[0], 96, y - 5).1, 0.0);
+}
+
+#[test]
+fn a_2d_view_dab_on_shared_uvs_is_sized_by_the_meshs_first_surface_there() {
+    // the wall, then copies of it a hundred times smaller and twice as large on the same UVs
+    let mut mesh = wall();
+    for size in [0.01, 2.0] {
+        let mut copy = wall();
+        for p in &mut copy.positions {
+            *p *= size;
+        }
+        mesh.append(&copy);
+    }
+    mesh.submeshes.iter_mut().for_each(|s| s.material = 0);
+    mesh.materials.truncate(1);
+    let out = replay(&mesh, &[mask_job(vec![stroke(StrokeSpace::Uv, &[[0.25, 0.5], [0.75, 0.5]])])]);
+    let c = RES / 2;
+    assert!(mask_at(&out[0], c, c - 5).1 > 0.9, "a radius of 0.1 on the 2 wide wall is 6.4 texels");
+    assert_eq!(mask_at(&out[0], c, c - 8).1, 0.0);
+}
+
 /// Two walls side by side on UV tiles 1001 and 1002, their UVs in `set`'s atlas as the session's tiled mesh has them.
 fn udim_wall(set: &TextureSet) -> Mesh {
     let mut m = primitives::udim_plane();
