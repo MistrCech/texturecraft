@@ -37,7 +37,7 @@ use super::{Anchors, Ids, SetInput, effect, projection};
 use crate::blend::{Holder, ResolvedBlend};
 use crate::channels::bit_of;
 use crate::graph_uses::{self, GraphUse};
-use crate::polygon_fill::{self, FillJob};
+use crate::polygon_fill::{self, FillJob, FillRun};
 use crate::replay::brush::StepTarget;
 use crate::replay::{PaintMode, REPLAYED, ReplayJob, ReplayStep, ReplayTarget};
 use crate::resources::{MeshMapAlias, mesh_map_alias};
@@ -75,6 +75,18 @@ pub struct ContentMapper<'a, 'i> {
     in_brush_work: bool,
     /// The layer's path, for the replay jobs' labels.
     path: String,
+}
+
+/// What a polygon fill in layer content is taken to write.
+const FILL_WRITES: &str = "polygon fill in layer content: base colour from its picks' colour";
+
+/// A group of nothing but brush work, ready to replay ([`ContentMapper::group_steps`]).
+#[derive(Default)]
+struct GroupWork {
+    steps: Vec<(ReplayStep, Status)>,
+    /// The polygon fills' picks laid before step `k`, consecutive fills together.
+    fills: Vec<(usize, Vec<FillRun>)>,
+    fill_status: Status,
 }
 
 /// The channels and sources of one fill, grouped the way TextureCraft lays them on.
@@ -167,26 +179,49 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
     /// order. False when there is no replayer, the group holds other effects, or one of them cannot be replayed (the
     /// caller then lays them as placeholders, each with its reason).
     fn replay_brush_work(&mut self, g: &EffectGroup, id: LayerId) -> bool {
-        let Some(steps) = self.group_steps(g) else { return false };
-        self.add_job(ReplayTarget::Content(id), "brush work", steps);
+        let Some(work) = self.group_steps(g) else { return false };
+        self.add_group_job(id, "brush work", work);
         true
     }
 
-    /// The steps of a group of nothing but brush work: every switched-on paint effect with strokes, in order. None when
-    /// there is no replayer, the group holds no strokes or other effects, or one of them cannot be replayed.
-    fn group_steps(&self, g: &EffectGroup) -> Option<Vec<(ReplayStep, Status)>> {
+    /// The steps of a group of nothing but brush work: every switched-on paint effect with strokes and every polygon fill
+    /// painting base colour, in order. None when there is no replayer, the group holds no strokes or other effects, or
+    /// one of them cannot be replayed or resolved on the mesh.
+    fn group_steps(&self, g: &EffectGroup) -> Option<GroupWork> {
         if !self.input.replay {
             return None;
         }
-        let mut paints = Vec::new();
+        let mut work = GroupWork::default();
         for e in &g.effects {
             match e {
-                ProjectEffect::Paint(p) if p.header.enabled && p.stroke_count() > 0 => paints.push(p),
+                ProjectEffect::Paint(p) if p.header.enabled && p.stroke_count() > 0 => work.steps.push(self.step(p).ok()?),
                 ProjectEffect::Paint(_) => {}
+                // on a layer without base colour it changes nothing, whatever it picks
+                ProjectEffect::PolygonFill(p) if !p.header.enabled || !self.fills_colour(p) => {}
+                ProjectEffect::PolygonFill(p) => {
+                    let runs = polygon_fill::runs(self.input.geometry, p);
+                    if !runs.status.is_computable() {
+                        return None;
+                    }
+                    work.fill_status.and(&runs.status);
+                    let own = ResolvedBlend::of(&p.header.blending, self.input.channels.project_channel(Channel::BaseColor), Holder::Paint);
+                    if !matches!(own.mode(), BlendMode::Normal | BlendMode::Replace | BlendMode::Passthrough) || own.opacity < 1.0 {
+                        let why = format!("a polygon fill blending {:?} {} among strokes laid as normal", own.mode(), own.opacity);
+                        work.fill_status.and(&Status::approximated(why));
+                    }
+                    if runs.picks_nothing() {
+                        continue;
+                    }
+                    let at = work.steps.len();
+                    match work.fills.last_mut() {
+                        Some((before, picks)) if *before == at => picks.extend(runs.runs),
+                        _ => work.fills.push((at, runs.runs)),
+                    }
+                }
                 _ => return None,
             }
         }
-        (!paints.is_empty()).then(|| paints.iter().map(|p| self.step(p)).collect::<Result<Vec<_>, _>>().ok()).flatten()
+        (!work.steps.is_empty()).then_some(work)
     }
 
     /// A switched-on group of brush work above other effects: one paint effect holding all its strokes, as the original
@@ -198,9 +233,11 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
         if self.in_brush_work {
             return false;
         }
-        let Some(steps) = self.group_steps(g) else { return false };
+        let Some(work) = self.group_steps(g) else { return false };
+        let steps = &work.steps;
         let painted = steps.iter().filter(|(s, _)| s.mode != PaintMode::Erase);
         let channels = painted.flat_map(|(s, _)| s.values.iter().map(|v| v.0).chain(s.sources.iter().map(|v| v.0)));
+        let channels = channels.chain((!work.fills.is_empty()).then_some(Channel::BaseColor));
         let mut blends = channels.map(|c| ResolvedBlend::of(&g.header.blending, self.input.channels.project_channel(c), Holder::EffectGroup));
         let Some(blend) = blends.next() else { return false };
         if blends.any(|b| (b.mode(), b.opacity) != (blend.mode(), blend.opacity)) {
@@ -215,8 +252,28 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
         e.blend = if through { BlendMode::Normal } else { blend.mode() };
         e.opacity = blend.opacity;
         self.effects.push(e);
-        self.add_job(ReplayTarget::Content(id), "paint effect", steps);
+        self.add_group_job(id, "paint effect", work);
         true
+    }
+
+    /// Whether polygon fill `p` paints: base colour, where it and the layer write it.
+    fn fills_colour(&self, p: &PolygonFillEffect) -> bool {
+        self.writes(&p.header, Holder::Layer).contains(&Channel::BaseColor)
+    }
+
+    /// Adds the replay job painting a group's `work` into `id`, its polygon fills laid at their place among its strokes.
+    fn add_group_job(&mut self, id: LayerId, what: &str, work: GroupWork) {
+        self.add_job(ReplayTarget::Content(id), what, work.steps);
+        if work.fills.is_empty() {
+            return;
+        }
+        let mut status = work.fill_status;
+        status.and(&Status::approximated(FILL_WRITES));
+        self.note(Channel::BaseColor, &status);
+        let label = format!("{} / polygon fills of its {what}", self.path);
+        for (at, runs) in work.fills {
+            self.fills.push(FillJob { effect: id, channel: Some(Channel::BaseColor), runs, label: label.clone(), before_step: Some(at) });
+        }
     }
 
     /// `p` as a content step, with its own blending folded into the channels' opacity (approximated when it is not
@@ -558,13 +615,12 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
         }
     }
 
-    /// Approximated when the effect lists fewer channels than the layer writes so far (TextureCraft applies it to all).
     /// A polygon fill: a paint effect holding its picks' colour in base colour at full coverage on the picked
     /// triangles, blending with the fill's base colour blending (measured on one file format: it writes base colour
     /// only, at full strength on its picks; the other channels show what is below). A fill whose picks cover nothing
     /// writes nothing; picks that cannot be resolved leave a placeholder.
     fn polygon_fill(&mut self, p: &PolygonFillEffect, on: bool) {
-        let writes = self.writes(&p.header, Holder::Layer).contains(&Channel::BaseColor);
+        let writes = self.fills_colour(p);
         let runs = polygon_fill::runs(self.input.geometry, p);
         if !runs.status.is_computable() {
             self.placeholder("polygon fill", "the polygon fill's picks could not be resolved on the mesh", on);
@@ -585,7 +641,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
         if on {
             let mut status = runs.status.clone();
             status.and(&blend.status());
-            status.and(&Status::approximated("polygon fill in layer content: base colour from its picks' colour (measured on one file format)"));
+            status.and(&Status::approximated(FILL_WRITES));
             self.note(Channel::BaseColor, &status);
         }
         if !runs.picks_nothing() {
@@ -599,6 +655,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
         }
     }
 
+    /// Approximated when the effect lists fewer channels than the layer writes so far (TextureCraft applies it to all).
     fn subset_status(&self, channels: &[Channel]) -> Status {
         match self.written.keys().any(|c| !channels.contains(c)) {
             true => Status::approximated("an effect on some channels applies to every channel of the layer"),

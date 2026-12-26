@@ -1082,13 +1082,17 @@ fn add_correction(
 }
 
 /// Lays the stack's polygon fills at `size` (`mesh` with the set's texture coordinates): into their paint effects'
-/// pixels, or (a mask group's fills among its strokes) into the group's replay job at their place among its steps.
+/// pixels, or (a group's fills among its strokes) into the group's replay job at their place among its steps.
 fn lay_polygon_fills(stack: &mut ImportedStack, mesh: &Mesh, slot: usize, size: (u32, u32), pixels: &mut PixelStore) -> Result<(), ImportError> {
     for job in std::mem::take(&mut stack.fills) {
         let Some(image) = job.paint(mesh, slot, size.0, size.1) else { continue };
-        let group = job.before_step.and_then(|at| stack.jobs.iter_mut().find(|j| j.target == ReplayTarget::Mask(job.effect)).map(|j| (at, j)));
+        let target = match job.channel {
+            None => ReplayTarget::Mask(job.effect),
+            Some(_) => ReplayTarget::Content(job.effect),
+        };
+        let group = job.before_step.and_then(|at| stack.jobs.iter_mut().find(|j| j.target == target).map(|j| (at, j)));
         match (group, job.channel) {
-            (Some((at, group)), None) => group.laid.push((at, image)),
+            (Some((at, group)), c) => group.laid.push((at, c, image)),
             (_, None) => {
                 pixels.masks.insert(job.effect, image);
             }
@@ -1496,11 +1500,19 @@ mod tests {
         lay_polygon_fills(&mut stack, &mesh, 0, (16, 16), &mut pixels).unwrap();
         let laid = &stack.jobs[0].laid;
         assert_eq!(laid.len(), 1);
-        assert_eq!(laid[0].0, 1);
+        assert_eq!((laid[0].0, laid[0].1), (1, None));
         // picked: the fill's value at full coverage; elsewhere nothing
-        assert_eq!(laid[0].1.get(14, 14)[..2], [0, u16::MAX]);
-        assert_eq!(laid[0].1.get(1, 1)[..2], [0, 0]);
+        assert_eq!(laid[0].2.get(14, 14)[..2], [0, u16::MAX]);
+        assert_eq!(laid[0].2.get(1, 1)[..2], [0, 0]);
         assert!(!pixels.masks.contains_key(&group) && pixels.masks.contains_key(&own));
         assert!(stack.fills.is_empty());
+        // a layer's fill among its strokes: into the job painting its content, on its channel
+        let base = Some(Channel::BaseColor);
+        stack.jobs[0].target = ReplayTarget::Content(group);
+        stack.fills = vec![FillJob { channel: base, ..fill(group, Some(2)) }];
+        lay_polygon_fills(&mut stack, &mesh, 0, (16, 16), &mut pixels).unwrap();
+        let (at, channel, image) = &stack.jobs[0].laid[1];
+        assert_eq!((*at, *channel, image.comps()), (2, base, 4));
+        assert!(pixels.layers.is_empty());
     }
 }

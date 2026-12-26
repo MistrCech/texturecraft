@@ -934,32 +934,37 @@ impl Shown<'_> {
     }
 }
 
-/// Lays `job`'s images due before step `k` (`k` the step count: those over every step) over the mask pixels its earlier
-/// steps painted: premultiplied grey and coverage, each over what lies below as a stroke lays its coverage.
+/// Lays `job`'s images due before step `k` (`k` the step count: those over every step) over the pixels its earlier steps
+/// painted: premultiplied values and coverage, each over what lies below as a stroke lays its coverage.
 fn lay_images(pixels: &mut PixelStore, set: &SetMesh, job: &ReplayJob, k: usize) -> Result<(), String> {
     let last = k == job.steps.len();
-    for (_, image) in job.laid.iter().filter(|(at, _)| *at == k || (last && *at > k)) {
-        let ReplayTarget::Mask(id) = job.target else {
-            return Err("pixels laid among the strokes of a content target".into());
-        };
+    for (_, channel, image) in job.laid.iter().filter(|(at, ..)| *at == k || (last && *at > k)) {
+        let comps = channel.map_or(1, Channel::components);
         let (w, h) = set.size();
-        if (image.width(), image.height(), image.comps()) != (w, h, 2) {
-            return Err(format!("pixels laid among the strokes are {}x{}x{}, not {w}x{h}x2", image.width(), image.height(), image.comps()));
+        if (image.width(), image.height(), image.comps()) != (w, h, comps + 1) {
+            let size = (image.width(), image.height(), image.comps());
+            return Err(format!("pixels laid among the strokes are {}x{}x{}, not {w}x{h}x{}", size.0, size.1, size.2, comps + 1));
         }
-        let below = pixels.masks.entry(id).or_insert_with(|| TileImage::new(w, h, 2));
+        let blank = || TileImage::new(w, h, comps + 1);
+        let below = match (job.target, *channel) {
+            (ReplayTarget::Mask(id), None) => pixels.masks.entry(id).or_insert_with(blank),
+            (ReplayTarget::Content(id), Some(c)) if c.kind() != ChannelKind::Signed => pixels.layers.entry((id, c)).or_insert_with(blank),
+            _ => return Err("pixels laid among the strokes do not fit the target".into()),
+        };
         let side = texturecraft_texel::TILE;
         for (tx, ty) in image.allocated().collect::<Vec<_>>() {
             for y in ty * side..((ty + 1) * side).min(h) {
                 for x in tx * side..((tx + 1) * side).min(w) {
                     let top = image.get(x, y);
-                    let cover = u32::from(top[1]);
+                    let cover = u32::from(top[comps]);
                     if cover == 0 {
                         continue;
                     }
-                    let under = below.get(x, y);
-                    let keep = |v: u16| (u32::from(v) * (65535 - cover) + 32767) / 65535;
-                    let grey = (u32::from(top[0]) + keep(under[0])).min(65535) as u16;
-                    below.set(x, y, &[grey, (cover + keep(under[1])).min(65535) as u16]);
+                    let mut px = below.get(x, y);
+                    for (v, t) in px.iter_mut().zip(top).take(comps + 1) {
+                        *v = (u32::from(t) + (u32::from(*v) * (65535 - cover) + 32767) / 65535).min(65535) as u16;
+                    }
+                    below.set(x, y, &px[..comps + 1]);
                 }
             }
         }

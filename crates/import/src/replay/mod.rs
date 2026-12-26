@@ -323,10 +323,11 @@ pub struct ReplayJob {
     /// What the job stands for, for the report (the layer's path and the effect).
     pub label: String,
     pub steps: Vec<ReplayStep>,
-    /// Pixels laid into a mask target among its steps, in order: `(k, image)` lies over what the steps before step `k`
-    /// painted and under step `k` and the steps after it (`k` the step count: over them all). A mask group's polygon
-    /// fills at their place among its strokes, as premultiplied grey and coverage. Stroke records leave them out.
-    pub laid: Vec<(usize, TileImage)>,
+    /// Pixels laid into the target among its steps, in order: `(k, channel, image)` lies over what the steps before step
+    /// `k` painted and under step `k` and the steps after it (`k` the step count: over them all). A group's polygon
+    /// fills at their place among its strokes, as premultiplied values and coverage: a mask target's grey (no channel),
+    /// or one channel of a content target. Stroke records leave them out.
+    pub laid: Vec<(usize, Option<Channel>, TileImage)>,
     /// What a job with clone steps works on, per channel as the compositor gives it (values without coverage): the stack
     /// below its target. Filled just before it is replayed; empty where only the job's own strokes are cloned.
     pub ground: Vec<(Channel, TileImage)>,

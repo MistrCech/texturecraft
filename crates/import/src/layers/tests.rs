@@ -748,6 +748,10 @@ fn polygon_fill(uid: u64, grey: f32, q: [f32; 2], blending: Vec<ChannelBlending>
 }
 
 fn build_with_mesh(layers: Vec<ProjectLayer>, mesh: &texturecraft_geom::Mesh) -> ImportedStack {
+    build_on_mesh(layers, mesh, false)
+}
+
+fn build_on_mesh(layers: Vec<ProjectLayer>, mesh: &texturecraft_geom::Mesh, replay: bool) -> ImportedStack {
     let channels = channels();
     let images = ProjectImages::none();
     let options = ImportOptions::default();
@@ -759,7 +763,7 @@ fn build_with_mesh(layers: Vec<ProjectLayer>, mesh: &texturecraft_geom::Mesh) ->
         mesh_maps: &[],
         parts: &parts,
         options: &options,
-        replay: false,
+        replay,
         graphs: None,
         geometry: Some(&geometry),
         resolution: 256,
@@ -873,6 +877,40 @@ fn content_polygon_fills_paint_base_colour_on_their_picks() {
     let stack = build(vec![painted(vec![polygon_fill(3, 1.0, [0.9, 0.1], vec![])])]);
     let l = by_name(&stack, "Painted");
     assert!(l.is_locked() && matches!(l.content_effects[0].kind, EffectKind::Placeholder { .. }), "{l:?}");
+}
+
+#[test]
+fn polygon_fills_among_a_layers_strokes_are_laid_between_them() {
+    let mesh = quad_mesh();
+    let strokes = |uid, tool| painting(uid, BASE | ROUGH, tool, if tool == PaintTool::Brush { vec![uniform(BASE | ROUGH, [1.0; 3])] } else { vec![] });
+    // the file's masks: base colour, or a channel a polygon fill never paints
+    let picks = |uid, channels| {
+        let mut e = polygon_fill(uid, 1.0, [0.9, 0.1], vec![]);
+        if let ProjectEffect::PolygonFill(p) = &mut e {
+            p.header = header(uid, channels, vec![]);
+        }
+        e
+    };
+    let group = |uid, effects| ProjectEffect::Group(EffectGroup { header: header(uid, u64::MAX, vec![]), effects });
+    let effects = |channels| vec![strokes(3, PaintTool::Brush), picks(4, channels), picks(5, channels), strokes(6, PaintTool::Eraser), picks(7, channels)];
+    let places = |stack: &ImportedStack| -> Vec<_> { stack.fills.iter().map(|f| (f.effect, f.channel, f.before_step, f.runs.len())).collect() };
+    let base = Some(Channel::BaseColor);
+    // the layer's own brush work
+    let stack = build_on_mesh(vec![layer(1, "Paint", ProjectLayerKind::Paint, vec![group(2, effects(BASE))])], &mesh, true);
+    let l = by_name(&stack, "Paint");
+    assert!(!l.is_locked() && l.content_effects.is_empty(), "{l:?}");
+    assert_eq!((stack.jobs.len(), stack.jobs[0].steps.len()), (1, 2));
+    assert_eq!(places(&stack), [(l.id, base, Some(1), 2), (l.id, base, Some(2), 1)]);
+    // a group of them above another effect
+    let above = vec![fill(8, BASE, vec![uniform(BASE, [0.5; 3])], vec![]), group(2, effects(BASE))];
+    let stack = build_on_mesh(vec![layer(1, "Paint", ProjectLayerKind::Paint, above)], &mesh, true);
+    let l = by_name(&stack, "Paint");
+    let paint = l.content_effects.last().unwrap().id;
+    assert!(!l.is_locked() && l.content_effects.len() == 2, "{l:?}");
+    assert_eq!(places(&stack), [(paint, base, Some(1), 2), (paint, base, Some(2), 1)]);
+    // a fill that paints nothing here does not hold the strokes back
+    let stack = build_on_mesh(vec![layer(1, "Paint", ProjectLayerKind::Paint, vec![group(2, effects(ROUGH))])], &mesh, true);
+    assert!(!by_name(&stack, "Paint").is_locked() && stack.jobs.len() == 1 && stack.fills.is_empty());
 }
 
 fn filter(uid: u64, channels: u64, name: &str) -> ProjectEffect {

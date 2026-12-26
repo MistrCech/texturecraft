@@ -482,7 +482,7 @@ fn pixels_laid_among_a_mask_groups_steps_lie_under_the_strokes_after_them() {
             step(PaintMode::Paint, vec![stroke(StrokeSpace::Uv, &[[0.2, 0.5], [0.8, 0.5]])]),
             step(PaintMode::Erase, vec![stroke(StrokeSpace::Uv, &[[0.5, 0.3], [0.5, 0.7]])]),
         ],
-        laid: vec![(at, white())],
+        laid: vec![(at, None, white())],
         ground: Vec::new(),
     };
     let out = replay(&mesh, &[job(1), job(2), job(5)]);
@@ -496,8 +496,41 @@ fn pixels_laid_among_a_mask_groups_steps_lie_under_the_strokes_after_them() {
     }
     // pixels of another size are refused
     let mut wrong = job(0);
-    wrong.laid = vec![(0, TileImage::new(RES / 2, RES / 2, 2))];
+    wrong.laid = vec![(0, None, TileImage::new(RES / 2, RES / 2, 2))];
     assert!(replay(&mesh, &[wrong])[0].is_err());
+}
+
+#[test]
+fn a_content_targets_images_are_laid_between_its_strokes() {
+    let mesh = wall();
+    let mut red = TileImage::new(RES, RES, 4);
+    (0..RES * RES).for_each(|i| red.set(i % RES, i / RES, &[u16::MAX, 0, 0, u16::MAX]));
+    let id = LayerId(3);
+    let across = |mode, value| {
+        let mut s = step(mode, vec![stroke(StrokeSpace::Uv, &[[0.2, 0.5], [0.8, 0.5]])]);
+        s.values = vec![(Channel::BaseColor, value, 1.0)];
+        s
+    };
+    let job = |at, mode, channel| ReplayJob {
+        target: ReplayTarget::Content(id),
+        label: "test".into(),
+        steps: vec![across(PaintMode::Paint, [0.0, 1.0, 0.0]), across(mode, [0.0, 0.0, 1.0])],
+        laid: vec![(at, channel, red.clone())],
+        ground: Vec::new(),
+    };
+    let base = Some(Channel::BaseColor);
+    let out = replay(&mesh, &[job(1, PaintMode::Paint, base), job(1, PaintMode::Erase, base), job(2, PaintMode::Paint, base)]);
+    let at = |k: usize, x| match &out[k] {
+        Ok(ReplayedPixels::Content(c)) => c.iter().find(|(c, _)| *c == Channel::BaseColor).unwrap().1.get(x, RES / 2),
+        other => panic!("content: {other:?}"),
+    };
+    assert_eq!(at(0, 1), [u16::MAX, 0, 0, u16::MAX], "beside the strokes");
+    let [r, g, b, a] = at(0, RES / 2);
+    assert!(r < 3000 && g == 0 && b > 62000 && a > 65000, "the image hides the stroke before it, not the one after: {r} {g} {b} {a}");
+    assert!(at(1, RES / 2)[3] < 3000, "erased with what it lies on");
+    assert_eq!(at(2, RES / 2), [u16::MAX, 0, 0, u16::MAX], "over every step");
+    // an image for a mask, or of another channel's size, does not fit
+    assert!(replay(&mesh, &[job(1, PaintMode::Paint, None), job(1, PaintMode::Paint, Some(Channel::Roughness))]).iter().all(Result::is_err));
 }
 
 #[test]
