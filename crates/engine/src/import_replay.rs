@@ -15,6 +15,7 @@
 //!   the recorded view, roll included (measured: a logo stamped on a surface tilted across and up the view sat 2° off
 //!   with the view's up projected along the normal, the error of the project 18 % lower level); a size on the texture
 //!   in the UVs of the tile where the stroke starts, at the density of the triangle there.
+//!   A tip aligned to the texture's axes is laid flat on the texture instead, where the pen's dabs lie ([`on_texture`]).
 //! - **2D view**: dabs walked along the path in the view's UVs, at the texels of the tile the stroke starts on, each
 //!   laid in the texels of the tile it lands on at that tile's size, jittered from the stroke's seed, laid on every
 //!   texel they reach, between the islands too, by [`texturecraft_paint::rasterize_uv_unclipped`] (measured: a blurred
@@ -331,17 +332,22 @@ impl SetMesh {
         }
     }
 
-    /// The mesh's units along one unit of UV of its tile at a surface point: the density of the triangle hit there, or
-    /// None on a triangle without area.
-    fn world_per_uv_at(&self, hit: &texturecraft_paint::SurfaceHit) -> Option<f32> {
-        let [a, b, c] = self.mesh.tri(hit.tri as usize)?;
-        let (pa, pb, pc) = (self.mesh.positions.get(a)?, self.mesh.positions.get(b)?, self.mesh.positions.get(c)?);
-        let (ua, ub, uc) = (self.mesh.uvs.get(a)?, self.mesh.uvs.get(b)?, self.mesh.uvs.get(c)?);
-        let (world, uv) = ((*pb - *pa).cross(*pc - *pa).length(), (*ub - *ua).perp_dot(*uc - *ua).abs());
+    /// A texel's side on the mesh on triangle `t`, `None` for one without area on the mesh or in UVs.
+    fn world_per_texel_on(&self, t: usize) -> Option<f32> {
+        let [a, b, c] = self.mesh.tri(t)?;
+        let (pa, pb, pc) = (*self.mesh.positions.get(a)?, *self.mesh.positions.get(b)?, *self.mesh.positions.get(c)?);
+        let (ua, ub, uc) = (*self.mesh.uvs.get(a)?, *self.mesh.uvs.get(b)?, *self.mesh.uvs.get(c)?);
+        let (world, uv) = ((pb - pa).cross(pc - pa).length(), (ub - ua).perp_dot(uc - ua).abs());
         if !(world > 0.0 && uv > 0.0) {
             return None;
         }
-        let per_texel = (world / (uv * self.width as f32 * self.height as f32)).sqrt();
+        Some((world / (uv * self.width as f32 * self.height as f32)).sqrt()).filter(|side| side.is_finite())
+    }
+
+    /// The mesh's units along one unit of UV of its tile at a surface point: the density of the triangle hit there, or
+    /// None on a triangle without area.
+    fn world_per_uv_at(&self, hit: &texturecraft_paint::SurfaceHit) -> Option<f32> {
+        let per_texel = self.world_per_texel_on(hit.tri as usize)?;
         let place = match &self.atlas {
             Some((grid, set)) => Vec2::from(set.from_atlas(grid, hit.uv.to_array())),
             None => hit.uv,
@@ -357,20 +363,14 @@ impl SetMesh {
         let densities = self.densities.get_or_init(|| {
             let mut out = vec![0.0f32; self.gbuf.tri.len()];
             for t in self.mesh.triangles_of(self.material) {
-                let Some([a, b, c]) = self.mesh.tri(t) else { continue };
-                let corner = |i: usize| Some((*self.mesh.positions.get(i)?, *self.mesh.uvs.get(i)?));
-                let (Some((pa, ua)), Some((pb, ub)), Some((pc, uc))) = (corner(a), corner(b), corner(c)) else { continue };
-                let (world, uv) = ((pb - pa).cross(pc - pa).length(), (ub - ua).perp_dot(uc - ua).abs());
-                let side = (world / (uv * self.width as f32 * self.height as f32)).sqrt();
-                if side.is_finite() {
-                    triangle_texels(&self.mesh, t, self.width, self.height, |x, y| {
-                        if let Some(o) = out.get_mut(self.index(x, y))
-                            && *o == 0.0
-                        {
-                            *o = side;
-                        }
-                    });
-                }
+                let Some(side) = self.world_per_texel_on(t) else { continue };
+                triangle_texels(&self.mesh, t, self.width, self.height, |x, y| {
+                    if let Some(o) = out.get_mut(self.index(x, y))
+                        && *o == 0.0
+                    {
+                        *o = side;
+                    }
+                });
             }
             out
         });
@@ -1236,6 +1236,10 @@ fn lay_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, start: usize, eye: Ve
 fn lay_stamped_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) -> Option<HashMap<usize, Place>> {
     let StrokeSpace::Mesh { view, projection } = &stroke.space else { return None };
     let camera = ViewCamera::new(view, projection, set.center, set.radius)?;
+    if brush.alignment == TipAlignment::Uv {
+        let dabs = on_texture(set, brush, tip, stroke, &camera);
+        return Some(uv_places(set, &lay_uv_dabs(set, tip, stroke, dabs, canvas)));
+    }
     let (eye, start) = (camera.orbit.eye(), tip.start(stroke.seed));
     let mut all = Vec::new();
     mesh_dabs(set, brush, tip, stroke, &camera, true, |dabs| {
@@ -1245,8 +1249,13 @@ fn lay_stamped_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &Re
     Some(dab_places(set, brush, tip, &all))
 }
 
-/// A 3D-view stroke through TextureCraft's [`Stroke`], fed point by point, dabs laid batch by batch.
+/// A 3D-view stroke through TextureCraft's [`Stroke`], fed point by point, dabs laid batch by batch; those of a tip
+/// aligned to the texture's axes on the texture.
 fn lay_mesh_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, camera: &ViewCamera, canvas: &mut StrokeCanvas) {
+    if brush.alignment == TipAlignment::Uv {
+        lay_uv_dabs(set, tip, stroke, on_texture(set, brush, tip, stroke, camera), canvas);
+        return;
+    }
     let (eye, start) = (camera.orbit.eye(), tip.start(stroke.seed));
     mesh_dabs(set, brush, tip, stroke, camera, true, |dabs| lay_dabs(set, brush, tip, start, eye, dabs, canvas));
 }
@@ -1307,6 +1316,35 @@ fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStrok
     }
 }
 
+/// The dabs of a 3D-view stroke whose tip is aligned to the texture's axes, flat on the texture as a 2D-view stroke's:
+/// each at the UV of the surface under it, as wide in texels as its size at the density of the triangle there, its
+/// turn counted from the texture's u (measured on one project's two sets, 1700 strokes: laid on the mesh and read in
+/// the view's directions, the hair a brush stamps ran across the reference's and onto islands it leaves bare; the
+/// errors of the one's height went from 0.97 to 0.56 levels, of the other's colour from 2.36 to 0.33, and the set's
+/// average density or a size 5 % off matched worse). Without symmetry copies.
+fn on_texture(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, camera: &ViewCamera) -> Vec<UvStamp> {
+    let (right, forward) = (camera.right(), camera.orbit.forward());
+    let mut out = Vec::new();
+    mesh_dabs(set, brush, tip, stroke, camera, false, |dabs| {
+        out.extend(dabs.iter().filter_map(|d| {
+            let hit = set.bvh.nearest(d.center, d.radius.max(set.world_per_texel), &|_| true)?;
+            let radius = d.radius / set.world_per_texel_on(hit.tri as usize)?;
+            let angle = if brush.follow {
+                // along the path as it runs on the texture
+                uv_angle(set, &hit, d.tangent)?
+            } else {
+                // the turn from the level tip on the dab's plane, whose x is the view's right there
+                let level = (right - d.normal * d.normal.dot(right)).try_normalize()?;
+                let level = if d.normal.cross(level).dot(right.cross(forward)) < 0.0 { -level } else { level };
+                level.cross(d.tangent).dot(d.normal).atan2(level.dot(d.tangent)).to_degrees()
+            };
+            let (center, radius) = (uv_of(set, &hit)?, radius / set.width as f32);
+            Some(UvStamp { clip: None, center, radius, angle, flow: d.flow, hardness: d.hardness, seed: d.seed, source: None })
+        }));
+    });
+    out
+}
+
 /// The symmetry copies' matrices of a stroke: the recorded step applied once, twice, … `copies` times.
 fn symmetry(stroke: &ReplayStroke) -> Vec<Mat4> {
     copy_matrices(stroke.copies, &stroke.copy_matrix)
@@ -1361,20 +1399,78 @@ fn trail(points: &[(Vec2, f32)], length: f32) -> Vec<(Vec2, f32)> {
 /// dab off them is laid when it reaches one, and any dab paints past their borders too. Symmetry copies are 2D-view
 /// dabs where the dabs' places on the mesh move to ([`uv_copy`]).
 fn lay_uv_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) {
-    let dabs = uv_dabs(set, brush, tip, stroke);
+    lay_uv_dabs(set, tip, stroke, uv_dabs(set, brush, tip, stroke), canvas);
+}
+
+/// Lays a stroke's texture-space `dabs`, then their symmetry copies: all of them, in the order laid.
+fn lay_uv_dabs(set: &SetMesh, tip: &Tip, stroke: &ReplayStroke, mut dabs: Vec<UvStamp>, canvas: &mut StrokeCanvas) -> Vec<UvStamp> {
     let start = tip.start(stroke.seed);
-    for (shape, group) in tip.by_stamp(&dabs, start, |d| d.seed) {
-        rasterize_uv_unclipped(canvas, &set.gbuf, shape, &group);
-    }
+    let mut lay = |dabs: &[UvStamp]| {
+        for (shape, group) in tip.by_stamp(dabs, start, |d| d.seed) {
+            rasterize_uv_unclipped(canvas, &set.gbuf, shape, &group);
+        }
+    };
+    lay(&dabs);
     let copies = symmetry(stroke);
     if !copies.is_empty() {
         let on_mesh: Vec<(&UvStamp, Stamp)> =
             dabs.iter().filter_map(|d| Some((d, d.on_mesh(&set.mesh, &set.gbuf, set.world_per_texel * set.width as f32)?))).collect();
         let copied: Vec<UvStamp> = copies.iter().flat_map(|m| on_mesh.iter().filter_map(move |(d, on)| uv_copy(set, d, on, m))).collect();
-        for (shape, group) in tip.by_stamp(&copied, start, |d| d.seed) {
-            rasterize_uv_unclipped(canvas, &set.gbuf, shape, &group);
+        lay(&copied);
+        dabs.extend(copied);
+    }
+    dabs
+}
+
+/// The places in the tip's square of texture-space `dabs` for the texels each reaches, as [`dab_places`] gives them for
+/// dabs on the mesh: a later dab's place wins.
+fn uv_places(set: &SetMesh, dabs: &[UvStamp]) -> HashMap<usize, Place> {
+    let mut places = HashMap::new();
+    for d in dabs {
+        let radius = d.radius * set.width as f32;
+        if radius.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || !d.center.is_finite() {
+            continue;
+        }
+        let (cx, cy) = (d.center.x * set.width as f32, d.center.y * set.height as f32);
+        let (sin, cos) = d.angle.to_radians().sin_cos();
+        // the square's corners lie as far as its sides when it is turned
+        let reach = radius * (sin.abs() + cos.abs());
+        let span = |c: f32, size: u32| (c - reach).floor().max(0.0) as u32..((c + reach).ceil().max(0.0) as u32).min(size);
+        for y in span(cy, set.height) {
+            for x in span(cx, set.width) {
+                // y up, against the rows
+                let (dx, dy) = (x as f32 + 0.5 - cx, cy - y as f32 - 0.5);
+                let uv = [0.5 + (dx * cos + dy * sin) / (2.0 * radius), 0.5 - (dy * cos - dx * sin) / (2.0 * radius)];
+                if uv.iter().all(|v| (0.0..=1.0).contains(v)) {
+                    places.insert(set.index(x, y), Place { uv, footprint: 0.5 / radius });
+                }
+            }
         }
     }
+    places
+}
+
+/// The UV of a hit's point.
+fn uv_of(set: &SetMesh, hit: &Hit) -> Option<Vec2> {
+    let [a, b, c] = set.mesh.tri(hit.tri as usize)?;
+    let uv = *set.mesh.uvs.get(a)? * (1.0 - hit.u - hit.v) + *set.mesh.uvs.get(b)? * hit.u + *set.mesh.uvs.get(c)? * hit.v;
+    uv.is_finite().then_some(uv)
+}
+
+/// The direction `along` on the surface at `hit` as a dab's angle on the texture, in degrees counter-clockwise from u
+/// (the tip's up is against v). `None` on a triangle that has no direction there.
+fn uv_angle(set: &SetMesh, hit: &Hit, along: Vec3) -> Option<f32> {
+    let [a, b, c] = set.mesh.tri(hit.tri as usize)?;
+    let (pa, pb, pc) = (*set.mesh.positions.get(a)?, *set.mesh.positions.get(b)?, *set.mesh.positions.get(c)?);
+    let (ua, ub, uc) = (*set.mesh.uvs.get(a)?, *set.mesh.uvs.get(b)?, *set.mesh.uvs.get(c)?);
+    // the direction as `s·e1 + r·e2` over the triangle's edges
+    let (e1, e2) = (pb - pa, pc - pa);
+    let (g11, g12, g22) = (e1.dot(e1), e1.dot(e2), e2.dot(e2));
+    let det = g11 * g22 - g12 * g12;
+    let (t1, t2) = (along.dot(e1), along.dot(e2));
+    let uv = ((ub - ua) * (g22 * t1 - g12 * t2) + (uc - ua) * (g11 * t2 - g12 * t1)) / det;
+    let (x, y) = (uv.x * set.width as f32, -uv.y * set.height as f32);
+    (x.is_finite() && y.is_finite() && (x != 0.0 || y != 0.0)).then(|| y.atan2(x).to_degrees())
 }
 
 /// A 2D-view dab's symmetry copy: dab `d` (at `on` on the mesh) as wide in texels at the UV of the surface nearest its
@@ -1383,20 +1479,8 @@ fn lay_uv_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayS
 fn uv_copy(set: &SetMesh, d: &UvStamp, on: &Stamp, m: &Mat4) -> Option<UvStamp> {
     let moved = copied(on, m)?;
     let hit = set.bvh.nearest(moved.center, on.radius.max(set.world_per_texel), &|_| true)?;
-    let [a, b, c] = set.mesh.tri(hit.tri as usize)?;
-    let (pa, pb, pc) = (set.mesh.positions.get(a)?, set.mesh.positions.get(b)?, set.mesh.positions.get(c)?);
-    let (ua, ub, uc) = (set.mesh.uvs.get(a)?, set.mesh.uvs.get(b)?, set.mesh.uvs.get(c)?);
-    let center = *ua * (1.0 - hit.u - hit.v) + *ub * hit.u + *uc * hit.v;
-    // the moved tip's direction in the triangle's UV: its tangent as `s·e1 + r·e2` over the triangle's edges
-    let (e1, e2) = (*pb - *pa, *pc - *pa);
-    let (g11, g12, g22) = (e1.dot(e1), e1.dot(e2), e2.dot(e2));
-    let det = g11 * g22 - g12 * g12;
-    let (t1, t2) = (moved.tangent.dot(e1), moved.tangent.dot(e2));
-    let along = ((*ub - *ua) * (g22 * t1 - g12 * t2) + (*uc - *ua) * (g11 * t2 - g12 * t1)) / det;
-    // in texels, rows down: the tip's up is against v
-    let (x, y) = (along.x * set.width as f32, -along.y * set.height as f32);
-    let angle = if x.is_finite() && y.is_finite() && (x != 0.0 || y != 0.0) { y.atan2(x).to_degrees() } else { d.angle };
-    center.is_finite().then_some(UvStamp { center, angle, ..*d })
+    let angle = uv_angle(set, &hit, moved.tangent).unwrap_or(d.angle);
+    Some(UvStamp { center: uv_of(set, &hit)?, angle, ..*d })
 }
 
 /// A 2D-view stroke's dabs in order (see [`lay_uv_stroke`]), without symmetry copies.

@@ -66,7 +66,7 @@ pub enum TipAlignment {
     Tangent,
     /// Facing the view.
     Camera,
-    /// Along the texture's axes.
+    /// Flat on the texture, along its axes.
     Uv,
 }
 

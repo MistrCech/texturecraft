@@ -586,6 +586,39 @@ fn quad(m: &mut Mesh, corners: [Vec3; 4], uvs: [Vec2; 4]) {
 }
 
 #[test]
+fn a_tip_aligned_to_the_texture_lies_flat_on_it_where_the_pen_hits() {
+    // a unit wall on the texture's top left quarter, the view's up along u, and another 0.02 behind it elsewhere
+    let mut mesh = Mesh::default();
+    let (v, w) = (Vec3::new, Vec2::new);
+    let wall = |z: f32| [v(-0.5, 0.5, z), v(-0.5, -0.5, z), v(0.5, -0.5, z), v(0.5, 0.5, z)];
+    quad(&mut mesh, wall(0.0), [w(0.5, 0.0), w(0.0, 0.0), w(0.0, 0.5), w(0.5, 0.5)]);
+    quad(&mut mesh, wall(-0.02), [w(1.0, 0.5), w(0.5, 0.5), w(0.5, 1.0), w(1.0, 1.0)]);
+    mesh.submeshes.push(SubMesh { name: "walls".into(), material: 0, start: 0, count: mesh.indices.len() as u32 });
+    let q = RES / 4;
+    // a tip of its left half alone, 0.2 in the mesh's units: 12.8 texels at the wall's density
+    let stamp = |alignment: TipAlignment| {
+        let mut s = step(PaintMode::Paint, vec![stroke(camera(Vec3::Y), &[[0.0, 0.0]])]);
+        (s.brush.radius, s.brush.alignment) = (0.2, alignment);
+        s.brush.tip = ReplayTip::Image { width: 4, height: 1, values: Arc::from(vec![1.0, 1.0, 0.0, 0.0]) };
+        s
+    };
+    let at = |out: &[Result<ReplayedPixels, String>], x: u32, y: u32| mask_at(&out[0], x, y).1;
+    let flat = replay(&mesh, &[job_of(stamp(TipAlignment::Uv))]);
+    assert!(at(&flat, q - 10, q) > 0.9 && at(&flat, q - 6, q - 6) > 0.9 && at(&flat, q - 6, q + 6) > 0.9, "the texture's left is painted");
+    assert_eq!((at(&flat, q + 6, q - 6), at(&flat, q + 6, q + 6), at(&flat, q - 15, q)), (0.0, 0.0, 0.0), "not its right, nor past the size");
+    assert_eq!(at(&flat, 3 * q - 6, 3 * q - 6), 0.0, "nor the wall behind");
+    let laid = replay(&mesh, &[job_of(stamp(TipAlignment::Tangent))]);
+    assert!(at(&laid, q - 6, q - 6) > 0.9 && at(&laid, q + 6, q - 6) > 0.9, "on the mesh the view's left is painted");
+    assert!(at(&laid, 3 * q - 6, 3 * q - 6) > 0.9, "on the wall behind too");
+    // a source stamped with it is read in the same square
+    let (set, s) = (wall_set(&mesh), stamp(TipAlignment::Uv));
+    let mut canvas = StrokeCanvas::new(RES, RES);
+    let places = lay_stamped_stroke(&set, &s.brush, &Tip::of(&s.brush).unwrap(), &s.strokes[0], &mut canvas).unwrap();
+    let place = places[&set.index(q - 7, q)];
+    assert!((place.uv[0] - 0.246).abs() < 0.01 && (place.uv[1] - 0.52).abs() < 0.01 && (place.footprint - 1.0 / 25.6).abs() < 0.001, "{place:?}");
+}
+
+#[test]
 fn a_2d_view_symmetry_copy_is_a_2d_view_dab_where_its_place_moves() {
     // a 2 × 2 wall on the texture's left half, and a small patch 0.02 in front of its right half on the texture's right
     let mut mesh = Mesh::default();

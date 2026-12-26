@@ -334,10 +334,7 @@ pub(crate) fn map_brush(effect: &PaintEffect, tip: super::ReplayTip, notes: &mut
     let alignment = match b.alignment {
         3 | 1 => TipAlignment::Tangent,
         4 => TipAlignment::Camera,
-        2 => {
-            notes.push("a tip aligned to the texture's axes laid on the tangent plane".to_string());
-            TipAlignment::Uv
-        }
+        2 => TipAlignment::Uv,
         n => {
             notes.push(format!("brush alignment {n} laid on the tangent plane"));
             TipAlignment::Tangent
