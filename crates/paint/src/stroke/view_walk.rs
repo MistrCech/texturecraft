@@ -5,6 +5,10 @@
 //! the view; whatever the pen crosses before the next stamp does not count. So a surface turned away from the view takes
 //! its stamps as close along it as one facing the view, while a step in depth (a rim, the walls of a hole smaller than
 //! the step, a silhouette) lays none for its depth.
+//!
+//! A pen put down beside the model steps from there on too, and lays its first stamp at the first of these steps that
+//! meets the model, not where it comes onto it. They are as long as at the depth where it does, measured across the view
+//! (measured on six projects: strokes that only skim an outline leave nothing, and most others start where this says).
 
 use texturecraft_geom::glam::{Vec2, Vec3};
 
@@ -25,9 +29,9 @@ const MIN_STEP_WORLD: f32 = 1e-6;
 pub(super) struct ViewWalk {
     /// The last sample, in pixels.
     at: Vec2,
-    /// World units along the surface left to the next stamp.
+    /// World units along the surface left to the next stamp; until the pen first meets the model, the pixels it went.
     left: f32,
-    /// The hit under the last stamp; `None` until the pen first meets the model.
+    /// The hit under the last stamp, or where the pen came onto the model; `None` until then.
     stamp: Option<SurfaceHit>,
     /// Steps walked so far.
     steps: u32,
@@ -66,18 +70,38 @@ impl Stroke {
         if !screen.is_finite() {
             return;
         }
-        let Some(ViewWalk { mut at, mut left, stamp: Some(mut from), mut steps }) = self.view else {
-            // the stroke starts where the pen first meets the model
-            let stamp = pick_moved(ctx, screen, self.moved.as_ref());
-            let left = stamp.map_or(0.0, |hit| self.stamp_on_view(ctx, hit, pressure, stamps));
-            self.view = Some(ViewWalk { at: screen, left, stamp, steps: 0 });
-            return;
+        let ViewWalk { mut at, mut left, stamp, mut steps } = match self.view {
+            Some(walk @ ViewWalk { stamp: Some(_), .. }) => walk,
+            before => {
+                let stamp = pick_moved(ctx, screen, self.moved.as_ref());
+                match (before, stamp) {
+                    // the pen comes onto the model: its steps count from where it was put down, at the depth met here
+                    (Some(ViewWalk { at, left: gone, steps, .. }), Some(hit)) => {
+                        let per_px = across_view(ctx, (screen - at).normalize_or(Vec2::X), hit.pos).length();
+                        let step = self.step(self.radius_at(ctx, hit.pos, pressure));
+                        ViewWalk { at, left: step - (gone * per_px) % step, stamp, steps }
+                    }
+                    (None, Some(hit)) => {
+                        let left = self.stamp_on_view(ctx, hit, pressure, stamps);
+                        self.view = Some(ViewWalk { at: screen, left, stamp, steps: 0 });
+                        return;
+                    }
+                    (_, None) => {
+                        let gone = before.map_or(0.0, |walk| walk.left + walk.at.distance(screen));
+                        self.view = Some(ViewWalk { at: screen, left: gone, stamp, steps: 0 });
+                        return;
+                    }
+                }
+            }
         };
+        let Some(mut from) = stamp else { return };
 
         let Some(along) = (screen - at).try_normalize() else { return };
         while steps < MAX_STEPS {
             steps += 1;
-            let per_px = along_surface(ctx, across_view(ctx, along, from.pos), &from).length();
+            let across = across_view(ctx, along, from.pos);
+            // up to the first stamp the steps count across the view, whatever the surface's tilt where the pen came onto it
+            let per_px = if self.count == 0 { across } else { along_surface(ctx, across, &from) }.length();
             let step_px = left / per_px;
             let rest = screen.distance(at);
             if step_px > rest || step_px.is_nan() {
@@ -209,6 +233,32 @@ mod tests {
         assert_eq!(stamps.len(), expected.len());
         assert!(stamps.iter().zip(&expected).all(|(s, e)| s.center.distance(*e) < 1e-3));
         assert!(drag(&split, &camera, true, [495.0, 505.0]).is_empty(), "a stroke in the gap lays nothing");
+    }
+
+    #[test]
+    fn a_pen_put_down_beside_the_model_counts_its_steps_from_there() {
+        let camera = camera(true);
+        let px = 2.0 * camera.distance * (camera.fov.to_radians() * 0.5).tan() / 1000.0;
+        let edge = 500.0 - 0.5 / px;
+        // facing the view, and 63 degrees from it
+        for depth in [0.0, 1.0] {
+            let mesh = walls(&[([-0.5, depth], [0.5, -depth])]);
+            // put down 1.3 and 2.6 steps before the model: the first stamps lie 0.7 and 0.4 steps in
+            for (before, first) in [(1.3, 0.7), (2.6, 0.4)] {
+                let pen = |until: f32| {
+                    let from = edge - before * STEP / px;
+                    let samples = 200;
+                    (0..=samples).map(move |i| from + (edge + until * STEP / px - from) * i as f32 / samples as f32)
+                };
+                let stamps = drag(&mesh, &camera, true, pen(4.0));
+                let into = (stamps.first().unwrap().center.x + 0.5) / STEP;
+                assert!((into - first).abs() < 0.02, "depth {depth}: {into} steps in for {first}");
+                assert!(drag(&mesh, &camera, true, pen(first - 0.1)).is_empty(), "a stroke that skims the model lays nothing");
+                // the same with few samples
+                let few = drag(&mesh, &camera, true, [edge - before * STEP / px, edge + 4.0 * STEP / px]);
+                assert!(((few[0].center.x + 0.5) / STEP - first).abs() < 0.02);
+            }
+        }
     }
 
     #[test]
