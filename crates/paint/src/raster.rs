@@ -261,6 +261,10 @@ pub enum Reach {
     /// it lies. The stamp's depth is not used. Off by default; for strokes replayed from an imported project, whose
     /// dabs reach so (measured).
     Round,
+    /// The offset laid flat, the tip as wide at every height, its cover falling evenly with the texel's distance from
+    /// the stamp's plane to nothing one radius in front of it and behind it. The stamp's depth is not used. For strokes
+    /// replayed from an imported project whose tip faces the camera (measured).
+    Fading,
 }
 
 /// The disc's width at a height of `x` radii off the stamp's plane is `(1 − x²)` to this power (measured on stacked
@@ -405,7 +409,7 @@ impl<'c, 'a> Scan<'c, 'a> {
 
         let extent = match context.reach {
             Reach::Plane => stamp.world_extent(),
-            Reach::Round => Vec3::splat(stamp.radius * stamp.depth.max(1.0) * 1.42),
+            Reach::Round | Reach::Fading => Vec3::splat(stamp.radius * stamp.depth.max(1.0) * 1.42),
         };
         triangles.clear();
         context.bvh.query_box(stamp.center - extent, stamp.center + extent, |triangle| triangles.push(triangle));
@@ -611,6 +615,11 @@ fn scan_triangle<T>(
                 continue;
             }
 
+            let height_fade = if context.reach == Reach::Fading { 1.0 - offset.dot(stamp.normal).abs() / stamp.radius } else { 1.0 };
+            if height_fade.is_nan() || height_fade <= 0.0 {
+                continue;
+            }
+
             let normal = (*normal_a * b0 + *normal_b * b1 + *normal_c * b2).try_normalize().unwrap_or(stamp.normal);
             if context.reach == Reach::Round {
                 // the tip is read at that distance, in the offset's direction on the stamp's plane
@@ -653,7 +662,7 @@ fn scan_triangle<T>(
             }
 
             let fade = if context.backface_culling { smoothstep(fade_start_cosine, fade_end_cosine, facing) } else { 1.0 };
-            let alpha = shape.sample(local_x, local_y, stamp.hardness, stamp.seed) * stamp.flow * fade * turn;
+            let alpha = shape.sample(local_x, local_y, stamp.hardness, stamp.seed) * stamp.flow * fade * turn * height_fade;
             if alpha > 0.0
                 && let Some(hit) = sample(position, alpha, owner == triangle)
             {
@@ -1476,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn round_reach_fades_a_sheet_behind_and_plane_reach_does_not() {
+    fn round_and_fading_reach_fade_a_sheet_behind_and_plane_reach_does_not() {
         // two 2 × 2 sheets facing +Y, one `gap` under the other; the top on the left half of the texture, the bottom on the right
         let radius = 0.4;
         let gap = 0.5 * radius;
@@ -1535,6 +1544,10 @@ mod tests {
         assert!((top_plane - top_round).abs() < 1e-3 * top_plane, "the dab's own surface is the same: {top_plane} vs {top_round}");
         assert!((under_plane - top_plane).abs() < 0.02 * top_plane, "the plane reach lays the same disc on the sheet behind");
         assert!(under_round < 0.8 * under_plane && under_round > 0.0, "the sheet behind fades: {under_round} vs {under_plane}");
+        let (top_fading, under_fading, side_fading) = laid(Reach::Fading);
+        assert!((top_plane - top_fading).abs() < 1e-3 * top_plane, "the dab's own surface is the same: {top_plane} vs {top_fading}");
+        assert!((under_fading - 0.5 * under_plane).abs() < 0.01 * under_plane, "half a radius off, half the cover: {under_fading} vs {under_plane}");
+        assert!((side_fading - 0.5 * side_plane).abs() < 1e-3, "at every offset: {side_fading} vs {side_plane}");
         assert!(side_round < side_plane, "off the centre the sheet behind nears the rim: {side_round} vs {side_plane}");
         assert_eq!(Reach::default(), Reach::Plane);
     }

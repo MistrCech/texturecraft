@@ -58,9 +58,10 @@
 //!   mask's projected image is.
 //! - **Particles**: a particle brush's strokes lay the dabs of their particles ([`particles`]).
 //! - Dabs reach every surface in their volume whatever the view sees (measured: nothing occludes), a surface
-//!   lying off the dab's plane fading out with its distance from it ([`Reach::Round`]), faded by the turn from the dab's
-//!   normal as the brush's culling says ([`Facing::Fade`]); each stroke is laid on its own and committed
-//!   with the effect's opacity ("over" for paint, coverage lowered for the eraser).
+//!   lying off the dab's plane fading out with its distance from it ([`Reach::Round`]; [`Reach::Fading`] for a tip
+//!   facing the camera), faded by the turn from the dab's normal as the brush's culling says ([`Facing::Fade`]); each
+//!   stroke is laid on its own and committed with the effect's opacity ("over" for paint, coverage lowered for the
+//!   eraser).
 //!
 //! Everything runs on rayon; no files, threads or clocks, so it works in the web build.
 
@@ -1327,7 +1328,7 @@ fn seeded(brush: &ReplayBrush, stroke: &ReplayStroke) -> SeededJitter {
 }
 
 /// The rasteriser's view of the set for `shape`: every surface in a dab's round reach (measured: a surface lying off
-/// the dab's plane fades out), faded as the brush culls.
+/// the dab's plane fades out; a tip facing the camera keeps its width there and loses cover), faded as the brush culls.
 fn raster_ctx<'a>(set: &'a SetMesh, brush: &ReplayBrush, eye: Vec3, shape: Shape<'a>) -> RasterCtx<'a> {
     RasterCtx {
         mesh: &set.mesh,
@@ -1340,7 +1341,7 @@ fn raster_ctx<'a>(set: &'a SetMesh, brush: &ReplayBrush, eye: Vec3, shape: Shape
         angle_fade: (90.0, 90.0),
         shape,
         facing: facing(brush),
-        reach: Reach::Round,
+        reach: if brush.alignment == TipAlignment::Camera { Reach::Fading } else { Reach::Round },
     }
 }
 
