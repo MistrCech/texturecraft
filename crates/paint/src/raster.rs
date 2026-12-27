@@ -565,7 +565,7 @@ fn scan_triangle<T>(
     // Stamp radius in texels on this triangle: texel area over world area
     let uv_area = (*uv_b - *uv_a).perp_dot(*uv_c - *uv_a).abs() * width as f32 * height as f32;
     let world_area = world_cross.length();
-    let shape = context.shape.at_radius(stamp.radius * (uv_area / world_area).sqrt());
+    let shape = context.shape.at_slope(stamp.radius * (uv_area / world_area).sqrt(), world_cross.dot(stamp.normal) / world_area);
 
     // The center's tie allowance in squared world units
     let tie = if uv_area > 0.0 { CENTER_TIE * world_area / uv_area } else { 0.0 };

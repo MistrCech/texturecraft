@@ -100,12 +100,12 @@ pub struct Shape<'a> {
     library: Option<&'a AlphaImage>,
     params: AlphaParams,
     rotation: (f32, f32),
-    level: usize,
+    level: f32,
 }
 
 impl<'a> Shape<'a> {
     pub fn new(alpha: BrushAlpha, image: Option<&'a ImageRes>, library: Option<&'a AlphaImage>, params: AlphaParams) -> Self {
-        Self { alpha, image, library, params, rotation: params.rotation.to_radians().sin_cos(), level: 0 }
+        Self { alpha, image, library, params, rotation: params.rotation.to_radians().sin_cos(), level: 0.0 }
     }
 
     /// Shape value at local stamp coordinates (see [`BrushAlpha::sample`]), placed and graded by
@@ -115,7 +115,7 @@ impl<'a> Shape<'a> {
         let (x, y) = ((lx * cos + ly * sin) / self.params.size_x, (-lx * sin + ly * cos) / self.params.size_y);
         let value = match (self.image, self.library) {
             (Some(img), _) => image_alpha(img, x, y),
-            (None, Some(lib)) => lib.sample(self.level, x, y),
+            (None, Some(lib)) => lib.sample_between(self.level, x, y),
             (None, None) if self.alpha == BrushAlpha::Round && self.params.roundness < 1.0 => {
                 // Between the square's edge distance (0) and the circle's (1)
                 let (square, circle) = (x.abs().max(y.abs()), (x * x + y * y).sqrt());
@@ -126,11 +126,16 @@ impl<'a> Shape<'a> {
         self.params.grade(value, lx, ly)
     }
 
-    /// This shape for a stamp `radius` texels wide (picks the library alpha's mip level).
+    /// This shape for a stamp `radius` texels wide (picks the library alpha's mip level) on a surface in the stamp's plane.
     pub fn at_radius(self, radius: f32) -> Self {
+        self.at_slope(radius, 1.0)
+    }
+
+    /// [`Shape::at_radius`] on a surface whose normal is `cosine` away from the stamp's ([`AlphaImage::level_at`]).
+    pub fn at_slope(self, radius: f32, cosine: f32) -> Self {
         // A shrunk alpha covers fewer texels, so it wants a finer mip level
         let covered = radius * self.params.size_x.min(self.params.size_y);
-        Shape { level: self.library.map_or(0, |l| l.level_for(covered)), ..self }
+        Shape { level: self.library.map_or(0.0, |l| l.level_at(covered, cosine)), ..self }
     }
 }
 
@@ -535,7 +540,7 @@ mod tests {
             for (x, y) in grid() {
                 let before = match (shape.image, shape.library) {
                     (Some(img), _) => image_alpha(img, x, y),
-                    (None, Some(lib)) => lib.sample(shape.level, x, y),
+                    (None, Some(lib)) => lib.sample(shape.level as usize, x, y),
                     (None, None) => shape.alpha.sample(x, y, 0.4, 7),
                 };
 
