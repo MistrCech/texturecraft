@@ -369,15 +369,18 @@ pub struct ReplayScene<'a> {
     pub mesh: &'a Mesh,
     pub material: usize,
     pub size: (u32, u32),
+    /// A texel of the resolution the file keeps the set at, as a share of one here: below 1 for a set imported smaller,
+    /// whose dabs reach only as deep as the file's own texels let them.
+    pub texel: f32,
     /// A UV-tiled set: its tiles, to lay places the file records in UV space (2D-view strokes, sources read texel for
     /// texel) in their tile's block of the atlas. `None` for a set over UV 0..1.
     pub tiles: Option<&'a TextureSet>,
 }
 
 impl<'a> ReplayScene<'a> {
-    /// A set over UV 0..1, `resolution` texels square.
+    /// A set over UV 0..1, `resolution` texels square, at the file's own resolution.
     pub fn square(mesh: &'a Mesh, material: usize, resolution: u32) -> ReplayScene<'a> {
-        ReplayScene { mesh, material, size: (resolution, resolution), tiles: None }
+        ReplayScene { mesh, material, size: (resolution, resolution), texel: 1.0, tiles: None }
     }
 }
 

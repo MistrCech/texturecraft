@@ -258,29 +258,35 @@ pub enum Reach {
     /// The offset laid flat, on a disc that narrows with the texel's distance from the stamp's plane ([`round_reach`]):
     /// the tip reaches full width at the stamp's height and closes one radius in front of it and behind it, so a
     /// surface that falls away from the stamp (a wall past an edge, a sheet behind another) fades out the further off
-    /// it lies. The stamp's depth is not used. Off by default; for strokes replayed from an imported project, whose
-    /// dabs reach so (measured).
-    Round,
+    /// it lies. A surface no further than `slack` of its texels off the plane counts as on it, and the ones beyond by
+    /// what is left, so a stamp a few texels wide reaches deeper for its size than a wide one. The stamp's depth is not
+    /// used. Off by default; for strokes replayed from an imported project, whose dabs reach so (measured).
+    Round { slack: f32 },
     /// The offset laid flat, the tip as wide at every height, its cover falling evenly with the texel's distance from
     /// the stamp's plane to nothing one radius in front of it and behind it. The stamp's depth is not used. For strokes
     /// replayed from an imported project whose tip faces the camera (measured).
     Fading,
 }
 
-/// The disc's width at a height of `x` radii off the stamp's plane is `(1 − x²)` to this power (measured on stacked
-/// sheets, on a wall square to the painted face and on cloth: 0.75 to 0.85 fit all of them alike).
-const ROUND_REACH_POWER: f32 = 0.8;
+/// The disc's width at a height of `x` radii off the stamp's plane is `(1 − x²)` to this power (measured together with
+/// the slack on two whole projects at their own resolutions: 0.87 to 0.9 fit both best).
+const ROUND_REACH_POWER: f32 = 0.87;
+
+/// Half the side of the box a stamp's surfaces are gathered in, in its radii.
+const GATHERED: f32 = 1.42;
 
 /// How far from a stamp's centre a texel lies, as a share of the tip's width at the texel's height (infinite: out of
-/// reach). `offset` goes from the centre to the texel, `normal` is the stamp's unit normal, `radius` its radius.
-pub fn round_reach(offset: Vec3, normal: Vec3, radius: f32) -> f32 {
+/// reach). `offset` goes from the centre to the texel, `normal` is the stamp's unit normal, `radius` its radius. Heights
+/// count from `slack` off the stamp's plane (at most as far as surfaces are gathered).
+pub fn round_reach(offset: Vec3, normal: Vec3, radius: f32, slack: f32) -> f32 {
     if radius.is_nan() || radius <= 0.0 {
         return f32::INFINITY;
     }
     let along = offset.dot(normal);
     let flat = (offset - normal * along).length();
-    let height = along.abs() / radius;
-    if height >= 1.0 || height.is_nan() {
+    let height = (along.abs() - slack.clamp(0.0, (GATHERED - 1.0) * radius)).max(0.0) / radius;
+    // `max` drops a NaN height
+    if height >= 1.0 || along.is_nan() {
         return f32::INFINITY;
     }
     flat / radius * (1.0 - height * height).powf(-ROUND_REACH_POWER)
@@ -409,7 +415,7 @@ impl<'c, 'a> Scan<'c, 'a> {
 
         let extent = match context.reach {
             Reach::Plane => stamp.world_extent(),
-            Reach::Round | Reach::Fading => Vec3::splat(stamp.radius * stamp.depth.max(1.0) * 1.42),
+            Reach::Round { .. } | Reach::Fading => Vec3::splat(stamp.radius * stamp.depth.max(1.0) * GATHERED),
         };
         triangles.clear();
         context.bvh.query_box(stamp.center - extent, stamp.center + extent, |triangle| triangles.push(triangle));
@@ -567,6 +573,9 @@ fn scan_triangle<T>(
     let world_area = world_cross.length();
     let shape = context.shape.at_slope(stamp.radius * (uv_area / world_area).sqrt(), world_cross.dot(stamp.normal) / world_area);
 
+    // A texel's side on this triangle in world units
+    let texel_side = if uv_area > 0.0 { (world_area / uv_area).sqrt() } else { 0.0 };
+
     // The center's tie allowance in squared world units
     let tie = if uv_area > 0.0 { CENTER_TIE * world_area / uv_area } else { 0.0 };
 
@@ -621,9 +630,9 @@ fn scan_triangle<T>(
             }
 
             let normal = (*normal_a * b0 + *normal_b * b1 + *normal_c * b2).try_normalize().unwrap_or(stamp.normal);
-            if context.reach == Reach::Round {
+            if let Reach::Round { slack } = context.reach {
                 // the tip is read at that distance, in the offset's direction on the stamp's plane
-                let distance = round_reach(offset, stamp.normal, stamp.radius);
+                let distance = round_reach(offset, stamp.normal, stamp.radius, slack * texel_side);
                 if distance.is_nan() || distance * distance > 2.0 {
                     continue;
                 }
@@ -1486,28 +1495,83 @@ mod tests {
     #[test]
     fn round_reach_narrows_with_the_height_off_the_stamp() {
         let n = Vec3::Z;
-        let reach = |x: f32, height: f32| round_reach(Vec3::new(x, 0.0, height), n, 0.5);
+        let reach = |x: f32, height: f32| round_reach(Vec3::new(x, 0.0, height), n, 0.5, 0.0);
         // on the stamp's plane it is the flat offset, whatever the direction
         assert!((reach(0.25, 0.0) - 0.5).abs() < 1e-6);
-        assert!((round_reach(Vec3::new(0.15, 0.2, 0.0), n, 0.5) - 0.5).abs() < 1e-6);
-        // half a radius off, in front or behind, the same offset lies nearer the rim: 0.5 / 0.75^0.8
+        assert!((round_reach(Vec3::new(0.15, 0.2, 0.0), n, 0.5, 0.0) - 0.5).abs() < 1e-6);
+        // half a radius off, in front or behind, the same offset lies nearer the rim: 0.5 / 0.75^0.87
         for height in [-0.25, 0.25] {
-            assert!((reach(0.25, height) - 0.629_395).abs() < 1e-4, "{}", reach(0.25, height));
+            assert!((reach(0.25, height) - 0.642_183).abs() < 1e-4, "{}", reach(0.25, height));
         }
         // straight under the centre stays at the centre until a radius off, which is out of reach
         assert!(reach(0.0, -0.45) < 1e-6);
         assert!(reach(0.0, -0.5).is_infinite() && reach(0.1, 0.6).is_infinite());
         // no radius, no reach (and no panic on hostile values)
         for radius in [0.0, -1.0, f32::NAN] {
-            assert!(round_reach(Vec3::X, n, radius).is_infinite());
+            assert!(round_reach(Vec3::X, n, radius, 0.1).is_infinite());
         }
-        assert!(round_reach(Vec3::splat(f32::NAN), n, 1.0).is_infinite(), "a hostile offset reaches nothing");
+        assert!(round_reach(Vec3::splat(f32::NAN), n, 1.0, 0.1).is_infinite(), "a hostile offset reaches nothing");
+    }
+
+    #[test]
+    fn round_reach_counts_heights_from_its_slack() {
+        let reach = |height: f32, slack: f32| round_reach(Vec3::new(0.25, 0.0, height), Vec3::Z, 0.5, slack);
+        // within the slack it is the flat offset, beyond it the height counts from there, in front and behind
+        assert!((reach(0.1, 0.1) - 0.5).abs() < 1e-6 && (reach(-0.05, 0.1) - 0.5).abs() < 1e-6);
+        for side in [-1.0, 1.0] {
+            assert!((reach(side * 0.35, 0.1) - reach(side * 0.25, 0.0)).abs() < 1e-5);
+        }
+        // a surface over a radius off is reached by as much, but never further than surfaces are gathered
+        assert!(reach(-0.55, 0.0).is_infinite() && reach(-0.55, 0.1).is_finite() && reach(-0.61, 0.1).is_infinite());
+        assert!(reach(-0.7, 9.0).is_finite() && reach(-0.72, 9.0).is_infinite());
+        assert!((reach(0.25, -1.0) - reach(0.25, 0.0)).abs() < 1e-6, "a negative slack takes nothing");
+    }
+
+    #[test]
+    fn a_coarse_texture_is_reached_deeper_than_a_fine_one() {
+        // the wall lies 1.1 radii behind the stamp: with three quarters of a texel of slack it is reached where the
+        // texels are over 0.13 radii wide
+        let radius = 0.2;
+        let m = primitives::plane(2.0, 4);
+        let bvh = Bvh::new(&m);
+        let stamp = Stamp {
+            center: Vec3::Y * 1.1 * radius,
+            normal: Vec3::Y,
+            tangent: Vec3::X,
+            bitangent: Vec3::Z,
+            radius,
+            flow: 1.0,
+            hardness: 1.0,
+            depth: 1.0,
+            seed: 0,
+            source: None,
+        };
+        let laid = |side: u32, slack: f32| {
+            let g = UvGBuffer::new(&m, 0, side, side);
+            let ctx = RasterCtx {
+                mesh: &m,
+                bvh: &bvh,
+                gbuf: &g,
+                material: 0,
+                depth: None,
+                eye: Vec3::Y * 5.0,
+                backface_culling: false,
+                angle_fade: (90.0, 90.0),
+                shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
+                facing: Facing::Any,
+                reach: Reach::Round { slack },
+            };
+            footprint(&ctx, &stamp).iter().map(|(_, _, cover)| cover).sum::<f32>()
+        };
+        // 2 units over 32 texels: 0.31 radii a texel; over 128 texels: 0.08
+        assert!(laid(32, 0.75) > 0.5, "{}", laid(32, 0.75));
+        assert_eq!((laid(32, 0.0), laid(128, 0.75)), (0.0, 0.0));
     }
 
     #[test]
     fn round_reach_fades_down_a_wall_past_an_edge() {
         // a wall falling away square to the painted face, 0.4 radii from the stamp: the tip fades out with the depth
-        let down = |depth: f32| round_reach(Vec3::new(0.4, 0.0, -depth), Vec3::Z, 1.0);
+        let down = |depth: f32| round_reach(Vec3::new(0.4, 0.0, -depth), Vec3::Z, 1.0, 0.0);
         let steps = [0.0, 0.2, 0.4, 0.6, 0.8].map(down);
         assert!(steps.windows(2).all(|pair| pair[0] < pair[1]), "{steps:?}");
         assert!((steps[0] - 0.4).abs() < 1e-6 && steps[4] > 0.9, "{steps:?}");
@@ -1569,7 +1633,7 @@ mod tests {
             (sum(0), sum(128), from_u16(c.alpha.get(128 + 64, 64 + 15)[0]))
         };
         let (top_plane, under_plane, side_plane) = laid(Reach::Plane);
-        let (top_round, under_round, side_round) = laid(Reach::Round);
+        let (top_round, under_round, side_round) = laid(Reach::Round { slack: 0.0 });
         assert!((top_plane - top_round).abs() < 1e-3 * top_plane, "the dab's own surface is the same: {top_plane} vs {top_round}");
         assert!((under_plane - top_plane).abs() < 0.02 * top_plane, "the plane reach lays the same disc on the sheet behind");
         assert!(under_round < 0.8 * under_plane && under_round > 0.0, "the sheet behind fades: {under_round} vs {under_plane}");

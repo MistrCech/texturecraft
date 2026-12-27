@@ -876,7 +876,7 @@ fn build_set(
             Layout::Atlas(l) => Some(l),
             Layout::Single(..) => None,
         };
-        let scene = ReplayScene { mesh: set_mesh, material: ctx.source.slot, size, tiles: atlas };
+        let scene = ReplayScene { mesh: set_mesh, material: ctx.source.slot, size, texel: own_texel(layout.block(), &ctx.source.record), tiles: atlas };
         let (base, strokes) = (replayer.strokes_done(), stack.jobs.iter().map(ReplayJob::strokes).sum::<usize>() as f32);
         let from = REPLAYING.0 + BRUSH_GRAPHS * REPLAYING.1;
         let poll = || {
@@ -1423,6 +1423,12 @@ pub(crate) fn recorded_resolution(record: &MaterialRecord) -> Option<u32> {
     recorded_size(record).map(|(w, h)| w.max(h))
 }
 
+/// A texel of the resolution the document records for a set, as a share of one of the `block` texels it is imported at:
+/// 1 where it records none, or less than its stored result has (which the set then takes its size from).
+fn own_texel(block: (u32, u32), record: &MaterialRecord) -> f32 {
+    recorded_resolution(record).map_or(1.0, |own| (block.0.max(block.1) as f32 / own as f32).min(1.0))
+}
+
 /// `image` at `size` square: box-averaged when smaller (coverage-weighted), nearest when larger.
 pub(crate) fn resample(image: &Rgba, size: u32) -> Rgba {
     resample_to(image, size, size)
@@ -1476,6 +1482,15 @@ mod tests {
         // tiles are square
         assert_eq!(size(Some([11, 10]), None, true, None), (2048, 2048));
         assert_eq!(size(None, None, false, None), (FALLBACK_RESOLUTION, FALLBACK_RESOLUTION));
+    }
+
+    #[test]
+    fn a_set_imported_smaller_keeps_the_files_texel() {
+        let texel = |log2, block| own_texel(block, &MaterialRecord { resolution_log2: log2, ..MaterialRecord::default() });
+        assert_eq!(texel(Some([12, 12]), (4096, 4096)), 1.0);
+        assert_eq!(texel(Some([12, 11]), (1024, 512)), 0.25);
+        // a larger stored result, and no resolution recorded
+        assert_eq!((texel(Some([10, 10]), (2048, 2048)), texel(None, (1024, 1024))), (1.0, 1.0));
     }
 
     #[test]

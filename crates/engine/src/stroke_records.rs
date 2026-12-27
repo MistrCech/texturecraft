@@ -32,7 +32,7 @@ impl Session {
         };
         source::render(&mut jobs, &self.doc.graphs, &env);
         // the session's mesh has a UV-tiled set's UVs in its atlas
-        let scene = ReplayScene { mesh: &self.mesh, material: set.material, size: set.size(), tiles: set.tile_grid().map(|_| set) };
+        let scene = ReplayScene { mesh: &self.mesh, material: set.material, size: set.size(), texel: 1.0, tiles: set.tile_grid().map(|_| set) };
         BrushReplayer.replay(&scene, &jobs).into_iter().next().unwrap_or_else(|| Err("the replayer gave no result".into())).map_err(EngineError::Other)
     }
 }

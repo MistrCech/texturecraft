@@ -315,7 +315,7 @@ fn a_2d_view_stroke_on_the_second_uv_tile_lands_in_its_atlas_block() {
     let mut set = TextureSet::new("udim", 0, RES);
     set.uv_tiles = vec![1001, 1002];
     let mesh = udim_wall(&set);
-    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), tiles: Some(&set) };
+    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), texel: 1.0, tiles: Some(&set) };
     let out = BrushReplayer.replay(&scene, &[mask_job(vec![stroke(StrokeSpace::Uv, &[[1.25, 0.5], [1.75, 0.5]])])]);
     let Ok(ReplayedPixels::Mask(img)) = &out[0] else { panic!("a mask: {:?}", out[0]) };
     assert_eq!((img.width(), img.height()), (2 * RES, RES), "the atlas holds both tiles");
@@ -331,7 +331,7 @@ fn a_2d_view_stroke_on_a_smaller_uv_tile_keeps_to_its_corner_of_the_block() {
     set.uv_tiles = vec![1001, 1002];
     set.tile_resolutions.insert(1002, RES / 2);
     let mesh = udim_wall(&set);
-    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), tiles: Some(&set) };
+    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), texel: 1.0, tiles: Some(&set) };
     let out = BrushReplayer.replay(&scene, &[mask_job(vec![stroke(StrokeSpace::Uv, &[[1.25, 0.5], [1.75, 0.5]])])]);
     let q = RES / 4;
     assert!(mask_at(&out[0], RES + q, q).1 > 0.95, "the tile's middle is a quarter into the block");
@@ -345,7 +345,7 @@ fn lengths_on_a_smaller_uv_tile_are_shares_of_that_tile() {
     set.uv_tiles = vec![1001, 1002];
     set.tile_resolutions.insert(1002, RES / 2);
     let mesh = udim_wall(&set);
-    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), tiles: Some(&set) };
+    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), texel: 1.0, tiles: Some(&set) };
     let lay = |points: &[[f32; 2]], lazy: f32| {
         let mut s = stroke(StrokeSpace::Uv, points);
         s.lazy = lazy;
@@ -371,7 +371,7 @@ fn a_2d_view_stroke_crossing_into_a_smaller_uv_tile_goes_on_straight_at_its_size
     set.uv_tiles = vec![1001, 1002];
     set.tile_resolutions.insert(1002, RES / 2);
     let mesh = udim_wall(&set);
-    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), tiles: Some(&set) };
+    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), texel: 1.0, tiles: Some(&set) };
     let mut job = mask_job(vec![stroke(StrokeSpace::Uv, &[[0.75, 0.5], [1.75, 0.5]])]);
     job.steps[0].brush.radius = 0.05;
     (job.steps[0].brush.size_space, job.steps[0].brush.alignment) = (SizeSpace::Texture, TipAlignment::Uv);
@@ -392,7 +392,7 @@ fn a_2d_view_dab_paints_past_the_islands_border() {
     set.uv_tiles = vec![1001, 1002];
     set.tile_resolutions.insert(1002, RES / 2);
     let mesh = udim_wall(&set);
-    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), tiles: Some(&set) };
+    let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), texel: 1.0, tiles: Some(&set) };
     // a dab 2 texels above the smaller tile's lower border, 3.2 texels wide
     let mut job = mask_job(vec![stroke(StrokeSpace::Uv, &[[1.5, 62.0 / 64.0]])]);
     job.steps[0].brush.radius = 0.05;
@@ -1058,7 +1058,10 @@ fn replayed_dabs_reach_along_the_surface_and_live_painting_keeps_the_plane() {
     let set = wall_set(&mesh);
     let mut b = brush(0.1);
     let tip = Tip::of(&b).unwrap();
-    assert_eq!(raster_ctx(&set, &b, Vec3::Z, tip.shape()).reach, Reach::Round);
+    assert_eq!(raster_ctx(&set, &b, Vec3::Z, tip.shape()).reach, Reach::Round { slack: 0.75 });
+    // painted at half the file's own resolution, its texels are half as wide as the ones here
+    let half = SetMesh::new(&ReplayScene { texel: 0.5, ..ReplayScene::square(&set.mesh, 0, RES) }).unwrap();
+    assert_eq!(raster_ctx(&half, &b, Vec3::Z, tip.shape()).reach, Reach::Round { slack: 0.375 });
     b.alignment = TipAlignment::Camera;
     assert_eq!(raster_ctx(&set, &b, Vec3::Z, tip.shape()).reach, Reach::Fading);
     assert_eq!(Reach::default(), Reach::Plane);

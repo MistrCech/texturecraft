@@ -57,11 +57,11 @@
 //!   Projection painting on content reads each channel's source where the texel lies on the stroke's view, placed as a
 //!   mask's projected image is.
 //! - **Particles**: a particle brush's strokes lay the dabs of their particles ([`particles`]).
-//! - Dabs reach every surface in their volume whatever the view sees (measured: nothing occludes), a surface
-//!   lying off the dab's plane fading out with its distance from it ([`Reach::Round`]; [`Reach::Fading`] for a tip
-//!   facing the camera), faded by the turn from the dab's normal as the brush's culling says ([`Facing::Fade`]); each
-//!   stroke is laid on its own and committed with the effect's opacity ("over" for paint, coverage lowered for the
-//!   eraser).
+//! - Dabs reach every surface in their volume whatever the view sees (measured: nothing occludes), a surface lying off
+//!   the dab's plane fading out with its distance from it, counted from [`REACH_SLACK`] of a texel ([`Reach::Round`];
+//!   [`Reach::Fading`] for a tip facing the camera), faded by the turn from the dab's normal as the brush's culling
+//!   says ([`Facing::Fade`]); each stroke is laid on its own and committed with the effect's opacity ("over" for paint,
+//!   coverage lowered for the eraser).
 //!
 //! Everything runs on rayon; no files, threads or clocks, so it works in the web build.
 
@@ -250,6 +250,8 @@ struct SetMesh {
     height: u32,
     /// A UV-tiled set's atlas (the mesh's UVs are in it), to lay places the file records in UV space in their tile.
     atlas: Option<(TileGrid, TextureSet)>,
+    /// A texel of the file's own resolution, as a share of one here ([`ReplayScene::texel`]).
+    texel: f32,
     /// A texel's side on the mesh, on average over the set.
     world_per_texel: f32,
     /// A texel's side on the mesh at each texel, once asked for ([`SetMesh::world_per_texel_at`]).
@@ -301,6 +303,7 @@ impl SetMesh {
             material: scene.material,
             width,
             height,
+            texel: scene.texel,
             atlas: scene.tiles.and_then(|set| Some((set.tile_grid()?, set.clone()))),
             world_per_texel: world_per_texel.max(1e-9),
             densities: OnceLock::new(),
@@ -1357,6 +1360,11 @@ fn seeded(brush: &ReplayBrush, stroke: &ReplayStroke) -> SeededJitter {
     SeededJitter { seed: stroke.seed, both_axes: brush.position_both, normal: brush.position_normal }
 }
 
+/// How far off a dab's plane a surface still counts as on it, in texels of the file's own resolution (measured: over one
+/// layer with one tip in three sizes the smallest reached 1.2 radii deep, the largest 0.9; 0.65 to 0.8 fit a project of
+/// 1024 texels a side and one of 2048 best, and one of 4096 gains by it too).
+const REACH_SLACK: f32 = 0.75;
+
 /// The rasteriser's view of the set for `shape`: every surface in a dab's round reach (measured: a surface lying off
 /// the dab's plane fades out; a tip facing the camera keeps its width there and loses cover), faded as the brush culls.
 fn raster_ctx<'a>(set: &'a SetMesh, brush: &ReplayBrush, eye: Vec3, shape: Shape<'a>) -> RasterCtx<'a> {
@@ -1371,7 +1379,7 @@ fn raster_ctx<'a>(set: &'a SetMesh, brush: &ReplayBrush, eye: Vec3, shape: Shape
         angle_fade: (90.0, 90.0),
         shape,
         facing: facing(brush),
-        reach: if brush.alignment == TipAlignment::Camera { Reach::Fading } else { Reach::Round },
+        reach: if brush.alignment == TipAlignment::Camera { Reach::Fading } else { Reach::Round { slack: REACH_SLACK * set.texel } },
     }
 }
 
