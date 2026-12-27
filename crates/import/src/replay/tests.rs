@@ -595,6 +595,36 @@ fn a_graph_with_its_own_coverage_is_stamped_whole_in_a_mask_under_a_black_alpha(
 }
 
 #[test]
+fn a_graph_stamped_into_dabs_renders_at_the_side_of_a_tip() {
+    use texturecraft_compose::graphs::RenderEnv;
+    let text = "format 3\nsize 8\nnode 1 color r=0.2 g=0.4 b=0.9\nnode 2 color r=0.5 g=0.5 b=0.5\noutput colour 1\noutput cover 2\n";
+    let mut store = texturecraft_compose::GraphStore::default();
+    store.add_text(text);
+    let mut graph = texturecraft_core::GraphRef::new(texturecraft_core::text_key(text), "hair");
+    graph.output = Some("colour".into());
+    graph.keep = ["cover".to_string()].into();
+    let painting = |graph: &texturecraft_core::GraphRef| {
+        let mut s = of(&effect(PaintTool::Brush), StepTarget::Content).unwrap();
+        s.sources = vec![(Channel::BaseColor, ReplaySource::Graph(Box::new(graph.clone())), 1.0)];
+        s
+    };
+    let laid = painting(&graph);
+    graph.alpha_output = Some("cover".into());
+    let stamped = painting(&graph);
+    let mut jobs = [ReplayJob { target: ReplayTarget::Content(LayerId(1)), label: "hair".into(), steps: vec![laid, stamped], laid: vec![], ground: vec![] }];
+    let (baked, images) = Default::default();
+    source::render(&mut jobs, &store, &RenderEnv { baked: &baked, images: &images, size: [64; 2], signed: false });
+    let side = |k: usize| match &jobs[0].steps[k].sources[0].1 {
+        ReplaySource::Texels(t) => match &**t {
+            ReplayTexels::Graph { cooked, .. } => cooked.output(Some("colour")).unwrap().width(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((side(0), side(1)), (64, tip::TIP_SIDE));
+}
+
+#[test]
 fn the_legacy_gaussian_alpha_is_drawn_from_its_name() {
     let mut e = effect(PaintTool::Brush);
     let ProjectSource::Procedural(mut p) = shape("gaussian", vec![]) else { panic!("a procedural") };

@@ -5,8 +5,9 @@
 //!   signed); its alpha scales the coverage. The reference app's placement of a brush's image is not measured: it is the
 //!   placement a brush's graph gets too, and the one a bitmap fill gets without a transform.
 //! - A **graph** source runs the graph a fill of it runs ([`crate::graph_uses::fill_sources`] per channel, a mask its
-//!   grey output), rendered at the texture's side before the strokes are laid ([`render`]); stroke by stroke its outputs
-//!   are laid on texel for texel (its placement is not read; the coverage output is not used there).
+//!   grey output), rendered before the strokes are laid ([`render`]). With a coverage output it is a stamp, read in each
+//!   dab's square and rendered at a tip's side; without one it renders at the texture's side and is laid on texel for
+//!   texel (its placement is not read).
 //! - Along **path strokes and ribbons** either source is read at the texel's place on the band or in the tip's square of
 //!   the last dab reaching it (a material laid along a path), with the source's coverage (a graph's coverage output, a
 //!   bitmap's alpha). Measured replay rules of an earlier importer; the place itself is the brush's.
@@ -18,7 +19,8 @@ use texturecraft_compose::graphs::{RenderEnv, at_texel, graph_to_channel};
 use texturecraft_compose::{Cooked, GraphStore, ImageRes};
 use texturecraft_core::{ChannelKind, GraphInput, GraphRef, lum};
 
-use super::ReplayJob;
+use super::tip::TIP_SIDE;
+use super::{ReplayJob, ReplayStep};
 
 /// What a brush paints per texel instead of a uniform value.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,37 +88,59 @@ fn image_value(image: &ImageRes, kind: ChannelKind, s: [f32; 4]) -> ([f32; 3], f
     (v, a)
 }
 
+/// The graph sources of `step`.
+fn graphs_of(step: &ReplayStep) -> impl Iterator<Item = &GraphRef> {
+    step.sources.iter().map(|(_, source, _)| source).chain(&step.mask_source).filter_map(|source| match source {
+        ReplaySource::Graph(graph) => Some(&**graph),
+        _ => None,
+    })
+}
+
+/// Whether the replayer reads the sources of `step` in its dabs' squares: one of them has a coverage output, and neither
+/// particles nor a placed image lays them.
+fn stamps(step: &ReplayStep) -> bool {
+    step.particles.is_none() && step.placed.is_none() && graphs_of(step).any(|graph| graph.alpha_output.is_some())
+}
+
 /// Renders every graph source of `jobs` with `store` in `env` (the texture set's baked maps and images, the texture's
 /// side), in place: each becomes [`ReplaySource::Texels`], or [`ReplaySource::Failed`] with why it did not render.
+///
+/// A graph stamped into dabs renders at [`TIP_SIDE`] as the tips do, whatever the texture's side (measured on a public
+/// project's hair, whose strands depend on the side: of 128 to 4096, 512 comes closest to the stored height and normals
+/// at every width of a dab from 64 to 512 texels).
 ///
 /// Each distinct graph renders once, several at a time: a graph's pattern nodes render on one thread, minutes at a 4K
 /// texture's side, and a set's strokes can paint dozens of graphs (a fur project's 40 took 2 h 45 min one after
 /// another). A graph nesting another renders after them, alone: a render that holds a graph's slot while it waits for
 /// the store's memory budget can wait on a render nesting that graph.
 pub fn render(jobs: &mut [ReplayJob], store: &GraphStore, env: &RenderEnv) {
-    let mut graphs: Vec<GraphRef> = Vec::new();
-    for source in jobs.iter().flat_map(|j| &j.steps).flat_map(|s| s.sources.iter().map(|(_, source, _)| source).chain(&s.mask_source)) {
-        if let ReplaySource::Graph(graph) = source
-            && !graphs.contains(&**graph)
-        {
-            graphs.push((**graph).clone());
+    let mut graphs: Vec<(GraphRef, bool)> = Vec::new();
+    for step in jobs.iter().flat_map(|j| &j.steps) {
+        let stamped = stamps(step);
+        for graph in graphs_of(step) {
+            if !graphs.iter().any(|(g, s)| *s == stamped && g == graph) {
+                graphs.push((graph.clone(), stamped));
+            }
         }
     }
-    let cook = |graph: &GraphRef| match store.cook(graph, env, &[]) {
+    let stamp_env = RenderEnv { baked: env.baked, images: env.images, size: [TIP_SIDE as usize; 2], signed: env.signed };
+    let cook = |(graph, stamped): &(GraphRef, bool)| match store.cook(graph, if *stamped { &stamp_env } else { env }, &[]) {
         Ok((_, cooked)) => ReplaySource::Texels(Arc::new(ReplayTexels::Graph { cooked, output: graph.output.clone(), alpha: graph.alpha_output.clone() })),
         Err(why) => ReplaySource::Failed(format!("brush source \"{}\" did not render: {why}", graph.name)),
     };
     let nests = |graph: &GraphRef| graph.inputs.values().any(|input| matches!(input, GraphInput::Nested(_)));
-    let mut rendered: Vec<Option<ReplaySource>> = graphs.par_iter().map(|graph| (!nests(graph)).then(|| cook(graph))).collect();
-    for (graph, slot) in graphs.iter().zip(&mut rendered) {
+    let mut rendered: Vec<Option<ReplaySource>> = graphs.par_iter().map(|key| (!nests(&key.0)).then(|| cook(key))).collect();
+    for (key, slot) in graphs.iter().zip(&mut rendered) {
         if slot.is_none() {
-            *slot = Some(cook(graph));
+            *slot = Some(cook(key));
         }
     }
     for step in jobs.iter_mut().flat_map(|j| j.steps.iter_mut()) {
+        let stamped = stamps(step);
         for source in step.sources.iter_mut().map(|(_, source, _)| source).chain(step.mask_source.as_mut()) {
             let ReplaySource::Graph(graph) = source else { continue };
-            if let Some(done) = graphs.iter().position(|g| g == &**graph).and_then(|i| rendered.get(i).cloned().flatten()) {
+            let at = graphs.iter().position(|(g, s)| *s == stamped && *g == **graph);
+            if let Some(done) = at.and_then(|i| rendered.get(i).cloned().flatten()) {
                 *source = done;
             }
         }
