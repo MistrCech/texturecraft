@@ -665,10 +665,10 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
 
     fn levels(&mut self, l: &LevelsEffect, on: bool) {
         let channels = self.writes(&l.header, Holder::Filter);
-        let (levels, mut status) = levels(l.levels.as_ref());
         // on a signed channel (height) the file's levels count in its −1..1 range; TextureCraft's act on the channel
         // mapped to 0..1 (measured on Signs: the hammered relief keeps the original's range only this way)
         let signed = !channels.is_empty() && channels.iter().all(|c| c.kind() == ChannelKind::Signed);
+        let (levels, mut status) = levels_down_to(if signed { -1.0 } else { 0.0 }, l.levels.as_ref());
         let levels = if signed { signed_levels(levels) } else { levels };
         let blend = channels.first().map(|c| ResolvedBlend::of(&l.header.blending, self.input.channels.project_channel(*c), Holder::Filter));
         let mut e = effect(self.ids.alloc(), &l.header.label, EffectKind::Levels(levels), on);
@@ -934,6 +934,11 @@ pub fn reference(anchors: &Anchors, r: &ReferenceSource, channel: Channel) -> Re
 /// reciprocal (measured on a real project). TextureCraft's levels act the same on every component: levels that differ
 /// per component take the red one and are approximated.
 pub fn levels(l: Option<&ProjectLevels>) -> (Levels, Status) {
+    levels_down_to(0.0, l)
+}
+
+/// [`levels`] of a channel holding values from `lowest` to 1.
+fn levels_down_to(lowest: f32, l: Option<&ProjectLevels>) -> (Levels, Status) {
     let Some(l) = l else { return (Levels::default(), Status::Exact) };
     let reciprocal = |g: f32| if g.is_finite() && g > 1e-6 { 1.0 / g } else { 1.0 };
     let finite = |v: f32, d: f32| if v.is_finite() { v } else { d };
@@ -947,12 +952,31 @@ pub fn levels(l: Option<&ProjectLevels>) -> (Levels, Status) {
         clamp: true,
         ..Levels::default()
     };
+    let ours = if l.clamp == 0 { past_the_upper_handle(ours, lowest) } else { ours };
     let same = |a: [f32; 3]| a[1] == a[0] && a[2] == a[0];
     let status = match [l.input_minimum, l.input_maximum, l.gamma, l.output_minimum, l.output_maximum].into_iter().all(same) {
         true => Status::Exact,
         false => Status::approximated("levels that differ per colour component (the red one taken)"),
     };
     (ours, status)
+}
+
+/// Levels the file leaves unclamped run on along the same power above the upper input handle, until the output reaches
+/// the channel's end (measured on two projects: a line or a stop at the handle both miss it). The same curve in
+/// clamped levels: the upper handles moved along it to the input 1, or to where the output ends. Below the lower
+/// handle no project showed a difference: those stay clamped.
+fn past_the_upper_handle(l: Levels, lowest: f32) -> Levels {
+    let (range, rise) = (l.in_high - l.in_low, l.out_high - l.out_low);
+    if range <= 0.0 || rise == 0.0 {
+        return l;
+    }
+    let at_one = ((1.0 - l.in_low) / range).powf(1.0 / l.gamma);
+    let at_the_end = (if rise > 0.0 { 1.0 - l.out_low } else { lowest - l.out_low }) / rise;
+    let reached = at_one.min(at_the_end);
+    if !(reached.is_finite() && reached > 1.0) {
+        return l;
+    }
+    Levels { in_high: l.in_low + range * reached.powf(l.gamma), out_high: l.out_low + rise * reached, ..l }
 }
 
 /// Levels counted in a signed channel's −1..1 range as TextureCraft applies them, on the channel mapped to 0..1

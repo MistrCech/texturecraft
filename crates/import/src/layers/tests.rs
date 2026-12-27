@@ -335,6 +335,34 @@ fn a_read_anchor_keeps_the_channels_its_layer_switches_off_in_a_folder_of_its_ow
 }
 
 #[test]
+fn unclamped_levels_keep_their_power_above_the_upper_handle() {
+    let file = |handles: [f32; 5], clamp: u64| {
+        let [input_minimum, input_maximum, gamma, output_minimum, output_maximum] = handles.map(|v| [v; 3]);
+        ProjectLevels { input_minimum, input_maximum, gamma, output_minimum, output_maximum, clamp }
+    };
+    let ours = |handles, clamp| content::levels(Some(&file(handles, clamp))).0;
+    // the file's own curve: its gamma is the exponent
+    let curve = |[low, high, gamma, out_low, out_high]: [f32; 5], v: f32| {
+        let t = ((v - low) / (high - low)).max(0.0);
+        (out_low + (out_high - out_low) * t.powf(gamma)).clamp(0.0, 1.0)
+    };
+
+    // rising to below 1, falling to above 0 (reaching it before the input 1), and between two inner outputs
+    for handles in [[0.0, 0.885, 0.981, 0.0, 0.597], [0.17, 0.488, 0.609, 1.0, 0.095], [0.25, 0.733, 0.751, 0.0, 0.378], [0.0, 0.668, 1.0, 0.321, 0.973]] {
+        let open = ours(handles, 0);
+        for v in (0..=100).map(|i| i as f32 / 100.0) {
+            assert!((open.apply(v) - curve(handles, v)).abs() < 1e-3, "{handles:?} at {v}: {} for {}", open.apply(v), curve(handles, v));
+        }
+        assert_eq!((ours(handles, 1).in_high, ours(handles, 1).out_high), (handles[1], handles[4]), "levels the file clamps stop at the handle");
+    }
+
+    // an output at the channel's end has nowhere to go on to
+    for handles in [[0.2, 0.6, 2.0, 0.0, 1.0], [0.2, 0.6, 2.0, 1.0, 0.0], [0.2, 0.6, 2.0, 0.4, 0.4], [0.5, 0.5, 1.0, 0.0, 0.7]] {
+        assert_eq!(ours(handles, 0), ours(handles, 1), "{handles:?}");
+    }
+}
+
+#[test]
 fn levels_of_a_mask_reference_become_a_levels_effect_where_the_fill_replaces_the_mask() {
     const MULTIPLY: u64 = 4;
     let raised =
