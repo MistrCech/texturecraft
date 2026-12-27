@@ -1,10 +1,11 @@
 //! Walking a stroke on its view ([`Stroke::stepped_on_view`]): the pen goes straight from sample to sample on the view,
 //! and each stamp alone says how far the next one lies.
 //!
-//! The step, `spacing × diameter` along the surface, is measured on the tangent plane at the last stamp and laid out on
-//! the view; whatever the pen crosses before the next stamp does not count. So a surface turned away from the view takes
-//! its stamps as close along it as one facing the view, while a step in depth (a rim, the walls of a hole smaller than
-//! the step, a silhouette) lays none for its depth.
+//! The step is a multiple of the brush's radius as the view shows it: the radius laid on the tangent plane at the last
+//! stamp, pointing the way from that stamp to the pen, and seen from the camera. It is measured anew at every sample, at
+//! the pen's place on that plane; whatever the pen crosses before the next stamp does not count. So a surface turned away
+//! from the view takes its stamps as close along it as one facing the view, while a step in depth (a rim, the walls of a
+//! hole smaller than the step, a silhouette) lays none for its depth.
 //!
 //! A pen put down beside the model steps from there on too, and lays its first stamp at the first of these steps that
 //! meets the model, not where it comes onto it. They are as long as at the depth where it does, measured across the view
@@ -12,7 +13,7 @@
 
 use texturecraft_geom::glam::{Vec2, Vec3};
 
-use super::{PickCtx, Stamp, Stroke, SurfaceHit, pick_moved};
+use super::{PickCtx, Stamp, Stroke, SurfaceHit, pen_ray, pick_moved, to_screen};
 
 /// Least cosine between the surface's normal and the view's ray a step is measured with: a steeper surface counts as
 /// this steep, as its plane says little about where the pen goes next (measured on seven projects: with 0.3 the strokes
@@ -30,6 +31,8 @@ const MIN_STEP_WORLD: f32 = 1e-6;
 pub(super) struct ViewWalk {
     /// The last sample, in pixels.
     at: Vec2,
+    /// The last stamp, or the last step off the model, in pixels.
+    step_at: Vec2,
     /// World units along the surface left to the next stamp; until the pen first meets the model, the pixels it went.
     left: f32,
     /// The hit under the last stamp, or where the pen came onto the model; `None` until then.
@@ -50,11 +53,44 @@ fn across_view(ctx: &PickCtx, along: Vec2, pos: Vec3) -> Vec3 {
 
 /// `across` (a movement across the view) carried along the view's rays onto the tangent plane at `hit`.
 fn along_surface(ctx: &PickCtx, across: Vec3, hit: &SurfaceHit) -> Vec3 {
+    let ray = ray_to(ctx, hit.pos);
+    onto(across, ray, plane_normal(ray, hit))
+}
+
+/// The direction the view sees `pos` in.
+fn ray_to(ctx: &PickCtx, pos: Vec3) -> Vec3 {
     let forward = ctx.camera.forward();
-    let ray = if ctx.camera.ortho { forward } else { (hit.pos - ctx.camera.eye()).normalize_or(forward) };
+    if ctx.camera.ortho { forward } else { (pos - ctx.camera.eye()).normalize_or(forward) }
+}
+
+/// `across` carried along `ray` onto the plane with the normal `nrm`.
+fn onto(across: Vec3, ray: Vec3, nrm: Vec3) -> Vec3 {
+    across - ray * (across.dot(nrm) / ray.dot(nrm))
+}
+
+/// The normal at `hit`, seen along `ray`, turned to face the view by [`MIN_FACING`] at least.
+fn plane_normal(ray: Vec3, hit: &SurfaceHit) -> Vec3 {
     let facing = ray.dot(hit.nrm);
-    let facing = if facing.abs() < MIN_FACING { MIN_FACING.copysign(facing) } else { facing };
-    across - ray * (across.dot(hit.nrm) / facing)
+    if facing.abs() >= MIN_FACING {
+        return hit.nrm;
+    }
+    let side = (hit.nrm - ray * facing).normalize_or_zero();
+    side * (1.0 - MIN_FACING * MIN_FACING).sqrt() + ray * MIN_FACING.copysign(facing)
+}
+
+/// World units along the surface at the last stamp (`from`) for one pixel along `along`, for a pen at `at`: `radius`,
+/// laid on the stamp's tangent plane from the pen's place there, over its length on the view. A length and not the
+/// plane's slope alone: a plane leaning from the view shortens with the depth (measured on rows of stamps far apart
+/// between two samples, which lie within a hundredth of a step of this).
+fn surface_per_px(ctx: &PickCtx, at: Vec2, along: Vec2, from: &SurfaceHit, radius: f32) -> f32 {
+    let nrm = plane_normal(ray_to(ctx, from.pos), from);
+    let ray = pen_ray(ctx, at);
+    let depth = (from.pos - ray.origin).dot(nrm) / ray.dir.dot(nrm);
+    // past the plane's horizon: as at the stamp
+    let (pos, ray) = if depth > 0.0 && depth.is_finite() { (ray.origin + ray.dir * depth, ray.dir) } else { (from.pos, ray_to(ctx, from.pos)) };
+    let slope = onto(across_view(ctx, along, pos), ray, nrm);
+    let seen = slope.try_normalize().and_then(|dir| Some(to_screen(ctx, pos)?.distance(to_screen(ctx, pos + dir * radius)?)));
+    seen.map(|px| radius / px).filter(|per_px| per_px.is_finite()).unwrap_or(slope.length())
 }
 
 impl Stroke {
@@ -71,7 +107,7 @@ impl Stroke {
         if !screen.is_finite() {
             return;
         }
-        let ViewWalk { mut at, mut left, stamp, mut steps } = match self.view {
+        let ViewWalk { mut at, mut step_at, mut left, stamp, mut steps } = match self.view {
             Some(walk @ ViewWalk { stamp: Some(_), .. }) => walk,
             before => {
                 let stamp = pick_moved(ctx, screen, self.moved.as_ref());
@@ -80,16 +116,16 @@ impl Stroke {
                     (Some(ViewWalk { at, left: gone, steps, .. }), Some(hit)) => {
                         let per_px = across_view(ctx, (screen - at).normalize_or(Vec2::X), hit.pos).length();
                         let step = self.step(self.radius_at(ctx, hit.pos, pressure));
-                        ViewWalk { at, left: step - (gone * per_px) % step, stamp, steps }
+                        ViewWalk { at, step_at: at, left: step - (gone * per_px) % step, stamp, steps }
                     }
                     (None, Some(hit)) => {
                         let left = self.stamp_on_view(ctx, hit, pressure, stamps);
-                        self.view = Some(ViewWalk { at: screen, left, stamp, steps: 0 });
+                        self.view = Some(ViewWalk { at: screen, step_at: screen, left, stamp, steps: 0 });
                         return;
                     }
                     (_, None) => {
                         let gone = before.map_or(0.0, |walk| walk.left + walk.at.distance(screen));
-                        self.view = Some(ViewWalk { at: screen, left: gone, stamp, steps: 0 });
+                        self.view = Some(ViewWalk { at: screen, step_at: screen, left: gone, stamp, steps: 0 });
                         return;
                     }
                 }
@@ -100,9 +136,14 @@ impl Stroke {
         let Some(along) = (screen - at).try_normalize() else { return };
         while steps < MAX_STEPS {
             steps += 1;
-            let across = across_view(ctx, along, from.pos);
             // up to the first stamp the steps count across the view, whatever the surface's tilt where the pen came onto it
-            let per_px = if self.count == 0 { across } else { along_surface(ctx, across, &from) }.length();
+            let per_px = if self.count == 0 {
+                across_view(ctx, along, from.pos).length()
+            } else {
+                // a pen sampled by whole pixels goes in stairs: the way from the last stamp, not the stair's
+                let way = (at - step_at).try_normalize().unwrap_or(along);
+                surface_per_px(ctx, at, way, &from, self.radius_at(ctx, from.pos, pressure))
+            };
             let step_px = left / per_px;
             let rest = screen.distance(at);
             if step_px > rest || step_px.is_nan() {
@@ -110,6 +151,7 @@ impl Stroke {
                 break;
             }
             at += along * step_px;
+            step_at = at;
             left = match pick_moved(ctx, at, self.moved.as_ref()) {
                 Some(hit) => {
                     let direction = along_surface(ctx, across_view(ctx, along, hit.pos), &hit);
@@ -123,7 +165,7 @@ impl Stroke {
             let shortest = MIN_STEP_PX * along_surface(ctx, across_view(ctx, along, from.pos), &from).length();
             left = left.max(shortest);
         }
-        self.view = Some(ViewWalk { at: screen, left: if left.is_finite() { left.max(0.0) } else { 0.0 }, stamp: Some(from), steps });
+        self.view = Some(ViewWalk { at: screen, step_at, left: if left.is_finite() { left.max(0.0) } else { 0.0 }, stamp: Some(from), steps });
     }
 
     /// Lays a stamp at `hit`; the step to the next one, which follows the size it got.
@@ -201,6 +243,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stamps_far_apart_lie_by_the_radius_the_view_shows() {
+        // 45 degrees, receding to the right, so that the view shows a radius ever shorter
+        let mesh = walls(&[([-1.0, 1.0], [1.0, -1.0])]);
+        let (bvh, camera) = (Bvh::new(&mesh), camera(false));
+        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(1000.0) };
+        let walk = |samples: usize| {
+            let mut stroke = Stroke::new(&BrushSettings { spacing: 4.0, ..BrushSettings::default() }, &mesh).stepped_on_view();
+            stroke.radius = RADIUS;
+            let pen = (0..=samples).map(|i| Vec2::new(300.0 + 400.0 * i as f32 / samples as f32, 500.0));
+            pen.flat_map(|at| stroke.add(&ctx, at, 1.0)).map(|s| s.center).collect::<Vec<Vec3>>()
+        };
+        let shown = |pos: Vec3| to_screen(&ctx, pos).unwrap();
+        let away = Vec3::new(1.0, 0.0, -1.0).normalize();
+        let stamps = walk(1);
+        assert!(stamps.len() > 3, "{} stamps", stamps.len());
+        for pair in stamps.windows(2) {
+            let (radius, apart) = (shown(pair[0]).distance(shown(pair[0] + away * RADIUS)), shown(pair[0]).distance(shown(pair[1])));
+            assert!((apart / (8.0 * radius) - 1.0).abs() < 1e-3, "{apart} px apart for a radius of {radius} px");
+            assert!(pair[0].distance(pair[1]) > 8.05 * RADIUS, "farther than a step on the surface");
+        }
+        // samples in between measure the step anew, and bring it to its length on the surface
+        for pair in walk(400).windows(2) {
+            assert!((pair[0].distance(pair[1]) / (8.0 * RADIUS) - 1.0).abs() < 0.01, "{} apart", pair[0].distance(pair[1]));
+        }
+    }
+
+    #[test]
+    fn the_step_is_measured_the_way_from_the_last_stamp() {
+        // 79 degrees: a pixel to the side is five pixels' depth, one up is one
+        let mesh = walls(&[([-0.2, 1.0], [0.2, -1.0])]);
+        let (bvh, camera) = (Bvh::new(&mesh), camera(true));
+        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(1000.0) };
+        let count = |pen: &[[f32; 2]]| {
+            let mut stroke = Stroke::new(&BrushSettings { spacing: SPACING, ..BrushSettings::default() }, &mesh).stepped_on_view();
+            stroke.radius = RADIUS;
+            pen.iter().flat_map(|&at| stroke.add(&ctx, at.into(), 1.0)).count()
+        };
+        // a step is 13.7 pixels up, or 2.7 to the side
+        assert_eq!(count(&[[500.0, 600.0], [504.0, 600.0]]), 2);
+        assert_eq!(count(&[[500.0, 600.0], [500.0, 592.0], [504.0, 592.0]]), 1, "four pixels aside from a pen on its way up");
+        assert_eq!(count(&[[500.0, 600.0], [500.0, 592.0], [500.0, 580.0]]), 2);
     }
 
     #[test]
