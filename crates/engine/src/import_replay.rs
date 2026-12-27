@@ -1416,13 +1416,16 @@ fn seeded(brush: &ReplayBrush, stroke: &ReplayStroke) -> SeededJitter {
 
 /// How far off a dab's plane a surface still counts as on it, in texels of the file's own resolution (measured: over one
 /// layer with one tip in three sizes the smallest reached 1.2 radii deep, the largest 0.9; 0.65 to 0.8 fit a project of
-/// 1024 texels a side and one of 2048 best, and one of 4096 gains by it too).
+/// 1024 texels a side and one of 2048 best, and one of 4096 gains by it too). The same for a tip facing the camera
+/// (measured on six sets: seven of the thirteen channels it changes gain by 2 to 26 %, the others of over a thousand
+/// texels lose 0.6 % at most).
 const REACH_SLACK: f32 = 0.75;
 
 /// The rasteriser's view of the set for `shape`: every surface in a dab's round reach (measured: a surface lying off
 /// the dab's plane fades out; a tip facing the camera is thrown on it from the `eye`), faded as the brush culls. Without
 /// an `eye` (a view without perspective, the 2D view, a path) such a tip is laid along the dab's normal.
 fn raster_ctx<'a>(set: &'a SetMesh, brush: &ReplayBrush, eye: Option<Vec3>, shape: Shape<'a>) -> RasterCtx<'a> {
+    let slack = REACH_SLACK * set.texel;
     RasterCtx {
         mesh: &set.mesh,
         bvh: &set.bvh,
@@ -1434,7 +1437,7 @@ fn raster_ctx<'a>(set: &'a SetMesh, brush: &ReplayBrush, eye: Option<Vec3>, shap
         angle_fade: (90.0, 90.0),
         shape,
         facing: facing(brush),
-        reach: if brush.alignment == TipAlignment::Camera { Reach::Fading { eye } } else { Reach::Round { slack: REACH_SLACK * set.texel } },
+        reach: if brush.alignment == TipAlignment::Camera { Reach::Fading { eye, slack } } else { Reach::Round { slack } },
     }
 }
 

@@ -1099,7 +1099,7 @@ fn replayed_dabs_reach_along_the_surface_and_live_painting_keeps_the_plane() {
     let half = SetMesh::new(&ReplayScene { texel: 0.5, ..ReplayScene::square(&set.mesh, 0, RES) }).unwrap();
     assert_eq!(raster_ctx(&half, &b, Some(Vec3::Z), tip.shape()).reach, Reach::Round { slack: 0.375 });
     b.alignment = TipAlignment::Camera;
-    assert_eq!(raster_ctx(&set, &b, Some(Vec3::Z), tip.shape()).reach, Reach::Fading { eye: Some(Vec3::Z) });
+    assert_eq!(raster_ctx(&set, &b, Some(Vec3::Z), tip.shape()).reach, Reach::Fading { eye: Some(Vec3::Z), slack: 0.75 });
     assert_eq!(Reach::default(), Reach::Plane);
 }
 

@@ -264,11 +264,11 @@ pub enum Reach {
     Round { slack: f32 },
     /// The tip thrown on the surfaces as a slide on a screen: each texel read where the ray to it from the `eye` crosses
     /// the stamp's plane, the cover falling evenly with the way along that ray from the plane to nothing at one radius,
-    /// in front of it and behind it. Without an eye (a view without perspective) the rays run along the stamp's normal.
+    /// in front of it and behind it, counted from `slack` of a texel as for [`Reach::Round`]. Without an eye (a view without perspective) the rays run along the stamp's normal.
     /// The stamp's depth is not used. For strokes replayed from an imported project whose tip faces the camera (measured
     /// on six projects; at one's own resolution, laid along the normal, a row of small dabs slid off the reference's
     /// where the surface turns from the view).
-    Fading { eye: Option<Vec3> },
+    Fading { eye: Option<Vec3>, slack: f32 },
 }
 
 impl Reach {
@@ -276,7 +276,7 @@ impl Reach {
     /// the texel's own otherwise.
     pub fn read_at(self, stamp: &Stamp, position: Vec3) -> Vec3 {
         let offset = position - stamp.center;
-        let Reach::Fading { eye } = self else { return offset };
+        let Reach::Fading { eye, .. } = self else { return offset };
         if let Some(eye) = eye {
             let (to_plane, to_texel) = ((eye - stamp.center).dot(stamp.normal), (eye - position).dot(stamp.normal));
             // a texel beside the eye or behind it lies on no ray through the plane
@@ -304,12 +304,18 @@ pub fn round_reach(offset: Vec3, normal: Vec3, radius: f32, slack: f32) -> f32 {
     }
     let along = offset.dot(normal);
     let flat = (offset - normal * along).length();
-    let height = (along.abs() - slack.clamp(0.0, (GATHERED - 1.0) * radius)).max(0.0) / radius;
-    // `max` drops a NaN height
-    if height >= 1.0 || along.is_nan() {
+    let height = past_slack(along.abs(), radius, slack) / radius;
+    if height >= 1.0 || height.is_nan() {
         return f32::INFINITY;
     }
     flat / radius * (1.0 - height * height).powf(-ROUND_REACH_POWER)
+}
+
+/// What is left of a `height` off the plane of a stamp of `radius` past `slack` (at most as far as surfaces are gathered).
+fn past_slack(height: f32, radius: f32, slack: f32) -> f32 {
+    let past = height - slack.clamp(0.0, (GATHERED - 1.0) * radius);
+    // a NaN height stays one
+    if past < 0.0 { 0.0 } else { past }
 }
 
 /// What the rasterizer reads.
@@ -645,7 +651,10 @@ fn scan_triangle<T>(
                 continue;
             }
 
-            let height_fade = if matches!(context.reach, Reach::Fading { .. }) { 1.0 - offset.distance(read_at) / stamp.radius } else { 1.0 };
+            let height_fade = match context.reach {
+                Reach::Fading { slack, .. } => 1.0 - past_slack(offset.distance(read_at), stamp.radius, slack * texel_side) / stamp.radius,
+                _ => 1.0,
+            };
             if height_fade.is_nan() || height_fade <= 0.0 {
                 continue;
             }
@@ -1567,7 +1576,7 @@ mod tests {
             seed: 0,
             source: None,
         };
-        let laid = |side: u32, slack: f32| {
+        let laid = |side: u32, reach: Reach| {
             let g = UvGBuffer::new(&m, 0, side, side);
             let ctx = RasterCtx {
                 mesh: &m,
@@ -1580,13 +1589,15 @@ mod tests {
                 angle_fade: (90.0, 90.0),
                 shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
                 facing: Facing::Any,
-                reach: Reach::Round { slack },
+                reach,
             };
             footprint(&ctx, &stamp).iter().map(|(_, _, cover)| cover).sum::<f32>()
         };
         // 2 units over 32 texels: 0.31 radii a texel; over 128 texels: 0.08
-        assert!(laid(32, 0.75) > 0.5, "{}", laid(32, 0.75));
-        assert_eq!((laid(32, 0.0), laid(128, 0.75)), (0.0, 0.0));
+        for reach in [|slack| Reach::Round { slack }, |slack| Reach::Fading { eye: None, slack }] {
+            assert!(laid(32, reach(0.75)) > 0.5, "{}", laid(32, reach(0.75)));
+            assert_eq!((laid(32, reach(0.0)), laid(128, reach(0.75))), (0.0, 0.0));
+        }
     }
 
     #[test]
@@ -1658,7 +1669,7 @@ mod tests {
         assert!((top_plane - top_round).abs() < 1e-3 * top_plane, "the dab's own surface is the same: {top_plane} vs {top_round}");
         assert!((under_plane - top_plane).abs() < 0.02 * top_plane, "the plane reach lays the same disc on the sheet behind");
         assert!(under_round < 0.8 * under_plane && under_round > 0.0, "the sheet behind fades: {under_round} vs {under_plane}");
-        let (top_fading, under_fading, side_fading) = laid(Reach::Fading { eye: None });
+        let (top_fading, under_fading, side_fading) = laid(Reach::Fading { eye: None, slack: 0.0 });
         assert!((top_plane - top_fading).abs() < 1e-3 * top_plane, "the dab's own surface is the same: {top_plane} vs {top_fading}");
         assert!((under_fading - 0.5 * under_plane).abs() < 0.01 * under_plane, "half a radius off, half the cover: {under_fading} vs {under_plane}");
         assert!((side_fading - 0.5 * side_plane).abs() < 1e-3, "at every offset: {side_fading} vs {side_plane}");
@@ -1681,7 +1692,7 @@ mod tests {
             source: None,
         };
         let eye = Some(Vec3::Y * 4.0);
-        let read = |eye, at| Reach::Fading { eye }.read_at(&stamp, at);
+        let read = |eye, at| Reach::Fading { eye, slack: 0.0 }.read_at(&stamp, at);
         // on the plane every texel reads its own place
         assert!((read(eye, Vec3::X * 0.5) - Vec3::X * 0.5).length() < 1e-6);
         // a unit behind it, five from the eye, the ray crossed the plane at four fifths of the way; in front it goes on
