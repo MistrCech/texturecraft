@@ -65,6 +65,13 @@ fn pick_moved(ctx: &PickCtx, screen: Vec2, moved: Option<&Moved>) -> Option<Surf
     Some(SurfaceHit { pos, nrm, tri: hit.tri, uv: s.uv, material: ctx.mesh.material_of(hit.tri as usize).unwrap_or(0), screen })
 }
 
+/// [`pick`] with the view moved over the mesh by `by`, as the pen of a stroke's copy is ([`Stroke::moved_by`]); the hit's
+/// place and normal are given moved back, its triangle and UV are the mesh's own. `None` too when there is no way back.
+pub fn pick_from_moved(ctx: &PickCtx, screen: Vec2, by: Mat4) -> Option<SurfaceHit> {
+    let back = by.inverse();
+    back.is_finite().then(|| pick_moved(ctx, screen, Some(&Moved { by, back }))).flatten()
+}
+
 /// How a stroke's pen is moved on the mesh ([`Stroke::moved_by`]), and the way back.
 #[derive(Clone, Copy, Debug)]
 struct Moved {

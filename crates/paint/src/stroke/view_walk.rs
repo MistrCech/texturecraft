@@ -7,6 +7,10 @@
 //! from the view takes its stamps as close along it as one facing the view, while a step in depth (a rim, the walls of a
 //! hole smaller than the step, a silhouette) lays none for its depth.
 //!
+//! A tip facing the camera steps across the view instead, by its radius as wide as the view shows it at the last stamp's
+//! depth, however the surface there leans (measured: rows of small dabs over a surface leaning from the view ran out of
+//! step with the reference's otherwise).
+//!
 //! A pen put down beside the model steps from there on too, and lays its first stamp at the first of these steps that
 //! meets the model, not where it comes onto it. They are as long as at the depth where it does, measured across the view
 //! (measured on six projects: strokes that only skim an outline leave nothing, and most others start where this says).
@@ -14,6 +18,7 @@
 use texturecraft_geom::glam::{Vec2, Vec3};
 
 use super::{PickCtx, Stamp, Stroke, SurfaceHit, pen_ray, pick_moved, to_screen};
+use crate::brush::Alignment;
 
 /// Least cosine between the surface's normal and the view's ray a step is measured with: a steeper surface counts as
 /// this steep, as its plane says little about where the pen goes next (measured on seven projects: with 0.3 the strokes
@@ -134,10 +139,11 @@ impl Stroke {
         let Some(mut from) = stamp else { return };
 
         let Some(along) = (screen - at).try_normalize() else { return };
+        let faces_camera = self.settings.alignment == Alignment::Camera;
         while steps < MAX_STEPS {
             steps += 1;
             // up to the first stamp the steps count across the view, whatever the surface's tilt where the pen came onto it
-            let per_px = if self.count == 0 {
+            let per_px = if self.count == 0 || faces_camera {
                 across_view(ctx, along, from.pos).length()
             } else {
                 // a pen sampled by whole pixels goes in stairs: the way from the last stamp, not the stair's
@@ -344,6 +350,25 @@ mod tests {
                 // the same with few samples
                 let few = drag(&mesh, &camera, true, [edge - before * STEP / px, edge + 4.0 * STEP / px]);
                 assert!(((few[0].center.x + 0.5) / STEP - first).abs() < 0.02);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tip_facing_the_camera_steps_across_the_view_whatever_the_surface_leans() {
+        let camera = camera(true);
+        for depth in [0.0, 1.0, 5.0] {
+            let mesh = walls(&[([-1.0, 0.0], [1.0, -2.0 * depth])]);
+            let bvh = Bvh::new(&mesh);
+            let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(1000.0) };
+            let settings = BrushSettings { spacing: SPACING, alignment: Alignment::Camera, ..BrushSettings::default() };
+            let mut stroke = Stroke::new(&settings, &mesh).stepped_on_view();
+            stroke.radius = RADIUS;
+            let stamps: Vec<Stamp> = [450.0, 550.0].into_iter().flat_map(|x| stroke.add(&ctx, Vec2::new(x, 500.0), 1.0)).collect();
+            assert!(stamps.len() > 3, "{depth}: {}", stamps.len());
+            for pair in stamps.windows(2) {
+                let step = pair[1].center.x - pair[0].center.x;
+                assert!((step - STEP).abs() < 0.01 * STEP, "{depth}: {step}");
             }
         }
     }

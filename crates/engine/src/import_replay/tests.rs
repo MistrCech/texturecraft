@@ -192,6 +192,31 @@ fn symmetry_copies_apply_the_recorded_matrix() {
 }
 
 #[test]
+fn a_copy_of_a_tip_facing_the_camera_is_seen_from_the_moved_eye() {
+    // a roof, its ridge up the middle, seen from the left
+    let mut mesh = wall();
+    for p in &mut mesh.positions {
+        p.z = -1.5 * p.x.abs();
+    }
+    let view = Mat4::look_at_rh(Vec3::new(-2.0, 0.0, 2.0), Vec3::new(-0.5, 0.0, -0.75), Vec3::Y);
+    let projection = Mat4::perspective_rh_gl(40f32.to_radians(), 1.0, 0.1, 100.0);
+    let space = StrokeSpace::Mesh { view: view.to_cols_array(), projection: projection.to_cols_array() };
+    let mut s = stroke(space, &[[-0.05, 0.0], [0.05, 0.0]]);
+    s.copies = 1;
+    s.copy_matrix = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)).to_cols_array();
+    let mut job = mask_job(vec![s]);
+    (job.steps[0].brush.radius, job.steps[0].brush.alignment) = (0.4, TipAlignment::Camera);
+    let out = replay(&mesh, &[job]);
+    let covers = |x: u32| (0..RES).map(|y| mask_at(&out[0], x, y).1).collect::<Vec<f32>>();
+    assert!(covers(RES / 4)[RES as usize / 2] > 0.5);
+    for x in 0..RES / 2 {
+        for (left, right) in covers(x).into_iter().zip(covers(RES - 1 - x)) {
+            assert!((left - right).abs() < 0.02, "{x}: {left} {right}");
+        }
+    }
+}
+
+#[test]
 fn a_2d_view_stroke_walks_the_texture() {
     let mesh = wall();
     let out = replay(&mesh, &[mask_job(vec![stroke(StrokeSpace::Uv, &[[0.25, 0.5], [0.75, 0.5]])])]);
@@ -887,6 +912,17 @@ fn a_clone_lays_what_lies_at_its_offset_on_the_view() {
     // an offset past the wall: nothing is seen there, nothing is laid
     job.steps[0].strokes[0].clone = [0.9, 0.0];
     assert_eq!(red_at(&replay(&mesh, &[job])[0], c, c).1, 0.0);
+    // a symmetry copy sees with the view mirrored too: its offset points the other way
+    let mut job = cloning(camera(Vec3::Y), &[[-0.3, 0.0]], [0.2, 0.0]);
+    job.ground = vec![(Channel::BaseColor, ramp.clone())];
+    job.steps[0].strokes[0].copies = 1;
+    job.steps[0].strokes[0].copy_matrix = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)).to_cols_array();
+    let out = replay(&mesh, &[job]);
+    let left = c - (1.5 * shift).round() as u32;
+    for (x, seen) in [(left, left as f32 + shift), (RES - 1 - left, (RES - 1 - left) as f32 - shift)] {
+        let (red, cover) = red_at(&out[0], x, c);
+        assert!(cover > 0.95 && (red - there(seen)).abs() < 0.005, "{x}: {red} {cover}");
+    }
     // 2D view: the offset in the texture
     let mut job = cloning(StrokeSpace::Uv, &[[0.5, 0.5]], [-0.25, 0.0]);
     job.ground = vec![(Channel::BaseColor, ramp)];
@@ -1058,12 +1094,12 @@ fn replayed_dabs_reach_along_the_surface_and_live_painting_keeps_the_plane() {
     let set = wall_set(&mesh);
     let mut b = brush(0.1);
     let tip = Tip::of(&b).unwrap();
-    assert_eq!(raster_ctx(&set, &b, Vec3::Z, tip.shape()).reach, Reach::Round { slack: 0.75 });
+    assert_eq!(raster_ctx(&set, &b, Some(Vec3::Z), tip.shape()).reach, Reach::Round { slack: 0.75 });
     // painted at half the file's own resolution, its texels are half as wide as the ones here
     let half = SetMesh::new(&ReplayScene { texel: 0.5, ..ReplayScene::square(&set.mesh, 0, RES) }).unwrap();
-    assert_eq!(raster_ctx(&half, &b, Vec3::Z, tip.shape()).reach, Reach::Round { slack: 0.375 });
+    assert_eq!(raster_ctx(&half, &b, Some(Vec3::Z), tip.shape()).reach, Reach::Round { slack: 0.375 });
     b.alignment = TipAlignment::Camera;
-    assert_eq!(raster_ctx(&set, &b, Vec3::Z, tip.shape()).reach, Reach::Fading);
+    assert_eq!(raster_ctx(&set, &b, Some(Vec3::Z), tip.shape()).reach, Reach::Fading { eye: Some(Vec3::Z) });
     assert_eq!(Reach::default(), Reach::Plane);
 }
 
@@ -1307,7 +1343,7 @@ fn a_graph_stamped_into_small_dabs_is_read_prefiltered() {
     let set = wall_set(&mesh);
     let tip = Tip::of(&s.brush).unwrap();
     let dabs = path_dabs(&set, &s.brush, &tip, &s.paths[0]);
-    let places = dab_places(&set, &s.brush, &tip, &dabs);
+    let places = dab_places(&set, &s.brush, &tip, None, &dabs);
     let at = places[&set.index(c, c)];
     assert!((at.footprint - 1.0 / 12.8).abs() < 0.01, "{at:?}");
     // the stripes average out to their grey instead of reading as noise

@@ -49,5 +49,5 @@ pub use raster::{
 pub use ribbon::{Ribbon, RibbonTiling, rasterize_ribbon, rasterize_ribbon_at};
 pub use stamp_source::StampSource;
 pub use stencil::{StencilLevels, ViewStencil};
-pub use stroke::{PickCtx, Stamp, Stroke, SurfaceHit, nearest_surface_filtered, pick, pick_filtered};
+pub use stroke::{PickCtx, Stamp, Stroke, SurfaceHit, nearest_surface_filtered, pick, pick_filtered, pick_from_moved};
 pub use visibility::{DepthRaster, EyeDepth, screen_point};

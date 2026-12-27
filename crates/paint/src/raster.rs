@@ -262,10 +262,30 @@ pub enum Reach {
     /// what is left, so a stamp a few texels wide reaches deeper for its size than a wide one. The stamp's depth is not
     /// used. Off by default; for strokes replayed from an imported project, whose dabs reach so (measured).
     Round { slack: f32 },
-    /// The offset laid flat, the tip as wide at every height, its cover falling evenly with the texel's distance from
-    /// the stamp's plane to nothing one radius in front of it and behind it. The stamp's depth is not used. For strokes
-    /// replayed from an imported project whose tip faces the camera (measured).
-    Fading,
+    /// The tip thrown on the surfaces as a slide on a screen: each texel read where the ray to it from the `eye` crosses
+    /// the stamp's plane, the cover falling evenly with the way along that ray from the plane to nothing at one radius,
+    /// in front of it and behind it. Without an eye (a view without perspective) the rays run along the stamp's normal.
+    /// The stamp's depth is not used. For strokes replayed from an imported project whose tip faces the camera (measured
+    /// on six projects; at one's own resolution, laid along the normal, a row of small dabs slid off the reference's
+    /// where the surface turns from the view).
+    Fading { eye: Option<Vec3> },
+}
+
+impl Reach {
+    /// The offset from the stamp's centre at which `position` reads the tip: on the stamp's plane for [`Reach::Fading`],
+    /// the texel's own otherwise.
+    pub fn read_at(self, stamp: &Stamp, position: Vec3) -> Vec3 {
+        let offset = position - stamp.center;
+        let Reach::Fading { eye } = self else { return offset };
+        if let Some(eye) = eye {
+            let (to_plane, to_texel) = ((eye - stamp.center).dot(stamp.normal), (eye - position).dot(stamp.normal));
+            // a texel beside the eye or behind it lies on no ray through the plane
+            if to_plane > 0.0 && to_texel > to_plane * 0.01 {
+                return eye + (position - eye) * (to_plane / to_texel) - stamp.center;
+            }
+        }
+        offset - stamp.normal * offset.dot(stamp.normal)
+    }
 }
 
 /// The disc's width at a height of `x` radii off the stamp's plane is `(1 − x²)` to this power (measured together with
@@ -415,7 +435,7 @@ impl<'c, 'a> Scan<'c, 'a> {
 
         let extent = match context.reach {
             Reach::Plane => stamp.world_extent(),
-            Reach::Round { .. } | Reach::Fading => Vec3::splat(stamp.radius * stamp.depth.max(1.0) * GATHERED),
+            Reach::Round { .. } | Reach::Fading { .. } => Vec3::splat(stamp.radius * stamp.depth.max(1.0) * GATHERED),
         };
         triangles.clear();
         context.bvh.query_box(stamp.center - extent, stamp.center + extent, |triangle| triangles.push(triangle));
@@ -612,8 +632,9 @@ fn scan_triangle<T>(
             let b0 = 1.0 - b1 - b2;
             let position = *position_a * b0 + *position_b * b1 + *position_c * b2;
             let offset = position - stamp.center;
-            let mut local_x = offset.dot(stamp.tangent) / stamp.radius;
-            let mut local_y = offset.dot(stamp.bitangent) / stamp.radius;
+            let read_at = context.reach.read_at(stamp, position);
+            let mut local_x = read_at.dot(stamp.tangent) / stamp.radius;
+            let mut local_y = read_at.dot(stamp.bitangent) / stamp.radius;
             let flat_squared = local_x * local_x + local_y * local_y;
             // the round reach is never shorter than the flat one, so this bound holds for both
             if flat_squared > 2.0 {
@@ -624,7 +645,7 @@ fn scan_triangle<T>(
                 continue;
             }
 
-            let height_fade = if context.reach == Reach::Fading { 1.0 - offset.dot(stamp.normal).abs() / stamp.radius } else { 1.0 };
+            let height_fade = if matches!(context.reach, Reach::Fading { .. }) { 1.0 - offset.distance(read_at) / stamp.radius } else { 1.0 };
             if height_fade.is_nan() || height_fade <= 0.0 {
                 continue;
             }
@@ -1637,12 +1658,41 @@ mod tests {
         assert!((top_plane - top_round).abs() < 1e-3 * top_plane, "the dab's own surface is the same: {top_plane} vs {top_round}");
         assert!((under_plane - top_plane).abs() < 0.02 * top_plane, "the plane reach lays the same disc on the sheet behind");
         assert!(under_round < 0.8 * under_plane && under_round > 0.0, "the sheet behind fades: {under_round} vs {under_plane}");
-        let (top_fading, under_fading, side_fading) = laid(Reach::Fading);
+        let (top_fading, under_fading, side_fading) = laid(Reach::Fading { eye: None });
         assert!((top_plane - top_fading).abs() < 1e-3 * top_plane, "the dab's own surface is the same: {top_plane} vs {top_fading}");
         assert!((under_fading - 0.5 * under_plane).abs() < 0.01 * under_plane, "half a radius off, half the cover: {under_fading} vs {under_plane}");
         assert!((side_fading - 0.5 * side_plane).abs() < 1e-3, "at every offset: {side_fading} vs {side_plane}");
         assert!(side_round < side_plane, "off the centre the sheet behind nears the rim: {side_round} vs {side_plane}");
         assert_eq!(Reach::default(), Reach::Plane);
+    }
+
+    #[test]
+    fn fading_reach_reads_the_tip_along_the_rays_from_the_eye() {
+        let stamp = Stamp {
+            center: Vec3::ZERO,
+            normal: Vec3::Y,
+            tangent: Vec3::X,
+            bitangent: Vec3::Z,
+            radius: 1.0,
+            flow: 1.0,
+            hardness: 1.0,
+            depth: 1.0,
+            seed: 0,
+            source: None,
+        };
+        let eye = Some(Vec3::Y * 4.0);
+        let read = |eye, at| Reach::Fading { eye }.read_at(&stamp, at);
+        // on the plane every texel reads its own place
+        assert!((read(eye, Vec3::X * 0.5) - Vec3::X * 0.5).length() < 1e-6);
+        // a unit behind it, five from the eye, the ray crossed the plane at four fifths of the way; in front it goes on
+        assert!((read(eye, Vec3::new(0.5, -1.0, 0.0)) - Vec3::X * 0.4).length() < 1e-6);
+        assert!((read(eye, Vec3::new(0.3, 1.0, 0.3)) - Vec3::new(0.4, 0.0, 0.4)).length() < 1e-6);
+        // without an eye, beside it, behind it and with one behind the stamp: straight along the normal
+        for (eye, height) in [(None, -1.0), (eye, 4.0), (eye, 9.0), (Some(Vec3::Y * -4.0), -1.0)] {
+            assert!((read(eye, Vec3::new(0.5, height, 0.0)) - Vec3::X * 0.5).length() < 1e-6, "{eye:?} {height}");
+        }
+        // the other reaches take the texel's own offset
+        assert_eq!(Reach::Plane.read_at(&stamp, Vec3::splat(0.5)), Vec3::splat(0.5));
     }
 
     /// A mesh part mapped to the same UVs as another part (a mirrored/symmetric model): a

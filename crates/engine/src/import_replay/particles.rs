@@ -8,7 +8,7 @@ use texturecraft_import::replay::{ReplayBrush, ReplayParticles, ReplayStroke, Re
 use texturecraft_paint::particles::{ParticleDab, ParticleStroke, ParticleSurface, Physics, SurfacePoint, simulate};
 use texturecraft_paint::{Facing, RasterCtx, Stamp, StrokeCanvas, pick, rasterize};
 
-use super::{SetMesh, Tip, ViewCamera, mesh_dabs, raster_ctx, uv_dabs};
+use super::{Pens, SetMesh, Tip, ViewCamera, mesh_dabs, raster_ctx, uv_dabs};
 
 /// Spawn places along a stroke lie this far apart, in mesh units.
 pub const PATH_STEP: f32 = 0.01;
@@ -90,7 +90,7 @@ fn places(set: &SetMesh, brush: &ReplayBrush, stroke: &ReplayStroke) -> (Vec<Sur
             let Some(camera) = ViewCamera::new(view, projection, set.center, set.radius) else { return (points, path, None) };
             let ctx = set.pick_ctx(&camera);
             points.extend(stroke.points.iter().filter_map(|p| pick(&ctx, camera.screen(p.position))).map(|h| SurfacePoint { at: h.pos, normal: h.nrm }));
-            mesh_dabs(set, &brush, &tip, &plain, &camera, false, |dabs| path.extend(dabs.iter().map(on)));
+            mesh_dabs(set, &brush, &tip, &plain, &camera, Pens::Recorded, |dabs, _| path.extend(dabs.iter().map(on)));
             // the view looks down its −z
             let view = Vec3::new(-view[2], -view[6], -view[10]);
             (points, path, view.is_finite().then_some(view))
@@ -121,7 +121,7 @@ pub(super) fn lay(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, particles: &Rep
     let surface = ParticleSurface { mesh: &set.mesh, bvh: &set.bvh, texel: set.world_per_texel, gap: EDGE_SAMPLES * samples * set.world_per_texel };
     let particle_stroke = ParticleStroke { points: &points, path: &path, path_step: PATH_STEP, seed: stroke.seed, view };
     let dab = ParticleDab { radius: set.mesh_radius(brush), flow: brush.flow, flow_jitter: brush.flow_jitter, hardness: tip.hardness };
-    let ctx = RasterCtx { facing: Facing::Any, ..raster_ctx(set, brush, set.center, tip.shape()) };
+    let ctx = RasterCtx { facing: Facing::Any, ..raster_ctx(set, brush, None, tip.shape()) };
     let mut batch = Vec::with_capacity(BATCH);
     simulate(&surface, &physics(particles), &particle_stroke, &dab, |d| {
         batch.push(d);

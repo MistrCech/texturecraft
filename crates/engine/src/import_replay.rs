@@ -8,13 +8,14 @@
 //!   off-centre projection shifted out, its near plane kept) on a view [`VIEWPORT_HEIGHT`] pixels high; the pen's
 //!   points feed a [`texturecraft_paint::Stroke`] (picking, lazy mouse, jitter drawn from the stroke's seed as the
 //!   file's app draws it), picking only the set's own triangles (measured: a pen landing on every set's paints where the
-//!   reference has nothing); the step to each next dab measured on the tangent plane at the last one and walked on the
-//!   view ([`Stroke::stepped_on_view`], measured on five projects: counted along the line in space between the pen's
-//!   hits, every bolt hole a small brush crossed took a pile of dabs for its depth, and counted on the view alone, a
-//!   wall turned from the view took too few); a dab with no direction to follow turned so its up looks straight up on
-//!   the recorded view, roll included (measured: a logo stamped on a surface tilted across and up the view sat 2° off
-//!   with the view's up projected along the normal, the error of the project 18 % lower level); a size on the texture
-//!   in the UVs of the tile where the stroke starts, at the density of the triangle there.
+//!   reference has nothing); the step to each next dab measured on the tangent plane at the last one (across the view
+//!   for a tip facing the camera) and walked on the view ([`Stroke::stepped_on_view`], measured on five projects:
+//!   counted along the line in space between the pen's hits, every bolt hole a small brush crossed took a pile of
+//!   dabs for its depth, and counted on the view alone, a wall turned from the view took too few); a dab with no
+//!   direction to follow turned so its up looks straight up on the recorded view, roll included (measured: a logo
+//!   stamped on a surface tilted across and up the view sat 2° off with the view's up projected along the normal, the
+//!   error of the project 18 % lower level); a size on the texture in the UVs of the tile where the stroke starts, at
+//!   the density of the triangle there.
 //!   A tip aligned to the texture's axes is laid flat on the texture instead, where the pen's dabs lie ([`on_texture`]).
 //! - **2D view**: dabs walked along the path in the view's UVs, at the texels of the tile the stroke starts on, each
 //!   laid in the texels of the tile it lands on at that tile's size, jittered from the stroke's seed, laid on every
@@ -41,7 +42,9 @@
 //! - **Clone**: laid as paint; each texel takes what lies on the stroke's view at the recorded offset from it (3D view:
 //!   on the surface the camera sees there; 2D view: at that place of the texture), from the job's ground with what its
 //!   earlier strokes laid over it, read between texels ([`cloned_from`], [`commit_clone`]). Nothing where the view shows
-//!   no surface there.
+//!   no surface there. A symmetry copy in the 3D view is a stroke of its own after the recorded one and takes its values
+//!   from the view moved with it, on its own side of the mesh (measured on two projects' seams: read on the recorded
+//!   view, a copy past the model's middle took what that view shows in front of it).
 //! - **Path strokes** (curves on the mesh, no view): dabs walked along the stored cubic curve by its length in the
 //!   mesh's space, the first on the first anchor, each next `spacing × diameter` further, none forced onto the last
 //!   (measured to 0.02 texels on flat paths); each dab where the curve's normal through its place meets the surface,
@@ -59,9 +62,9 @@
 //! - **Particles**: a particle brush's strokes lay the dabs of their particles ([`particles`]).
 //! - Dabs reach every surface in their volume whatever the view sees (measured: nothing occludes), a surface lying off
 //!   the dab's plane fading out with its distance from it, counted from [`REACH_SLACK`] of a texel ([`Reach::Round`];
-//!   [`Reach::Fading`] for a tip facing the camera), faded by the turn from the dab's normal as the brush's culling
-//!   says ([`Facing::Fade`]); each stroke is laid on its own and committed with the effect's opacity ("over" for paint,
-//!   coverage lowered for the eraser).
+//!   a tip facing the camera is thrown along the view's rays, [`Reach::Fading`]), faded by the turn from the dab's
+//!   normal as the brush's culling says ([`Facing::Fade`]); each stroke is laid on its own and committed with the
+//!   effect's opacity ("over" for paint, coverage lowered for the eraser).
 //!
 //! Everything runs on rayon; no files, threads or clocks, so it works in the web build.
 
@@ -668,7 +671,10 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
             .map_while(|(step, r)| r.as_ref().ok().map(|r| (step, r)))
             .filter_map(|(step, r)| r.paint.as_ref().map(|p| (step, &r.tip, p)))
             .flat_map(|(step, tip, paint)| {
-                let strokes = step.strokes.iter().map(move |s| Piece { step, tip, paint, what: Laying::Stroke(s) });
+                let strokes = step.strokes.iter().flat_map(move |s| {
+                    let copies = copies_apart(step, s).into_iter().map(move |by| Laying::Copy(s, by));
+                    std::iter::once(Laying::Stroke(s)).chain(copies).map(move |what| Piece { step, tip, paint, what })
+                });
                 strokes.chain(step.paths.iter().map(move |p| Piece { step, tip, paint, what: Laying::Path(p) }))
             })
             .collect();
@@ -696,12 +702,17 @@ fn replay_job(set: &SetMesh, job: &ReplayJob, stop: &(dyn Fn() -> bool + Sync)) 
                 if stop() {
                     return Err("cancelled".into());
                 }
-                let Laid { canvas, places, from } = take(&mut laid)?;
-                if canvas.dirty.is_empty() {
+                if step.mode == PaintMode::Clone {
+                    for _ in 0..=copies_apart(step, stroke).len() {
+                        let Laid { canvas, from, .. } = take(&mut laid)?;
+                        if !canvas.dirty.is_empty() {
+                            commit_clone(&mut pixels, set, job, step, &canvas, &from);
+                        }
+                    }
                     continue;
                 }
-                if step.mode == PaintMode::Clone {
-                    commit_clone(&mut pixels, set, job, step, &canvas, &from);
+                let Laid { canvas, places, .. } = take(&mut laid)?;
+                if canvas.dirty.is_empty() {
                     continue;
                 }
                 match (&paint.projection, job.target) {
@@ -779,9 +790,31 @@ struct Piece<'a> {
     what: Laying<'a>,
 }
 
+#[derive(Clone, Copy)]
 enum Laying<'a> {
+    /// With its symmetry copies, unless those are laid on their own ([`copies_apart`]).
     Stroke(&'a ReplayStroke),
+    /// One symmetry copy of a stroke, its pen and view moved by the matrix.
+    Copy(&'a ReplayStroke, Mat4),
     Path(&'a ReplayPath),
+}
+
+/// The symmetry copies of a stroke laid each on its own: a clone stroke's laid on the mesh in the 3D view, which each
+/// take their values from their own view.
+fn copies_apart(step: &ReplayStep, stroke: &ReplayStroke) -> Vec<Mat4> {
+    let on_mesh = matches!(stroke.space, StrokeSpace::Mesh { .. }) && step.brush.alignment != TipAlignment::Uv;
+    let apart = step.mode == PaintMode::Clone && on_mesh && step.particles.is_none();
+    if apart { symmetry(stroke) } else { Vec::new() }
+}
+
+/// The pens that lay a 3D-view stroke's dabs.
+#[derive(Clone, Copy)]
+enum Pens {
+    Recorded,
+    /// The recorded one and its symmetry copies.
+    All,
+    /// The recorded one moved by the matrix, alone.
+    Moved(Mat4),
 }
 
 /// A laid stroke or path: its coverage, and where its texels read the step's sources (by texel index; empty: texel for
@@ -803,13 +836,18 @@ impl Piece<'_> {
             canvas = canvas.keep_places();
         }
         let places = match self.what {
-            Laying::Stroke(stroke) => {
+            Laying::Stroke(stroke) | Laying::Copy(stroke, _) => {
+                let pens = match self.what {
+                    Laying::Copy(_, by) => Pens::Moved(by),
+                    _ if clone => Pens::Recorded,
+                    _ => Pens::All,
+                };
                 // a material with its own coverage is a stamp: read in the square of the last dab reaching the texel
                 let stamped = sources.stamps() && step.particles.is_none() && step.placed.is_none();
                 let places = match stamped.then(|| lay_stamped_stroke(set, &step.brush, tip, stroke, &mut canvas)).flatten() {
                     Some(places) => places,
                     None => {
-                        lay_stroke(set, step, tip, stroke, &mut canvas);
+                        lay_stroke(set, step, tip, stroke, pens, &mut canvas);
                         HashMap::new()
                     }
                 };
@@ -829,16 +867,17 @@ impl Piece<'_> {
                 }
                 None => {
                     let dabs = path_dabs(set, &step.brush, tip, path);
-                    lay_dabs(set, &step.brush, tip, 0, set.center, &dabs, &mut canvas);
+                    lay_dabs(set, &step.brush, tip, 0, None, &dabs, &mut canvas);
                     match sources.is_empty() {
                         true => HashMap::new(),
-                        false => dab_places(set, &step.brush, tip, &dabs),
+                        false => dab_places(set, &step.brush, tip, None, &dabs),
                     }
                 }
             },
         };
         let from = match self.what {
-            Laying::Stroke(stroke) if clone => cloned_from(set, stroke, &canvas),
+            Laying::Stroke(stroke) if clone => cloned_from(set, stroke, None, &canvas),
+            Laying::Copy(stroke, by) if clone => cloned_from(set, stroke, Some(by), &canvas),
             _ => HashMap::new(),
         };
         Laid { canvas, places, from }
@@ -846,10 +885,13 @@ impl Piece<'_> {
 }
 
 /// Where each texel `canvas` painted takes a clone stroke's values from, in texels (a texel's middle at .5): at the
-/// stroke's offset from it on the stroke's view, on the surface seen there. Texels whose place shows no surface are left
-/// out.
-fn cloned_from(set: &SetMesh, stroke: &ReplayStroke, canvas: &StrokeCanvas) -> HashMap<usize, Vec2> {
-    let on = OnView::of(set, stroke);
+/// stroke's offset from it on the stroke's view, on the surface seen there; the view moved by `moved` for a symmetry
+/// copy. Texels whose place shows no surface are left out.
+fn cloned_from(set: &SetMesh, stroke: &ReplayStroke, moved: Option<Mat4>, canvas: &StrokeCanvas) -> HashMap<usize, Vec2> {
+    let on = match (OnView::of(set, stroke), moved) {
+        (OnView::Mesh(set, view_projection), Some(by)) => OnView::Mesh(set, view_projection * by.inverse()),
+        (on, _) => on,
+    };
     let camera = match &stroke.space {
         StrokeSpace::Mesh { view, projection } => match ViewCamera::new(view, projection, set.center, set.radius) {
             Some(camera) => Some(camera),
@@ -869,7 +911,14 @@ fn cloned_from(set: &SetMesh, stroke: &ReplayStroke, canvas: &StrokeCanvas) -> H
             texels(tile).filter(|&(x, y)| canvas.alpha.get(x, y)[0] > 0).filter_map(|(x, y)| {
                 let at = on.at(canvas, x, y)?;
                 let uv = match &pick {
-                    Some((camera, ctx)) => texturecraft_paint::pick(ctx, camera.screen((at + shift).to_array()))?.uv * Vec2::new(w as f32, h as f32),
+                    Some((camera, ctx)) => {
+                        let screen = camera.screen((at + shift).to_array());
+                        let seen = match moved {
+                            Some(by) => texturecraft_paint::pick_from_moved(ctx, screen, by),
+                            None => texturecraft_paint::pick(ctx, screen),
+                        };
+                        seen?.uv * Vec2::new(w as f32, h as f32)
+                    }
                     // the 2D view's points have V down
                     None => set.uv_texel(Vec2::new(at.x, 1.0 - at.y) + shift),
                 };
@@ -1081,8 +1130,8 @@ fn axes_of(right: [f32; 2], up: [f32; 2]) -> Option<[[f32; 2]; 2]> {
 /// `0.5 + offset·x / 2r` along the tip's columns, `0.5 + offset·y / 2r` down its rows (measured replay rule). Each
 /// texel's size in the square is how far the place moves to its neighbours in the same dab (the nearer of the two along
 /// each axis, the larger axis): a material stamped into a dab a few texels wide is read prefiltered, as a GPU reads a
-/// minified texture, not point-sampled into noise.
-fn dab_places(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, dabs: &[Stamp]) -> HashMap<usize, Place> {
+/// minified texture, not point-sampled into noise. `eye` as in [`raster_ctx`].
+fn dab_places(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, eye: Option<Vec3>, dabs: &[Stamp]) -> HashMap<usize, Place> {
     let mut places = HashMap::new();
     let mut dab: HashMap<(u32, u32), [f32; 2]> = HashMap::new();
     for d in dabs {
@@ -1090,9 +1139,9 @@ fn dab_places(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, dabs: &[Stamp]) -> 
             continue;
         }
         dab.clear();
-        let texels = placed_footprint(&raster_ctx(set, brush, set.center, tip.shape_of(d.seed, 0)), d);
-        for (x, y, (_, place)) in texels {
-            let off = place - d.center;
+        let ctx = raster_ctx(set, brush, eye, tip.shape_of(d.seed, 0));
+        for (x, y, (_, place)) in placed_footprint(&ctx, d) {
+            let off = ctx.reach.read_at(d, place);
             let (u, v) = (0.5 + off.dot(d.tangent) / (2.0 * d.radius), 0.5 - off.dot(d.bitangent) / (2.0 * d.radius));
             dab.insert((x, y), [u, v]);
         }
@@ -1189,15 +1238,15 @@ fn commit(pixels: &mut PixelStore, set: &SetMesh, target: ReplayTarget, step: &R
     }
 }
 
-/// Lays one stroke's dabs into `canvas`.
-fn lay_stroke(set: &SetMesh, step: &ReplayStep, tip: &Tip, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) {
+/// Lays one stroke's dabs into `canvas`, those of `pens` in the 3D view.
+fn lay_stroke(set: &SetMesh, step: &ReplayStep, tip: &Tip, stroke: &ReplayStroke, pens: Pens, canvas: &mut StrokeCanvas) {
     if let Some(p) = &step.particles {
         return particles::lay(set, &step.brush, tip, p, stroke, canvas);
     }
     match &stroke.space {
         StrokeSpace::Mesh { view, projection } => {
             if let Some(camera) = ViewCamera::new(view, projection, set.center, set.radius) {
-                lay_mesh_stroke(set, &step.brush, tip, stroke, &camera, canvas);
+                lay_mesh_stroke(set, &step.brush, tip, stroke, &camera, pens, canvas);
             }
         }
         StrokeSpace::Uv => lay_uv_stroke(set, &step.brush, tip, stroke, canvas),
@@ -1322,6 +1371,11 @@ impl ViewCamera {
         Some(ViewCamera { orbit, viewport: Vec2::new(VIEWPORT_HEIGHT * aspect, VIEWPORT_HEIGHT), aspect, roll, shift })
     }
 
+    /// Where the view's rays come from; `None` for one without perspective.
+    fn eye(&self) -> Option<Vec3> {
+        (!self.orbit.ortho).then(|| self.orbit.eye())
+    }
+
     /// The height the view spans, in the mesh's units, at the orbit camera's distance.
     fn view_height(&self) -> f32 {
         2.0 * self.orbit.distance * (self.orbit.fov.to_radians() * 0.5).tan()
@@ -1366,25 +1420,26 @@ fn seeded(brush: &ReplayBrush, stroke: &ReplayStroke) -> SeededJitter {
 const REACH_SLACK: f32 = 0.75;
 
 /// The rasteriser's view of the set for `shape`: every surface in a dab's round reach (measured: a surface lying off
-/// the dab's plane fades out; a tip facing the camera keeps its width there and loses cover), faded as the brush culls.
-fn raster_ctx<'a>(set: &'a SetMesh, brush: &ReplayBrush, eye: Vec3, shape: Shape<'a>) -> RasterCtx<'a> {
+/// the dab's plane fades out; a tip facing the camera is thrown on it from the `eye`), faded as the brush culls. Without
+/// an `eye` (a view without perspective, the 2D view, a path) such a tip is laid along the dab's normal.
+fn raster_ctx<'a>(set: &'a SetMesh, brush: &ReplayBrush, eye: Option<Vec3>, shape: Shape<'a>) -> RasterCtx<'a> {
     RasterCtx {
         mesh: &set.mesh,
         bvh: &set.bvh,
         gbuf: &set.gbuf,
         material: set.material,
         depth: None,
-        eye,
+        eye: eye.unwrap_or(set.center),
         backface_culling: false,
         angle_fade: (90.0, 90.0),
         shape,
         facing: facing(brush),
-        reach: if brush.alignment == TipAlignment::Camera { Reach::Fading } else { Reach::Round { slack: REACH_SLACK * set.texel } },
+        reach: if brush.alignment == TipAlignment::Camera { Reach::Fading { eye } } else { Reach::Round { slack: REACH_SLACK * set.texel } },
     }
 }
 
 /// Lays mesh-space `dabs` into `canvas`, each with its stamp of the tip's cycle.
-fn lay_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, start: usize, eye: Vec3, dabs: &[Stamp], canvas: &mut StrokeCanvas) {
+fn lay_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, start: usize, eye: Option<Vec3>, dabs: &[Stamp], canvas: &mut StrokeCanvas) {
     for (shape, group) in tip.by_stamp(dabs, start, |d| d.seed) {
         rasterize(canvas, &raster_ctx(set, brush, eye, shape), &group);
     }
@@ -1395,38 +1450,47 @@ fn lay_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, start: usize, eye: Ve
 /// for any other 2D-view stroke and without a camera: nothing laid.
 fn lay_stamped_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) -> Option<HashMap<usize, Place>> {
     let StrokeSpace::Mesh { view, projection } = &stroke.space else {
-        return lies_on_mesh(brush).then(|| dab_places(set, brush, tip, &lay_uv_stroke_on_mesh(set, brush, tip, stroke, canvas)));
+        return lies_on_mesh(brush).then(|| dab_places(set, brush, tip, None, &lay_uv_stroke_on_mesh(set, brush, tip, stroke, canvas)));
     };
     let camera = ViewCamera::new(view, projection, set.center, set.radius)?;
     if brush.alignment == TipAlignment::Uv {
         let dabs = on_texture(set, brush, tip, stroke, &camera);
         return Some(uv_places(set, &lay_uv_dabs(set, tip, stroke, dabs, canvas)));
     }
-    let (eye, start) = (camera.orbit.eye(), tip.start(stroke.seed));
-    let mut all = Vec::new();
-    mesh_dabs(set, brush, tip, stroke, &camera, true, |dabs| {
+    let start = tip.start(stroke.seed);
+    let mut places = HashMap::new();
+    mesh_dabs(set, brush, tip, stroke, &camera, Pens::All, |dabs, eye| {
         lay_dabs(set, brush, tip, start, eye, dabs, canvas);
-        all.extend_from_slice(dabs);
+        places.extend(dab_places(set, brush, tip, eye, dabs));
     });
-    Some(dab_places(set, brush, tip, &all))
+    Some(places)
 }
 
 /// A 3D-view stroke through TextureCraft's [`Stroke`], fed point by point, dabs laid batch by batch; those of a tip
 /// aligned to the texture's axes on the texture.
-fn lay_mesh_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, camera: &ViewCamera, canvas: &mut StrokeCanvas) {
+fn lay_mesh_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, camera: &ViewCamera, pens: Pens, canvas: &mut StrokeCanvas) {
     if brush.alignment == TipAlignment::Uv {
         lay_uv_dabs(set, tip, stroke, on_texture(set, brush, tip, stroke, camera), canvas);
         return;
     }
-    let (eye, start) = (camera.orbit.eye(), tip.start(stroke.seed));
-    mesh_dabs(set, brush, tip, stroke, camera, true, |dabs| lay_dabs(set, brush, tip, start, eye, dabs, canvas));
+    let start = tip.start(stroke.seed);
+    mesh_dabs(set, brush, tip, stroke, camera, pens, |dabs, eye| lay_dabs(set, brush, tip, start, eye, dabs, canvas));
 }
 
 /// A 3D-view stroke's dabs through TextureCraft's [`Stroke`], fed point by point, handed to `lay` in order batch by
-/// batch; each batch's symmetry copies after its originals when `copies`. A stroke that never moves lays nothing when
-/// its tip follows the path: there is no way to follow (measured: a zipper stamp clicked once with its symmetry copy
-/// leaves nothing in the reference's result, on one project).
-fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, camera: &ViewCamera, copies: bool, mut lay: impl FnMut(&[Stamp])) {
+/// batch with the eye they are seen from ([`ViewCamera::eye`]): the dabs of `pens`, each batch's symmetry copies after
+/// its originals, seen from the eye moved with them. A stroke that never moves lays nothing when its tip follows the
+/// path: there is no way to follow (measured: a zipper stamp clicked once with its symmetry copy leaves nothing in the
+/// reference's result, on one project).
+fn mesh_dabs(
+    set: &SetMesh,
+    brush: &ReplayBrush,
+    tip: &Tip,
+    stroke: &ReplayStroke,
+    camera: &ViewCamera,
+    pens: Pens,
+    mut lay: impl FnMut(&[Stamp], Option<Vec3>),
+) {
     if brush.follow && stroke.points.windows(2).all(|w| w[0].position == w[1].position) {
         return;
     }
@@ -1455,8 +1519,12 @@ fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStrok
     let mut pen = Stroke::new(&settings, &set.mesh).seeded(seeded(brush, stroke)).level_with(camera.right()).stepped_on_view();
     pen.radius = radius * size_scale;
     // a copy's pen goes over the mesh on its own
-    let mut copies: Vec<(Mat4, Stroke)> =
-        if copies { symmetry(stroke).into_iter().filter_map(|m| Some((m, pen.clone().moved_by(m)?))).collect() } else { Vec::new() };
+    let (recorded, copies) = match pens {
+        Pens::Recorded => (true, Vec::new()),
+        Pens::All => (true, symmetry(stroke)),
+        Pens::Moved(by) => (false, vec![by]),
+    };
+    let mut copies: Vec<(Mat4, Stroke)> = copies.into_iter().filter_map(|m| Some((m, pen.clone().moved_by(m)?))).collect();
     let mut laid = 0usize;
     for points in stroke.points.chunks(POINTS_PER_BATCH) {
         let walk = |pen: &mut Stroke| -> Vec<Stamp> {
@@ -1464,12 +1532,17 @@ fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStrok
             pen.stamps.clear();
             dabs
         };
-        let mut dabs = walk(&mut pen);
-        for (m, pen) in &mut copies {
-            dabs.extend(walk(pen).iter().filter_map(|d| copied(d, m)));
+        let eye = camera.eye();
+        if recorded {
+            let dabs = walk(&mut pen);
+            laid = laid.saturating_add(dabs.len());
+            lay(&dabs, eye);
         }
-        laid = laid.saturating_add(dabs.len());
-        lay(&dabs);
+        for (m, pen) in &mut copies {
+            let dabs: Vec<Stamp> = walk(pen).iter().filter_map(|d| copied(d, m)).collect();
+            laid = laid.saturating_add(dabs.len());
+            lay(&dabs, eye.map(|eye| m.project_point3(eye)));
+        }
         if laid > MAX_DABS {
             break;
         }
@@ -1485,7 +1558,7 @@ fn mesh_dabs(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStrok
 fn on_texture(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, camera: &ViewCamera) -> Vec<UvStamp> {
     let (right, forward) = (camera.right(), camera.orbit.forward());
     let mut out = Vec::new();
-    mesh_dabs(set, brush, tip, stroke, camera, false, |dabs| {
+    mesh_dabs(set, brush, tip, stroke, camera, Pens::Recorded, |dabs, _| {
         out.extend(dabs.iter().filter_map(|d| {
             let hit = set.bvh.nearest(d.center, d.radius.max(set.world_per_texel), &|_| true)?;
             let radius = d.radius / set.world_per_texel_on(hit.tri as usize)?;
@@ -1579,7 +1652,7 @@ fn lies_on_mesh(brush: &ReplayBrush) -> bool {
 /// do, to a hundredth of a degree, and two stripes sized on the view come nearer the reference laid this way.
 fn lay_uv_stroke_on_mesh(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) -> Vec<Stamp> {
     let dabs = uv_dabs_on_mesh(set, brush, tip, stroke);
-    lay_dabs(set, brush, tip, tip.start(stroke.seed), set.center, &dabs, canvas);
+    lay_dabs(set, brush, tip, tip.start(stroke.seed), None, &dabs, canvas);
     dabs
 }
 
@@ -2030,8 +2103,7 @@ fn smudge_stroke(set: &SetMesh, step: &ReplayStep, tip: &Tip, stroke: &ReplayStr
     match &stroke.space {
         StrokeSpace::Mesh { view, projection } => {
             let Some(camera) = ViewCamera::new(view, projection, set.center, set.radius) else { return };
-            let eye = camera.orbit.eye();
-            mesh_dabs(set, brush, tip, stroke, &camera, false, |dabs| {
+            mesh_dabs(set, brush, tip, stroke, &camera, Pens::Recorded, |dabs, eye| {
                 for d in dabs {
                     let texels = footprint(&raster_ctx(set, brush, eye, tip.shape_of(d.seed, start)), d);
                     smudge(texel_under(set, d.center, 2.0 * d.radius).map(|texel| SmudgeDab { texels, texel, center: d.center, radius: d.radius }));
