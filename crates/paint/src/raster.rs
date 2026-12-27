@@ -1331,6 +1331,35 @@ mod tests {
     }
 
     #[test]
+    fn a_2d_view_stamp_lies_along_the_meshs_tangent_or_the_textures_u() {
+        // a wall facing +Z with the texture's u along x, or against it, its stored tangents turned by 10° at one side only
+        for flip in [1.0f32, -1.0] {
+            let p = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+            let uv = |x: f32, y: f32| Vec2::new(0.5 + flip * (x - 0.5), 1.0 - y);
+            let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+            let mut m = Mesh::from_parts(
+                corners.map(|(x, y)| p(x, y)).to_vec(),
+                Some(vec![Vec3::Z; 4]),
+                corners.map(|(x, y)| uv(x, y)).to_vec(),
+                vec![0, 1, 2, 0, 2, 3],
+                "m",
+            )
+            .unwrap();
+            let (sin, cos) = 10f32.to_radians().sin_cos();
+            m.tangents = corners.map(|(x, _)| if x > 0.5 { Vec3::new(flip * cos, sin, 0.0) } else { Vec3::X * flip }.extend(flip)).to_vec();
+            let gbuf = UvGBuffer::new(&m, 0, 64, 64);
+            let stamp = |angle| UvStamp { clip: None, center: uv(0.75, 0.5), radius: 0.1, angle, flow: 1.0, hardness: 1.0, seed: 0, source: None };
+            let turn = |v: Vec3| (v.y).atan2(v.x * flip).to_degrees();
+            let (flat, along) = (stamp(0.0).on_mesh(&m, &gbuf, 1.0).unwrap(), stamp(0.0).along_tangent(&m, &gbuf, 1.0).unwrap());
+            assert!(turn(flat.tangent).abs() < 0.01 && (turn(along.tangent) - 7.5).abs() < 0.3, "{flip}: {} {}", turn(flat.tangent), turn(along.tangent));
+            assert_eq!(flat.center, along.center);
+            assert!(flat.bitangent.y > 0.99 && along.bitangent.y > 0.98, "up as the texture shows it, on a mirrored island too");
+            let turned = stamp(30.0).along_tangent(&m, &gbuf, 1.0).unwrap();
+            assert!((turn(turned.tangent) - 37.5).abs() < 0.3, "{flip}: {}", turn(turned.tangent));
+        }
+    }
+
+    #[test]
     fn one_stamp_on_a_plane_paints_a_disc() {
         let mesh = primitives::plane(2.0, 8);
         let bvh = Bvh::new(&mesh);
@@ -2103,6 +2132,21 @@ impl UvStamp {
     /// (turned by its angle), its radius `world_per_uv` mesh units per unit of texture. For laying a 2D-view stamp
     /// where only the mesh can say where it goes, such as a symmetry copy. `None` off the texture set.
     pub fn on_mesh(&self, mesh: &Mesh, gbuf: &UvGBuffer, world_per_uv: f32) -> Option<Stamp> {
+        self.placed(mesh, gbuf, world_per_uv, |_, along_u, up| (along_u, up))
+    }
+
+    /// [`UvStamp::on_mesh`] with the mesh's own tangent there, interpolated between the vertices, as the tip's x: it
+    /// turns from the texture's where neighbouring triangles' textures run differently. The tip reads in the texture
+    /// as it lies there, on a mirrored island too.
+    pub fn along_tangent(&self, mesh: &Mesh, gbuf: &UvGBuffer, world_per_uv: f32) -> Option<Stamp> {
+        self.placed(mesh, gbuf, world_per_uv, |surface, _, up| {
+            let across = surface.nrm.cross(surface.tangent.truncate());
+            (surface.tangent.truncate(), if across.dot(up) < 0.0 { -across } else { across })
+        })
+    }
+
+    /// The stamp on the mesh: `axes` gives the unturned tip's x and up from the surface there and the texture's own.
+    fn placed(&self, mesh: &Mesh, gbuf: &UvGBuffer, world_per_uv: f32, axes: impl Fn(&Surface, Vec3, Vec3) -> (Vec3, Vec3)) -> Option<Stamp> {
         let (w, h) = (gbuf.width, gbuf.height);
         let (x, y) = (self.center.x * w as f32, self.center.y * h as f32);
         if !(x >= 0.0 && y >= 0.0 && x < w as f32 && y < h as f32) {
@@ -2125,9 +2169,11 @@ impl UvStamp {
         let normal = surface.nrm.try_normalize()?;
         let flat = |v: Vec3| (v - normal * normal.dot(v)).try_normalize();
         // texel rows run down: the tip's up is against v
-        let (right, up) = (flat(along_u)?, flat(-along_v)?);
+        let (right, up) = axes(&surface, along_u, -along_v);
+        let (right, up) = (flat(right)?, flat(up)?);
         let (sin, cos) = self.angle.to_radians().sin_cos();
         let tangent = (right * cos + up * sin).try_normalize()?;
+        let side = if normal.cross(right).dot(up) < 0.0 { -1.0 } else { 1.0 };
         let radius = self.radius * world_per_uv;
         // the surface is the one under the texel's middle, the centre anywhere within the texel
         let (du, dv) = (self.center.x - (x.floor() + 0.5) / w as f32, self.center.y - (y.floor() + 0.5) / h as f32);
@@ -2135,7 +2181,7 @@ impl UvStamp {
             center: surface.pos + along_u * du + along_v * dv,
             normal,
             tangent,
-            bitangent: normal.cross(tangent),
+            bitangent: normal.cross(tangent) * side,
             radius,
             flow: self.flow,
             hardness: self.hardness,

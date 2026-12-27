@@ -20,8 +20,8 @@
 //!   laid in the texels of the tile it lands on at that tile's size, jittered from the stroke's seed, laid on every
 //!   texel they reach, between the islands too, by [`texturecraft_paint::rasterize_uv_unclipped`] (measured: a blurred
 //!   mask over a narrow island of one mesh reaches its full value at the island's border only with the paint past it).
-//!   A tip not aligned to the texture's axes, its size in the mesh's units, is laid on the mesh instead, as the 3D view
-//!   lays it, at the surface under each of those dabs ([`uv_dabs_on_mesh`]).
+//!   A tip not aligned to the texture's axes is laid on the mesh instead, as the 3D view lays it, at the surface under
+//!   each of those dabs and along the mesh's own tangent there ([`uv_dabs_on_mesh`]).
 //! - **Symmetry**: copies of either view's dabs are the recorded matrix applied once more per copy. A 3D-view copy is
 //!   the recorded pen moved over the mesh, laid on what its own ray meets first (measured: on a mesh whose halves
 //!   differ, the dabs moved from where the recorded pen met it lay off the reference's); a 2D-view copy is a 2D-view
@@ -1558,15 +1558,17 @@ fn lay_uv_stroke(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayS
     lay_uv_dabs(set, tip, stroke, uv_dabs(set, brush, tip, stroke), canvas);
 }
 
-/// Whether a 2D-view stroke's dabs are laid on the mesh: the tip not aligned to the texture's axes, its size in the
-/// mesh's units.
+/// Whether a 2D-view stroke's dabs are laid on the mesh: the tip not aligned to the texture's axes, whatever its size
+/// is measured in.
 fn lies_on_mesh(brush: &ReplayBrush) -> bool {
-    brush.alignment != TipAlignment::Uv && brush.size_space == SizeSpace::Object
+    brush.alignment != TipAlignment::Uv
 }
 
 /// Lays a 2D-view stroke whose tip lies on the mesh ([`lies_on_mesh`]): its dabs and their symmetry copies, returned.
 /// Measured on two projects: a cone of height laid from the 2D view reached the islands beside the dab's own, as far as
-/// a ball about its place on the mesh; and where it changed a head's painted occlusion the error halved.
+/// a ball about its place on the mesh; and where it changed a head's painted occlusion the error halved. On a third
+/// the labels stamped from the 2D view, sized on the texture, lie turned by up to 0.46° as the mesh's stored tangents
+/// do, to a hundredth of a degree, and two stripes sized on the view come nearer the reference laid this way.
 fn lay_uv_stroke_on_mesh(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke, canvas: &mut StrokeCanvas) -> Vec<Stamp> {
     let dabs = uv_dabs_on_mesh(set, brush, tip, stroke);
     lay_dabs(set, brush, tip, tip.start(stroke.seed), set.center, &dabs, canvas);
@@ -1574,8 +1576,9 @@ fn lay_uv_stroke_on_mesh(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: 
 }
 
 /// A 2D-view stroke's dabs ([`uv_dabs`]) on the mesh, at the surface under each one's centre and as large as the brush
-/// is in the mesh's units, then their symmetry copies. A dab whose centre is off the islands has no surface and is
-/// dropped (what the file's app does with it is not measured).
+/// is there, the tip along the mesh's tangent, then their symmetry copies. A dab whose centre is off the islands has no
+/// surface and is dropped (what the file's app does with it is not measured; nor whether a tip on a mirrored island
+/// reads as in the 2D view, as laid here).
 fn uv_dabs_on_mesh(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke) -> Vec<Stamp> {
     let (width, height) = (set.width as f32, set.height as f32);
     let on_mesh = |d: &UvStamp| {
@@ -1583,7 +1586,7 @@ fn uv_dabs_on_mesh(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &Repla
         if !(x >= 0.0 && y >= 0.0 && x < width && y < height) {
             return None;
         }
-        d.on_mesh(&set.mesh, &set.gbuf, set.world_per_texel_at(set.index(x as u32, y as u32))? * width)
+        d.along_tangent(&set.mesh, &set.gbuf, set.world_per_texel_at(set.index(x as u32, y as u32))? * width)
     };
     let mut dabs: Vec<Stamp> = uv_dabs(set, brush, tip, stroke).iter().filter_map(on_mesh).collect();
     let copies: Vec<Stamp> = symmetry(stroke).iter().flat_map(|m| dabs.iter().filter_map(move |d| copied(d, m))).collect();

@@ -351,7 +351,7 @@ fn lengths_on_a_smaller_uv_tile_are_shares_of_that_tile() {
         s.lazy = lazy;
         let mut job = mask_job(vec![s]);
         job.steps[0].brush.radius = 0.05;
-        job.steps[0].brush.size_space = SizeSpace::Texture;
+        (job.steps[0].brush.size_space, job.steps[0].brush.alignment) = (SizeSpace::Texture, TipAlignment::Uv);
         BrushReplayer.replay(&scene, &[job]).remove(0)
     };
     let q = RES / 4;
@@ -374,7 +374,7 @@ fn a_2d_view_stroke_crossing_into_a_smaller_uv_tile_goes_on_straight_at_its_size
     let scene = ReplayScene { mesh: &mesh, material: 0, size: set.size(), tiles: Some(&set) };
     let mut job = mask_job(vec![stroke(StrokeSpace::Uv, &[[0.75, 0.5], [1.75, 0.5]])]);
     job.steps[0].brush.radius = 0.05;
-    job.steps[0].brush.size_space = SizeSpace::Texture;
+    (job.steps[0].brush.size_space, job.steps[0].brush.alignment) = (SizeSpace::Texture, TipAlignment::Uv);
     let out = BrushReplayer.replay(&scene, &[job]).remove(0);
     let (c, q) = (RES / 2, RES / 4);
     // on the first tile: its middle row, 0.05 of its 128 texels is 6.4
@@ -396,7 +396,7 @@ fn a_2d_view_dab_paints_past_the_islands_border() {
     // a dab 2 texels above the smaller tile's lower border, 3.2 texels wide
     let mut job = mask_job(vec![stroke(StrokeSpace::Uv, &[[1.5, 62.0 / 64.0]])]);
     job.steps[0].brush.radius = 0.05;
-    job.steps[0].brush.size_space = SizeSpace::Texture;
+    (job.steps[0].brush.size_space, job.steps[0].brush.alignment) = (SizeSpace::Texture, TipAlignment::Uv);
     let out = BrushReplayer.replay(&scene, &[job]).remove(0);
     let x = RES + RES / 4;
     assert!(mask_at(&out, x, 62).1 > 0.9, "on the island");
@@ -412,7 +412,7 @@ fn a_2d_view_dab_off_the_islands_is_laid_where_it_reaches_one() {
     let below = 67.8 / RES as f32;
     let mut job = mask_job(vec![stroke(StrokeSpace::Uv, &[[0.3, below], [0.7, below]])]);
     job.steps[0].brush.radius = 0.05;
-    job.steps[0].brush.size_space = SizeSpace::Texture;
+    (job.steps[0].brush.size_space, job.steps[0].brush.alignment) = (SizeSpace::Texture, TipAlignment::Uv);
     let out = replay(&mesh, &[job]).remove(0);
     let c = RES / 2;
     assert!(mask_at(&out, c, 63).1 > 0.9, "the island's edge under the dabs");
@@ -683,12 +683,17 @@ fn a_2d_view_stroke_of_a_tip_on_the_surface_is_laid_on_the_mesh() {
         s
     };
     let at = |out: &[Result<ReplayedPixels, String>], u: f32, v: f32| mask_at(&out[0], (u * RES as f32) as u32, (v * RES as f32) as u32).1;
-    let laid = replay(&mesh, &[job_of(stamp(TipAlignment::Tangent))]);
     let flat = replay(&mesh, &[job_of(stamp(TipAlignment::Uv))]);
-    for y in [0.375, 0.125] {
-        assert!(at(&laid, 0.225, y) > 0.9 && at(&flat, 0.225, y) > 0.9, "under the dab and its copy");
-        assert!(at(&laid, 0.505, y) > 0.9, "over the joint, on the other island");
-        assert_eq!((at(&laid, 0.56, y), at(&flat, 0.505, y)), (0.0, 0.0), "not past its radius, nor from the texture");
+    // half the texture is a unit of the wall
+    for (space, radius) in [(SizeSpace::Object, 0.1), (SizeSpace::Texture, 0.05), (SizeSpace::Viewport, 0.05)] {
+        let mut s = stamp(TipAlignment::Tangent);
+        (s.brush.size_space, s.brush.radius) = (space, radius);
+        let laid = replay(&mesh, &[job_of(s)]);
+        for y in [0.375, 0.125] {
+            assert!(at(&laid, 0.225, y) > 0.9 && at(&flat, 0.225, y) > 0.9, "under the dab and its copy");
+            assert!(at(&laid, 0.505, y) > 0.9, "over the joint, on the other island");
+            assert_eq!((at(&laid, 0.56, y), at(&flat, 0.505, y)), (0.0, 0.0), "not past its radius, nor from the texture");
+        }
     }
     // a source stamped with it is read in the square of the dab on the mesh
     let (set, s) = (wall_set(&mesh), stamp(TipAlignment::Tangent));
