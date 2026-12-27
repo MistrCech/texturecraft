@@ -295,6 +295,7 @@ mod tests {
             mesh_maps: Vec::new(),
             uses_uv_tiles: uses,
             uv_tiles: tiles.iter().map(|&(indices, own, active)| UvTile { indices, resolution_log2: own.map(|r| [r, r]), active }).collect(),
+            padding_mode: None,
             unhandled: Vec::new(),
         }
     }

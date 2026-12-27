@@ -113,6 +113,7 @@ fn set(layers: Vec<ProjectLayer>) -> ProjectTextureSet {
         mesh_maps: vec![],
         uses_uv_tiles: false,
         uv_tiles: vec![],
+        padding_mode: None,
         unhandled: vec![],
     }
 }

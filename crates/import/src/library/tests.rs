@@ -101,6 +101,7 @@ fn document(content: Vec<ProjectEffect>) -> ProjectDocument {
         mesh_maps: vec![],
         uses_uv_tiles: false,
         uv_tiles: vec![],
+        padding_mode: None,
         unhandled: vec![],
     };
     ProjectDocument { format_version: 78, texture_sets: vec![set], unhandled: vec![] }

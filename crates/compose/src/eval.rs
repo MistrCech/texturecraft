@@ -5,6 +5,7 @@
 mod draw_placement;
 mod evaluation_inputs;
 mod layers_at;
+mod outside;
 pub(crate) mod thumbnail;
 
 use std::borrow::Cow;
@@ -18,7 +19,7 @@ use texturecraft_core::{
     GeometryMask, GraphInput, GraphRef, GrayscaleConversionParameters, HeightMask, HeightToNormal, HeightToNormalMethod, HighpassSpace, ImageInput,
     KindControls, Layer, LayerId, LayerKind, Mask, MaskBackground, MaskOutline, Mirror, NormalFormat, PlacedProjection, PreparedColorMatch, PreparedGradient,
     Project, Projection, RepeatMode, Sampling, SectionParameters, ShapeCrop, SharedUvs, Source, SourceColorMode, SourceSlopeBlur, SourceWarp, StylizedShading,
-    TargetColorMode, TextureSet, TileGrid, TileTransform, WarpSourceMode, WearParameters, blend1, blend3, lum, mix3, per_unit, posterize,
+    TargetColorMode, TextureSet, TileGrid, TileTransform, UvPaddingMode, WarpSourceMode, WearParameters, blend1, blend3, lum, mix3, per_unit, posterize,
     rules::{BlendRules, mix_over},
 };
 use texturecraft_geom::glam::{Vec2, Vec3};
@@ -59,6 +60,7 @@ use crate::wear_inputs::WearInputs;
 use draw_placement::DrawPlacement;
 use evaluation_inputs::EvaluationInputs;
 pub use layers_at::layers_at;
+use outside::Outside;
 use texturecraft_graph::tex::Tex;
 
 const NCH: usize = Channel::ALL.len();
@@ -2849,7 +2851,7 @@ fn mask_anchors(m: &Mask) -> impl Iterator<Item = LayerId> + '_ {
     m.effects.iter().filter(|e| e.visible && matches!(e.kind, EffectKind::Anchor)).map(|e| e.id)
 }
 
-/// Mask `mask` of layer `id` up to effect `index` at the texels of `region` outside the UV islands (those `padding`
+/// Mask `mask` of layer `id` up to effect `index` at the texels of `region` outside the UV islands (those `outside`
 /// sends elsewhere), written into `given`: evaluated at the texel itself for what filters give there, with the surface
 /// (position, normal, UV) of the nearest island texel for what fills, generators and graphs read (a graph laid on 1:1
 /// at that texel) and that texel's paint.
@@ -2863,7 +2865,7 @@ fn mask_outside(
     index: usize,
     (rx0, ry0, w, h): (u32, u32, u32, u32),
     start: Option<(usize, &Field)>,
-    padding: &[u32],
+    outside: &Outside,
     given: &mut [f32],
 ) {
     let (rx1, ry1) = (rx0 + w, ry0 + h);
@@ -2890,7 +2892,7 @@ fn mask_outside(
                         continue;
                     }
                     let i = ((y - ry0) * w + (x - rx0)) as usize;
-                    let Some(&src) = padding.get(i) else { continue };
+                    let Some(src) = outside.source(i) else { continue };
                     if src == texturecraft_texel::dilate::NONE || src as usize == i {
                         continue;
                     }
@@ -2923,37 +2925,32 @@ fn mask_outside(
     }
 }
 
-/// For each texel of `region`, the evaluated texel (`evaluated` > 0: on the UV islands) whose value it takes: the nearest
-/// one, never across the borders of a UV-tiled set's blocks. Empty when every texel was evaluated or none was.
-fn outside_padding(inp: &Inputs, evaluated: &[f32], (rx0, ry0, w, h): (u32, u32, u32, u32)) -> Vec<u32> {
+/// What each texel of `region` outside the UV islands (`evaluated` is 0 there) shows a graph reading the stack: the nearest
+/// island texel, never across the borders of a UV-tiled set's blocks; in an imported set padded across seams (3D), the
+/// surface past the seam.
+fn outside_of(inp: &EvaluationInputs, evaluated: &[f32], (rx0, ry0, w, h): (u32, u32, u32, u32)) -> Arc<Outside> {
     let covered: Vec<bool> = evaluated.iter().map(|c| *c > 0.0).collect();
-    if covered.iter().all(|c| *c) || !covered.contains(&true) {
-        return Vec::new();
-    }
     let whole = (rx0, ry0, w, h) == (0, 0, inp.gbuf.width, inp.gbuf.height);
-    let block = match inp.tile_grid() {
+    let block = match inp.tile_grid {
         Some(g) if whole => (w / g.cols.max(1), h / g.rows.max(1)),
         _ => (0, 0),
     };
-    texturecraft_texel::DilationMap::in_rectangular_blocks(&covered, w, h, None, block).src
-}
-
-/// `data` (`comps` values per texel) with each texel taking the value of its `padding` source; unchanged without padding.
-fn padded<T: Copy>(data: &[T], comps: usize, padding: &[u32]) -> Vec<T> {
-    if padding.is_empty() {
-        return data.to_vec();
+    if whole && let Some(kept) = inp.kept_outside(&covered) {
+        return kept;
     }
-    let mut out = data.to_vec();
-    for (i, &src) in padding.iter().enumerate() {
-        if src == texturecraft_texel::dilate::NONE || src as usize == i {
-            continue;
-        }
-        let src = src as usize;
-        if let (Some(from), Some(to)) = (data.get(src * comps..(src + 1) * comps), out.get_mut(i * comps..(i + 1) * comps)) {
-            to.copy_from_slice(from);
-        }
+    let mut outside = Outside::new(&covered, (w, h), block);
+    if whole
+        && inp.project.rules.blend.is_measured()
+        && let Ok(set) = inp.project.texture_set(inp.ts)
+        && set.uv_padding == UvPaddingMode::Space3d
+    {
+        outside = outside.across_seams(inp.mesh, set.material, (w, h), block);
     }
-    out
+    let outside = Arc::new(outside);
+    if whole {
+        inp.keep_outside(covered, &outside);
+    }
+    outside
 }
 
 /// Where a graph filter's result on a channel covers the layer (its alpha), measured on filters in a fill layer without
@@ -3104,21 +3101,23 @@ fn graph_region(
     let over_stack = |(orig, cover, mut recorded): StackRegion| {
         // the graph reads the stack outside the UV islands too, where the reference app's stack holds values: there it
         // reads the nearest island texel's, not empty
-        let padding = outside_padding(inp, &cover, (rx0, ry0, w, h));
+        let outside = outside_of(inp, &cover, (rx0, ry0, w, h));
+        // tangent space normals stay on their side of a seam
+        let across = own != Some(Channel::Normal);
         let given_orig = match job {
             // under the measured rules a mask outside the islands holds what its fills and graphs give there (read at the
             // nearest island texel's surface), and the nearest island texel's paint: a filter blurring a line painted
             // along an island's border keeps it strongest at the border, as the reference does (measured on one project's
             // scleras, whose gradient is such a line blurred), not fading into an empty outside
-            Job::Mask(mask) if !padding.is_empty() && inp.project.rules.blend.is_measured() => {
-                let mut given = padded(&orig, comps, &padding);
-                mask_outside(inp, channels, below, (id, place), mask, index, (rx0, ry0, w, h), start, &padding, &mut given);
+            Job::Mask(mask) if !outside.is_empty() && inp.project.rules.blend.is_measured() => {
+                let mut given = outside.filled(&orig, comps, true);
+                mask_outside(inp, channels, below, (id, place), mask, index, (rx0, ry0, w, h), start, &outside, &mut given);
                 given
             }
-            _ => padded(&orig, comps, &padding),
+            _ => outside.filled(&orig, comps, across),
         };
         for image in &mut recorded {
-            *image = padded(image, 1, &padding);
+            *image = outside.filled(image.as_flattened(), 3, across).as_chunks().0.to_vec();
         }
         let mut env = inp.render_env();
         // height through an output holding floating point values is read and given as it is (measured: a filter
@@ -3138,7 +3137,7 @@ fn graph_region(
                 && !others.contains_key(c)
             {
                 let (values, _, _) = stack_region(inp, channels, below, (id, place), Job::Content(*c), index, (rx0, ry0, w, h), None, &[]);
-                others.insert(*c, padded(&values, 4, &padding));
+                others.insert(*c, outside.filled(&values, 4, *c != Channel::Normal));
             }
         }
         let to_size = |t: Tex| if (t.w, t.h) == (across, down) { t } else { Tex::from_fn(across, down, |u, v| t.sample(u, v)) };

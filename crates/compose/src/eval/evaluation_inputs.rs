@@ -6,6 +6,7 @@ use texturecraft_core::{Channel, FillSymmetry, Filter, GraphRef, LayerId, Prepar
 use texturecraft_geom::glam::Vec2;
 
 use super::Inputs;
+use super::outside::Outside;
 use crate::ProjectorDepthCache;
 use crate::environment_sh::EnvironmentSh;
 use crate::fill_depth::FillDepth;
@@ -40,6 +41,8 @@ pub(super) struct EvaluationInputs<'a> {
     pub(super) stack_batches: Mutex<HashMap<super::StackBatchKey, super::StackRegion>>,
     /// What a graph filter gave on those channels, cooked alongside the first ([`super::graph_region`])
     pub(super) graph_batches: Mutex<HashMap<super::StackBatchKey, super::GraphRegion>>,
+    /// What the texels outside the UV islands show the graphs reading the stack, with the texels evaluated it is for
+    outside: Mutex<Option<(Vec<bool>, Arc<Outside>)>>,
 }
 
 type StaticCooks = Mutex<HashMap<(LayerId, Option<Channel>, usize), Option<Arc<Cooked>>>>;
@@ -63,6 +66,7 @@ impl<'a> EvaluationInputs<'a> {
             session_stack: false,
             stack_batches: Mutex::default(),
             graph_batches: Mutex::default(),
+            outside: Mutex::default(),
         }
     }
 
@@ -97,6 +101,17 @@ impl<'a> EvaluationInputs<'a> {
     /// Whether the project evaluated is the session's own stack (see [`EvaluationInputs::of_the_session_stack`])
     pub(super) fn is_session_stack(&self) -> bool {
         self.session_stack
+    }
+
+    /// The whole texture's [`Outside`] kept by [`EvaluationInputs::keep_outside`], when it was made for the same `evaluated` texels
+    pub(super) fn kept_outside(&self, evaluated: &[bool]) -> Option<Arc<Outside>> {
+        let kept = self.outside.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.as_ref().filter(|(texels, _)| texels == evaluated).map(|(_, outside)| outside.clone())
+    }
+
+    /// Keep `outside` for the filters still to come: they read the same islands
+    pub(super) fn keep_outside(&self, evaluated: Vec<bool>, outside: &Arc<Outside>) {
+        *self.outside.lock().unwrap_or_else(PoisonError::into_inner) = Some((evaluated, outside.clone()));
     }
 
     /// The whole-map fields share one fingerprint of the sampled geometry and layout

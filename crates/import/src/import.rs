@@ -12,7 +12,7 @@ use texturecraft_compose::graphs::Cancel;
 use texturecraft_compose::{BakedMaps, Composite, GraphStore, ImageStore, PixelStore};
 use texturecraft_core::{
     BlendMode, Channel, ChannelBlend, CompositeRules, Fidelity, Fill, HeightNormal, ImportReport, Layer, LayerId, LayerKind, LayerReport, LayerRole, Lock,
-    LockReason, MAX_RESOLUTION, MIN_RESOLUTION, NormalFormat, Project, Source, StoredStrokes, TextureSet, import_report::original_result_layer,
+    LockReason, MAX_RESOLUTION, MIN_RESOLUTION, NormalFormat, Project, Source, StoredStrokes, TextureSet, UvPaddingMode, import_report::original_result_layer,
 };
 use texturecraft_geom::Mesh;
 use texturecraft_import_reader::decode::assbin::{AssbinGeometry, AssbinScene, Normalization};
@@ -693,6 +693,7 @@ fn build_set(
     let only = ctx.options.translate_only;
     let mut set = TextureSet::new(name.clone(), ctx.source.slot, set_size.0);
     set.set_size(set_size.0, set_size.1);
+    set.uv_padding = uv_padding(ctx.project_set);
     let layout = match &tiles {
         Some(t) => {
             set.uv_tiles = t.layout.uv_tiles.clone();
@@ -1423,6 +1424,15 @@ pub(crate) fn recorded_resolution(record: &MaterialRecord) -> Option<u32> {
     recorded_size(record).map(|(w, h)| w.max(h))
 }
 
+/// What the texels outside the UV islands hold (`paddingMode`): 1 continues the surface past the seams, which graphs
+/// reading the stack (a blur) reach near an island's border.
+fn uv_padding(set: Option<&ProjectTextureSet>) -> UvPaddingMode {
+    match set.and_then(|set| set.padding_mode) {
+        Some(1) => UvPaddingMode::Space3d,
+        _ => UvPaddingMode::Space2d,
+    }
+}
+
 /// A texel of the resolution the document records for a set, as a share of one of the `block` texels it is imported at:
 /// 1 where it records none, or less than its stored result has (which the set then takes its size from).
 fn own_texel(block: (u32, u32), record: &MaterialRecord) -> f32 {
@@ -1482,6 +1492,29 @@ mod tests {
         // tiles are square
         assert_eq!(size(Some([11, 10]), None, true, None), (2048, 2048));
         assert_eq!(size(None, None, false, None), (FALLBACK_RESOLUTION, FALLBACK_RESOLUTION));
+    }
+
+    #[test]
+    fn a_set_is_padded_as_its_file_says() {
+        let padding = |mode| {
+            uv_padding(Some(&ProjectTextureSet {
+                uid: None,
+                material_uid: None,
+                name: String::new(),
+                resolution_log2: None,
+                channels: Vec::new(),
+                shader_model: None,
+                layers: Vec::new(),
+                mesh_maps: Vec::new(),
+                uses_uv_tiles: false,
+                uv_tiles: Vec::new(),
+                padding_mode: mode,
+                unhandled: Vec::new(),
+            }))
+        };
+        assert_eq!(padding(Some(1)), UvPaddingMode::Space3d);
+        assert_eq!(padding(Some(0)), UvPaddingMode::Space2d);
+        assert_eq!((padding(None), uv_padding(None)), (UvPaddingMode::Space2d, UvPaddingMode::Space2d));
     }
 
     #[test]
