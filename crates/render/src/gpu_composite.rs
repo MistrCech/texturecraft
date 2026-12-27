@@ -3782,14 +3782,15 @@ mod procedural_tests {
         use texturecraft_compose::{Composite, composite_tiles, tile_bytes};
         use texturecraft_core::{CompositeRules, HeightNormal};
 
-        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mut gpu = Headless::for_required_tests();
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, TILE, TILE));
         let (pixels, baked, images, graphs) = (PixelStore::default(), BakedMaps::default(), ImageStore::default(), GraphStore::default());
         let channels = [Channel::BaseColor, Channel::Roughness];
         let fill = |value: f32| Fill { sources: channels.map(|c| (c, Source::Uniform([value; 3]))).into(), ..Fill::default() };
-        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
-        let flat = |value: f32| EffectKind::Fill { source: Source::Uniform([value; 3]), projection: Projection::default(), sampling: Sampling::SAVED_BEFORE };
+        if let Some(gpu) = &mut gpu {
+            gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
+        }
         // 0.6 at coverage 0.4, multiplied by 0.5 over a layer of 0.2
         let measured = CompositeRules::measured(HeightNormal::Backward);
         for (rules, opacity, shown) in [
@@ -3804,9 +3805,9 @@ mod procedural_tests {
             let base = Layer::new(project.alloc_id(), "Base", LayerKind::Fill(fill(0.2)), &channels);
             project.insert_layer(0, base, None, false).unwrap();
             let mut layer = Layer::new(project.alloc_id(), "Soft", LayerKind::Paint, &channels);
-            let mut soft = Effect::new(project.alloc_id(), flat(0.6));
+            let mut soft = Effect::new(project.alloc_id(), EffectKind::Material(fill(0.6)));
             soft.opacity = 0.4;
-            let mut multiplied = Effect::new(project.alloc_id(), flat(0.5));
+            let mut multiplied = Effect::new(project.alloc_id(), EffectKind::Material(fill(0.5)));
             (multiplied.blend, multiplied.opacity) = (BlendMode::Multiply, opacity);
             layer.content_effects = vec![soft, multiplied];
             project.insert_layer(0, layer, None, false).unwrap();
@@ -3829,6 +3830,7 @@ mod procedural_tests {
                 let value = cpu.value(channel, 9, 9)[0];
                 assert!((value - shown).abs() < 2e-3, "{channel:?} at opacity {opacity}: {value}, not {shown}");
             }
+            let Some(gpu) = &mut gpu else { continue };
             let mut program = CompositeProgram::try_compile_inputs(&inputs, None).unwrap();
             program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
             gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
