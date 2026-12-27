@@ -1236,6 +1236,48 @@ fn a_source_along_path_dabs_is_read_in_the_last_dabs_square() {
 }
 
 #[test]
+fn a_normal_stamped_with_a_dab_turns_and_mirrors_with_it() {
+    // a render bright on its right half, whose normals lean to its right
+    let image = |value: &dyn Fn(u32) -> [f32; 3]| {
+        let mut out = TileImage::new(16, 16, 4);
+        for (x, y) in (0..16).flat_map(|x| (0..16).map(move |y| (x, y))) {
+            let [r, g, b] = value(x).map(texturecraft_texel::to_u16);
+            out.set(x, y, &[r, g, b, 65535]);
+        }
+        out
+    };
+    let outputs = [("grey", image(&|x| [if x < 8 { 0.0 } else { 1.0 }; 3])), ("normal", image(&|_| [0.9, 0.5, 0.8])), ("cover", image(&|_| [1.0; 3]))];
+    let cooked = Arc::new(texturecraft_compose::Cooked::new(outputs.map(|(n, i)| (n.to_string(), i)).into(), Default::default()));
+    let graph = |output: &str| {
+        let alpha = Some("cover".to_string());
+        ReplaySource::Texels(Arc::new(ReplayTexels::Graph { cooked: cooked.clone(), output: Some(output.into()), alpha }))
+    };
+    let mut mirrored = wall();
+    mirrored.uvs.iter_mut().for_each(|uv| uv.x = 1.0 - uv.x);
+    let c = RES / 2;
+    for (mesh, turn, lean) in
+        [(wall(), 0.0, [1.0, 0.0]), (wall(), 0.5, [0.0, -1.0]), (wall(), 1.0, [-1.0, 0.0]), (mirrored.clone(), 0.0, [-1.0, 0.0]), (mirrored, 0.5, [0.0, -1.0])]
+    {
+        let mut s = step(PaintMode::Paint, vec![stroke(camera(Vec3::Y), &[[0.0, 0.0]])]);
+        s.brush.tip = ReplayTip::Image { width: 1, height: 1, values: Arc::from(vec![1.0]) };
+        (s.brush.radius, s.brush.rotation) = (0.2, turn * std::f32::consts::PI);
+        let mut job = source_job(s, graph("grey"));
+        job.steps[0].sources.push((Channel::Normal, graph("normal"), 1.0));
+        let out = replay(&mesh, &[job]);
+        let Ok(ReplayedPixels::Content(images)) = &out[0] else { panic!("content") };
+        let normal = &images.iter().find(|(c, _)| *c == Channel::Normal).unwrap().1;
+        let n = normal.get(c + 2, c + 2);
+        let n = [0, 1, 2].map(|i| from_u16(n[i]) / from_u16(n[3]));
+        // which way the image's right runs on the texture (v up)
+        let bright = |x: i32, y: i32| roughness_at(&out[0], c.strict_add_signed(x * 6), c.strict_add_signed(-y * 6)).0;
+        let right = [bright(1, 0) - bright(-1, 0), bright(0, 1) - bright(0, -1)].map(f32::round);
+        assert_eq!(right, lean, "{turn}");
+        let expected = [0.5 + 0.4 * lean[0], 0.5 + 0.4 * lean[1], 0.8];
+        assert!(n.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.02), "{turn}: {n:?}, the image's right {lean:?}");
+    }
+}
+
+#[test]
 fn a_graph_stamped_into_small_dabs_is_read_prefiltered() {
     let mesh = wall();
     let c = RES / 2;

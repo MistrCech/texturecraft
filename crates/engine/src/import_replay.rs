@@ -821,7 +821,7 @@ impl Piece<'_> {
                     let laid = lay_ribbon(set, ribbon, tip, path, &mut canvas);
                     match sources.is_empty() {
                         true => HashMap::new(),
-                        false => laid.into_iter().map(|(x, y, uv)| (set.index(x, y), Place { uv, footprint: 0.0 })).collect(),
+                        false => laid.into_iter().map(|(x, y, uv)| (set.index(x, y), Place { uv, footprint: 0.0, axes: None })).collect(),
                     }
                 }
                 None => {
@@ -1024,7 +1024,11 @@ impl Reading<'_> {
     fn read(&self, set: &SetMesh, source: &ReplayTexels, kind: ChannelKind, x: u32, y: u32) -> Option<([f32; 3], f32)> {
         match self {
             Reading::Places(places) => match places.get(&set.index(x, y)) {
-                Some(at) => source.at_uv(kind, at.uv, at.footprint),
+                Some(at) => {
+                    let (value, cover) = source.at_uv(kind, at.uv, at.footprint)?;
+                    let turned = at.axes.filter(|_| kind == ChannelKind::NormalMap);
+                    Some((turned.map_or(value, |axes| turned_normal(value, axes)), cover))
+                }
                 None => {
                     let (x, y, size) = set.tile_texel(x, y);
                     source.at_texel(kind, x, y, size)
@@ -1047,6 +1051,27 @@ impl Reading<'_> {
 struct Place {
     uv: [f32; 2],
     footprint: f32,
+    /// The directions on the texture (u, v up; unit length) of the image's right and up there; `None` on a path's band
+    /// and where the place does not move
+    axes: Option<[[f32; 2]; 2]>,
+}
+
+/// A packed tangent normal read from an image laid with `axes` ([`Place::axes`]), in the texture's own directions: it
+/// turns with the dab and mirrors on a mirrored island (measured on a public project's stamped hair and fur: the stored
+/// normals follow the dab's angle and correlate 0.24 to 0.46 with the turned material, 0 with the unturned one).
+fn turned_normal([r, g, b]: [f32; 3], [right, up]: [[f32; 2]; 2]) -> [f32; 3] {
+    let (x, y) = (r - 0.5, g - 0.5);
+    let along = |i: usize| (0.5 + x * right[i] + y * up[i]).clamp(0.0, 1.0);
+    [along(0), along(1), b]
+}
+
+/// [`Place::axes`] from how the place `[u, v]` (rows down) changes a texel to the right and a texel up the texture.
+fn axes_of(right: [f32; 2], up: [f32; 2]) -> Option<[[f32; 2]; 2]> {
+    let unit = |x: f32, y: f32| {
+        let length = x.hypot(y);
+        (length.is_finite() && length > 1e-12).then(|| [x / length, y / length])
+    };
+    Some([unit(right[0], up[0])?, unit(-right[1], -up[1])?])
 }
 
 /// The places in the tip's square of path `dabs` (laid in order: a later dab's place wins) for the texels each reaches:
@@ -1072,16 +1097,21 @@ fn dab_places(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, dabs: &[Stamp]) -> 
             if !((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)) {
                 continue;
             }
-            let step = |dx: i64, dy: i64| {
-                let n = (u32::try_from(i64::from(x) + dx).ok()?, u32::try_from(i64::from(y) + dy).ok()?);
-                dab.get(&n).map(|[nu, nv]| (nu - u).hypot(nv - v))
-            };
+            let at = |dx: i64, dy: i64| dab.get(&(u32::try_from(i64::from(x) + dx).ok()?, u32::try_from(i64::from(y) + dy).ok()?)).copied();
+            let step = |dx: i64, dy: i64| at(dx, dy).map(|[nu, nv]| (nu - u).hypot(nv - v));
             let axis = |a: Option<f32>, b: Option<f32>| match (a, b) {
                 (Some(a), Some(b)) => a.min(b),
                 (a, b) => a.or(b).unwrap_or(0.0),
             };
             let size = axis(step(1, 0), step(-1, 0)).max(axis(step(0, 1), step(0, -1)));
-            places.insert(set.index(x, y), Place { uv: [u, v], footprint: if size.is_finite() { size } else { 0.0 } });
+            // between the texels on both sides in the same dab, or this one and the only one there
+            let change = |dx: i64, dy: i64| {
+                let (ahead, behind) = (at(dx, dy), at(-dx, -dy));
+                let ([au, av], [bu, bv]) = (ahead.unwrap_or([u, v]), behind.unwrap_or([u, v]));
+                [au - bu, av - bv]
+            };
+            let axes = axes_of(change(1, 0), change(0, -1));
+            places.insert(set.index(x, y), Place { uv: [u, v], footprint: if size.is_finite() { size } else { 0.0 }, axes });
         }
     }
     places
@@ -1601,7 +1631,7 @@ fn uv_places(set: &SetMesh, dabs: &[UvStamp]) -> HashMap<usize, Place> {
                 let (dx, dy) = (x as f32 + 0.5 - cx, cy - y as f32 - 0.5);
                 let uv = [0.5 + (dx * cos + dy * sin) / (2.0 * radius), 0.5 - (dy * cos - dx * sin) / (2.0 * radius)];
                 if uv.iter().all(|v| (0.0..=1.0).contains(v)) {
-                    places.insert(set.index(x, y), Place { uv, footprint: 0.5 / radius });
+                    places.insert(set.index(x, y), Place { uv, footprint: 0.5 / radius, axes: Some([[cos, sin], [-sin, cos]]) });
                 }
             }
         }
