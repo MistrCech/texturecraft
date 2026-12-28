@@ -2,6 +2,7 @@
 use super::INPUT_LAYER;
 use super::{MaterialUnderlay, generator_p2, generator_p3a, gpu_curvature, p3b};
 use std::sync::OnceLock;
+use texturecraft_core::MinifiedReads;
 
 use super::{
     ANCHOR_PUBLISH_LAYER, ANCHOR_PUBLISH_MASK, Arc, BEGIN_GROUP, BTreeMap, BakedInputs, BakedMaps, BlendMode, COLOR_SELECTION_OPCODE, Channel, CompositeRegion,
@@ -49,6 +50,8 @@ pub struct CompositeProgram {
     pub(super) display_outputs: u32,
     pub(super) glossiness: bool,
     pub(super) measured_blend: bool,
+    /// How a fill reads a minified image
+    pub(super) minified: MinifiedReads,
     pub(super) unit_channels: u32,
     pub(super) mix_baked_ao: bool,
     /// The set has an Ambient Occlusion channel, which the Orm map shows times the baked occlusion
@@ -381,7 +384,7 @@ impl CompositeProgram {
                 let samples = if op.procedural[0] == 0 { 1 } else { 4 };
                 own = tile_work.saturating_mul(planes * samples);
             }
-            Ok(work.saturating_add(fill_projection::work_per_texel(op, own)))
+            Ok(work.saturating_add(fill_projection::work_per_texel(op, own, !self.minified.is_native())))
         })
     }
 
@@ -644,6 +647,7 @@ impl CompositeProgram {
         // material only consumes the native display slots in the shader.
         let display_channels = || set.channels.iter().copied().filter(|(channel, _)| channel.is_shaded());
         let measured_blend = project.rules.blend.is_measured();
+        let minified = project.rules.minified;
         let unit_channels = if measured_blend {
             display_channels()
                 .filter(|(channel, format)| {
@@ -673,6 +677,7 @@ impl CompositeProgram {
         let mut tile_patterns = TilePatterns::default();
         let mut effects = Vec::new();
         let mut procedural = ProceduralInputs::with_graphs(ts, set.resolution, graphs);
+        procedural.minified = minified;
 
         // P8: a UV tile atlas's block, its tile scales and the set's own resolution
         let layout = udim::UdimLayout::of(set);
@@ -1116,6 +1121,7 @@ impl CompositeProgram {
             display_outputs,
             glossiness: set.has_channel(Channel::Glossiness),
             measured_blend,
+            minified,
             unit_channels,
             mix_baked_ao: set.ao_mixing == texturecraft_core::AoMixing::Multiply,
             ambient_occlusion: set.has_channel(Channel::AmbientOcclusion),
@@ -1163,6 +1169,7 @@ impl CompositeProgram {
         // The folders around the requested layer (an instance's own, as the CPU places it) re-place its mask fills
         let requested = owner;
         let measured_blend = project.rules.blend.is_measured();
+        let minified = project.rules.minified;
         let owner = project.mask_owner(owner);
         let around = project.contents_around(requested);
         let mask = project.layers.get(&owner).and_then(|layer| layer.mask.as_ref()).filter(|mask| mask.enabled);
@@ -1188,6 +1195,7 @@ impl CompositeProgram {
         let mut operations = vec![Operation::zeroed()];
         let mut paint = PaintInputs::default();
         let mut procedural = ProceduralInputs::with_graphs(ts, set.resolution, graphs);
+        procedural.minified = minified;
 
         // P8: a UV tile atlas's block, its tile scales and the set's own resolution
         let layout = udim::UdimLayout::of(set);
@@ -1239,6 +1247,7 @@ impl CompositeProgram {
             display_outputs: display_bit(DisplayKind::BaseColor),
             glossiness: false,
             measured_blend,
+            minified,
             unit_channels: 0,
             mix_baked_ao: false,
             ambient_occlusion: false,

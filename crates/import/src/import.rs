@@ -12,7 +12,8 @@ use texturecraft_compose::graphs::Cancel;
 use texturecraft_compose::{BakedMaps, Composite, GraphStore, ImageStore, PixelStore};
 use texturecraft_core::{
     BlendMode, Channel, ChannelBlend, CompositeRules, Fidelity, Fill, HeightNormal, ImportReport, Layer, LayerId, LayerKind, LayerReport, LayerRole, Lock,
-    LockReason, MAX_RESOLUTION, MIN_RESOLUTION, NormalFormat, Project, Source, StoredStrokes, TextureSet, UvPaddingMode, import_report::original_result_layer,
+    LockReason, MAX_RESOLUTION, MIN_RESOLUTION, MinifiedReads, NormalFormat, Project, Source, StoredStrokes, TextureSet, UvPaddingMode,
+    import_report::original_result_layer,
 };
 use texturecraft_geom::Mesh;
 use texturecraft_import_reader::decode::assbin::{AssbinGeometry, AssbinScene, Normalization};
@@ -217,7 +218,10 @@ pub fn import(file: &ProjectFile, file_name: &str, options: &ImportOptions, hook
     }
     // the rules measured from the original's renders, with the height filter of the file's document format
     let height_normal = settings.as_ref().map_or(HeightNormal::Backward, |s| HeightNormal::for_document_format(s.format_version));
-    let rules = CompositeRules::measured(height_normal);
+    let mut rules = CompositeRules::measured(height_normal);
+    if let Some(settings) = &settings {
+        rules.minified = MinifiedReads::for_document_format(settings.format_version);
+    }
     report.add("blending", Fidelity::Exact, "the project follows the blend rules measured from the original (set in the project's compositing rules)");
     match &settings {
         Some(s) => {

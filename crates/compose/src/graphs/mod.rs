@@ -27,11 +27,12 @@ pub use parameters::GraphParameter;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
 use rayon::prelude::*;
 
-use texturecraft_core::{BakedMap, Channel, ChannelKind, GraphInput, GraphRef, LayerId, MAX_GRAPH_NESTING, StableHash};
+use texturecraft_core::{BakedMap, Channel, ChannelKind, GraphInput, GraphRef, LayerId, MAX_GRAPH_NESTING, MinifiedReads, StableHash};
+use texturecraft_geom::glam::Vec2;
 pub use texturecraft_graph::context::Cancel;
 use texturecraft_graph::context::{EvalContext, Files};
 pub use texturecraft_graph::graph::Graph as RuntimeGraph;
@@ -40,6 +41,7 @@ use texturecraft_graph::rayon::ThreadPool;
 pub use texturecraft_graph::tex::Tex;
 use texturecraft_texel::{TILE, TileImage, from_u16, linear_to_srgb, srgb_to_linear, to_u16};
 
+use crate::minify::{Minify, pixel_pair};
 use crate::store::{BakedMaps, ImageRes, ImageStore, Texels};
 use cook_use::CookUse;
 pub use kept::KeptCooks;
@@ -72,12 +74,15 @@ pub struct Cooked {
     pub linear: BTreeSet<String>,
     /// The outputs' mip levels, built when a projection first reads one smaller than it is rendered.
     mips: Mips,
+    /// The same with the outputs' colour taken from sRGB to linear light first.
+    light_mips: Mips,
 }
 
 impl Cooked {
     pub fn new(outputs: BTreeMap<String, TileImage>, linear: BTreeSet<String>) -> Cooked {
-        let mips = Mips(outputs.keys().map(|k| (k.clone(), OnceLock::new())).collect());
-        Cooked { outputs, linear, mips }
+        let mips = || Mips(outputs.keys().map(|k| (k.clone(), OnceLock::new())).collect());
+        let (mips, light_mips) = (mips(), mips());
+        Cooked { outputs, linear, mips, light_mips }
     }
 
     /// Every output stored as it is rendered: the same data whether rendered here or loaded from a file.
@@ -101,7 +106,7 @@ impl Cooked {
             return Some(sample(image, u, v));
         }
         let mut spare = Vec::new();
-        let levels = self.mips.of(key, image, &mut spare);
+        let levels = self.mips.of(key, image, false, &mut spare);
         let at =
             |k: usize| if k == 0 { sample(image, u, v) } else { levels.get(k - 1).or(levels.last()).map_or_else(|| sample(image, u, v), |m| m.sample(u, v)) };
         let lo = lod.floor() as usize;
@@ -129,7 +134,7 @@ impl Cooked {
             return Some(sample_wrap(image, u, v, wrap));
         }
         let mut spare = Vec::new();
-        let levels = self.mips.of(key, image, &mut spare);
+        let levels = self.mips.of(key, image, false, &mut spare);
         let at = |k: usize| {
             if k == 0 {
                 sample_wrap(image, u, v, wrap)
@@ -143,13 +148,38 @@ impl Cooked {
         Some(std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t))
     }
 
+    /// Output `name` (`None`: the first) at `uv` as a texel spanning `across` and `down` (image units) reads it under the
+    /// measured rules ([`Minify`]), repeating along the axes `wrap` names as [`Cooked::sample_wrapped`]. `light`: the
+    /// output is sRGB colour, read and returned in linear light.
+    pub fn sample_minified(&self, name: Option<&str>, uv: Vec2, sides: [Vec2; 2], wrap: [bool; 2], light: bool, reads: MinifiedReads) -> Option<[f32; 4]> {
+        if !uv.is_finite() || !(wrap[0] || (0.0..=1.0).contains(&uv.x)) || !(wrap[1] || (0.0..=1.0).contains(&uv.y)) {
+            return None;
+        }
+        let (key, image) = match name {
+            Some(n) => self.outputs.get_key_value(n)?,
+            None => self.outputs.iter().next()?,
+        };
+        let minify = Minify::new(reads, sides, Vec2::new(image.width() as f32, image.height() as f32));
+        let mut spare = Vec::new();
+        let levels = match (minify.reads_mips(), light) {
+            (false, _) => &[],
+            (true, false) => self.mips.of(key, image, false, &mut spare),
+            (true, true) => self.light_mips.of(key, image, true, &mut spare),
+        };
+        Some(minify.read(uv, |at, level| match level.checked_sub(1).and_then(|k| levels.get(k).or(levels.last())) {
+            Some(mip) => mip.sample_wrap(at.x, at.y, wrap),
+            None if light => sample_light(image, at.x, at.y, wrap),
+            None => sample_wrap(image, at.x, at.y, wrap),
+        }))
+    }
+
     pub fn bytes(&self) -> usize {
         self.outputs.values().map(TileImage::bytes).sum()
     }
 
     /// Bytes the cook holds in memory: its tiles and the mip levels built so far.
     pub fn resident_bytes(&self) -> usize {
-        self.bytes() + self.mips.bytes()
+        self.bytes() + self.mips.bytes() + self.light_mips.bytes()
     }
 
     /// Output `name` (`None`: the first).
@@ -160,12 +190,14 @@ impl Cooked {
         }
     }
 
-    /// Cached mip levels below the base image, in the graph's stored colour space.
-    pub fn output_mips(&self, name: &str) -> Option<Arc<Vec<Mip>>> {
+    /// Cached mip levels below the base image, in the graph's stored colour space or (`light`) of its sRGB colour in
+    /// linear light.
+    pub fn output_mips(&self, name: &str, light: bool) -> Option<Arc<Vec<Mip>>> {
         let image = self.outputs.get(name)?;
-        Some(match self.mips.0.get(name) {
-            Some(slot) => Arc::clone(slot.get_or_init(|| Arc::new(mip_levels(image)))),
-            None => Arc::new(mip_levels(image)),
+        let mips = if light { &self.light_mips } else { &self.mips };
+        Some(match mips.0.get(name) {
+            Some(slot) => Arc::clone(slot.get_or_init(|| Arc::new(mip_levels(image, light)))),
+            None => Arc::new(mip_levels(image, light)),
         })
     }
 
@@ -182,13 +214,13 @@ impl Cooked {
 struct Mips(BTreeMap<String, OnceLock<Arc<Vec<Mip>>>>);
 
 impl Mips {
-    /// The levels of output `key` (`image`), built now if they are not yet.
-    fn of<'a>(&'a self, key: &str, image: &TileImage, spare: &'a mut Vec<Mip>) -> &'a [Mip] {
+    /// The levels of output `key` (`image`), built now if they are not yet (`light`: from its colour in linear light).
+    fn of<'a>(&'a self, key: &str, image: &TileImage, light: bool, spare: &'a mut Vec<Mip>) -> &'a [Mip] {
         match self.0.get(key) {
-            Some(slot) => slot.get_or_init(|| Arc::new(mip_levels(image))),
+            Some(slot) => slot.get_or_init(|| Arc::new(mip_levels(image, light))),
             // an output put in after the cook was made: built for this read only
             None => {
-                *spare = mip_levels(image);
+                *spare = mip_levels(image, light);
                 spare
             }
         }
@@ -251,29 +283,15 @@ impl Mip {
 
     /// Bilinear sample repeating along the axes `wrap` names, the edge extended along the others.
     fn sample_wrap(&self, u: f32, v: f32, wrap: [bool; 2]) -> [f32; 4] {
-        if !u.is_finite() || !v.is_finite() {
-            return [0.0; 4];
+        match &self.px {
+            MipPixels::Rgba(px) => bilinear(u, v, [self.w, self.h], wrap, |x, y| px.get(y * self.w + x).copied().unwrap_or([0.0; 4])),
+            MipPixels::Grey(px) => bilinear(u, v, [self.w, self.h], wrap, |x, y| px.get(y * self.w + x).map_or([0.0; 4], |g| [*g, *g, *g, 1.0])),
         }
-        let (w, h) = (self.w.max(1) as i64, self.h.max(1) as i64);
-        let at = |x: i64, y: i64| self.at(if wrap[0] { x } else { x.clamp(0, w - 1) }, if wrap[1] { y } else { y.clamp(0, h - 1) });
-        bilinear_with(u * self.w as f32 - 0.5, v * self.h as f32 - 0.5, at)
     }
 
     /// Bilinear sample with wrap-around (v down), as [`sample`].
     fn sample(&self, u: f32, v: f32) -> [f32; 4] {
-        if !u.is_finite() || !v.is_finite() {
-            return [0.0; 4];
-        }
-        let fx = u * self.w as f32 - 0.5;
-        let fy = v * self.h as f32 - 0.5;
-        let (x0, y0) = (fx.floor() as i64, fy.floor() as i64);
-        let (tx, ty) = (fx - fx.floor(), fy - fy.floor());
-        let (a, b, c, d) = (self.at(x0, y0), self.at(x0 + 1, y0), self.at(x0, y0 + 1), self.at(x0 + 1, y0 + 1));
-        std::array::from_fn(|k| {
-            let top = a[k] + (b[k] - a[k]) * tx;
-            let bot = c[k] + (d[k] - c[k]) * tx;
-            top + (bot - top) * ty
-        })
+        self.sample_wrap(u, v, [true, true])
     }
 
     /// Half the size (at least one pixel): each pixel the mean of the two by two it covers.
@@ -292,10 +310,13 @@ impl Mip {
     }
 }
 
-/// The mip levels of `img` below itself, halving down to one pixel.
-fn mip_levels(img: &TileImage) -> Vec<Mip> {
+/// The mip levels of `img` below itself, halving down to one pixel (`light`: of its colour in linear light).
+fn mip_levels(img: &TileImage, light: bool) -> Vec<Mip> {
     let (w, h) = (img.width() as usize, img.height() as usize);
-    let at = |i: usize| texel(img, (i % w.max(1)) as i64, (i / w.max(1)) as i64);
+    let at = |i: usize| {
+        let (x, y) = (i % w.max(1), i / w.max(1));
+        if light { light_pixel(img, x, y) } else { texel(img, x as i64, y as i64) }
+    };
     // a one-component output reads as its value three times and alpha 1
     let px = if img.comps() == 1 { MipPixels::Grey((0..w * h).map(|i| at(i)[0]).collect()) } else { MipPixels::Rgba((0..w * h).map(at).collect()) };
     let base = Mip { w, h, px };
@@ -351,43 +372,47 @@ fn texel(img: &TileImage, x: i64, y: i64) -> [f32; 4] {
     }
 }
 
-/// Bilinear interpolation around pixel coordinate (`fx`, `fy`) (pixel centres at whole numbers) of `at`'s pixels.
-fn bilinear_with(fx: f32, fy: f32, at: impl Fn(i64, i64) -> [f32; 4]) -> [f32; 4] {
-    let (x0, y0) = (fx.floor() as i64, fy.floor() as i64);
+/// Bilinear value at texture coordinates (`u`, `v`) (v down) of an image of `size` pixels that `at` gives, repeating along
+/// the axes `wrap` names, the edge pixels extended along the others.
+fn bilinear(u: f32, v: f32, size: [usize; 2], wrap: [bool; 2], at: impl Fn(usize, usize) -> [f32; 4]) -> [f32; 4] {
+    if !u.is_finite() || !v.is_finite() {
+        return [0.0; 4];
+    }
+    let (fx, fy) = (u * size[0] as f32 - 0.5, v * size[1] as f32 - 0.5);
     let (tx, ty) = (fx - fx.floor(), fy - fy.floor());
-    let (a, b, c, d) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
+    let [left, right] = pixel_pair(fx.floor() as i64, size[0], wrap[0]);
+    let [top, bottom] = pixel_pair(fy.floor() as i64, size[1], wrap[1]);
+    let (a, b, c, d) = (at(left, top), at(right, top), at(left, bottom), at(right, bottom));
     std::array::from_fn(|k| {
         let top = a[k] + (b[k] - a[k]) * tx;
         let bot = c[k] + (d[k] - c[k]) * tx;
         top + (bot - top) * ty
     })
+}
+
+/// The linear light of every stored sRGB value.
+static LIGHT: LazyLock<Vec<f32>> = LazyLock::new(|| (0..=u16::MAX).map(|value| srgb_to_linear(from_u16(value))).collect());
+
+/// Pixel (x, y) of an sRGB colour image in linear light, its alpha as it is.
+fn light_pixel(img: &TileImage, x: usize, y: usize) -> [f32; 4] {
+    let light = |value: u16| LIGHT.get(usize::from(value)).copied().unwrap_or(0.0);
+    let [red, green, blue, alpha] = img.get(x as u32, y as u32);
+    if img.comps() == 1 { [light(red), light(red), light(red), 1.0] } else { [light(red), light(green), light(blue), from_u16(alpha)] }
 }
 
 /// [`sample`] repeating along the axes `wrap` names (u, v), the edge pixels extended along the others.
 pub fn sample_wrap(img: &TileImage, u: f32, v: f32, wrap: [bool; 2]) -> [f32; 4] {
-    if !u.is_finite() || !v.is_finite() {
-        return [0.0; 4];
-    }
-    let (w, h) = (i64::from(img.width().max(1)), i64::from(img.height().max(1)));
-    let at = |x: i64, y: i64| texel(img, if wrap[0] { x } else { x.clamp(0, w - 1) }, if wrap[1] { y } else { y.clamp(0, h - 1) });
-    bilinear_with(u * img.width() as f32 - 0.5, v * img.height() as f32 - 0.5, at)
+    bilinear(u, v, [img.width() as usize, img.height() as usize], wrap, |x, y| texel(img, x as i64, y as i64))
+}
+
+/// [`sample_wrap`] of an sRGB colour image in linear light.
+fn sample_light(img: &TileImage, u: f32, v: f32, wrap: [bool; 2]) -> [f32; 4] {
+    bilinear(u, v, [img.width() as usize, img.height() as usize], wrap, |x, y| light_pixel(img, x, y))
 }
 
 /// Bilinear sample with wrap-around at texture coordinates (v down).
 pub fn sample(img: &TileImage, u: f32, v: f32) -> [f32; 4] {
-    if !u.is_finite() || !v.is_finite() {
-        return [0.0; 4];
-    }
-    let fx = u * img.width() as f32 - 0.5;
-    let fy = v * img.height() as f32 - 0.5;
-    let (x0, y0) = (fx.floor() as i64, fy.floor() as i64);
-    let (tx, ty) = (fx - fx.floor(), fy - fy.floor());
-    let (a, b, c, d) = (texel(img, x0, y0), texel(img, x0 + 1, y0), texel(img, x0, y0 + 1), texel(img, x0 + 1, y0 + 1));
-    std::array::from_fn(|k| {
-        let top = a[k] + (b[k] - a[k]) * tx;
-        let bot = c[k] + (d[k] - c[k]) * tx;
-        top + (bot - top) * ty
-    })
+    sample_wrap(img, u, v, [true, true])
 }
 
 /// The value at texel (x, y) of an image covering `size`: the very texel when the sizes agree, else sampled.

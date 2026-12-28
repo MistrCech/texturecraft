@@ -39,7 +39,15 @@ use decal_source::DecalSource;
 #[derive(Debug)]
 enum MaterialSource {
     Named(String, ImageUse),
-    Graph { key: Arc<str>, name: String, image: TileImage, srgb: bool, levels: Option<Arc<Vec<Mip>>> },
+    /// A graph's output; `light`: its levels are of its colour in linear light
+    Graph {
+        key: Arc<str>,
+        name: String,
+        image: TileImage,
+        srgb: bool,
+        light: bool,
+        levels: Option<Arc<Vec<Mip>>>,
+    },
 }
 
 #[derive(Debug, PartialEq)]

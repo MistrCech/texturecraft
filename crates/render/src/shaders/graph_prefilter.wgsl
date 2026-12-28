@@ -3,16 +3,16 @@ fn graph_finite(value: f32) -> bool {
     return abs(value) <= 3.402823466e38;
 }
 
-// A graph's cooked output read through its mip chain (ext.x 1), or an authored image read Bilinear HQ through a placed
-// projection (ext.x 1, or 2 for an sRGB colour read on its linear levels; gpu_composite.rs placed_image_levels)
+// A graph's cooked output read through its mip chain, or an authored image read Bilinear HQ through a placed projection
+// (ext.x 1, or 2 for an sRGB colour read on its linear levels; gpu_composite.rs placed_image_levels, graph_operation)
 fn graph_prefilters(layer: Operation) -> bool {
     return layer.ids.y == IMAGE_SOURCE_OPCODE && layer.ext.x != 0u;
 }
 
-// How graph_image_sample reads `layer`'s image: 0 a graph's output, 1 an authored
-// image's stored levels, 2 an authored sRGB colour image's linear levels, its own texels linearized to match
+// How graph_image_sample reads `layer`'s image: 2 an sRGB colour's linear levels, its own texels linearized to match,
+// else as it is stored
 fn placed_image_read(layer: Operation) -> u32 {
-    return select(layer.ext.x, 0u, is_graph_image(layer.ids.w));
+    return layer.ext.x;
 }
 
 // The planes an atlas image of `encoding` keeps per texel (gpu_tile_pattern RgbaEncoding::planes)
@@ -24,6 +24,20 @@ fn graph_uv_footprint(layer: Operation) -> f32 {
     if !graph_prefilters(layer) { return 0.0; }
     let scale = abs(layer.projection.zw);
     return max(scale.x, scale.y) / f32(max(udim_block_resolution(), 1u));
+}
+
+// A square texel `footprint` wide in image units, read at `uv`
+fn graph_square_tap(uv: vec2<f32>, footprint: f32) -> GraphTap {
+    return GraphTap(uv, footprint, vec2(footprint, 0.0), vec2(0.0, footprint));
+}
+
+// The texel's sides through the layer's UV placement (composite.wgsl transformed_uv)
+fn graph_uv_tap(layer: Operation, uv: vec2<f32>) -> GraphTap {
+    if !graph_prefilters(layer) { return graph_square_tap(uv, 0.0); }
+    let step = 1.0 / f32(max(udim_block_resolution(), 1u));
+    let turn = layer.projection.xy;
+    let scale = layer.projection.zw * step;
+    return GraphTap(uv, graph_uv_footprint(layer), turn * scale, vec2(-turn.y, turn.x) * scale);
 }
 
 fn graph_surface_axes(surface: Surface) -> GraphSurfaceAxes {
@@ -53,8 +67,8 @@ fn graph_surface_axes(surface: Surface) -> GraphSurfaceAxes {
 fn graph_projection_footprint(layer: Operation, surface: Surface) -> f32 {
     if !graph_prefilters(layer) { return 0.0; }
     let mode = layer.procedural.w;
-    if mode == 0u { return graph_uv_footprint(layer); }
-    if mode > 4u { return 0.0; }
+    if mode == UV_TILE_PROJECTION && measured_reads { return 1.0 / f32(max(udim_block_resolution(), 1u)); }
+    if mode == 0u || mode > 4u { return 0.0; }
 
     let scale = abs(layer.projection.w) * select(0.5, 1.0, mode == 1u);
     return graph_surface_axes(surface).length * scale;
@@ -106,48 +120,54 @@ fn graph_triplanar_axes(frame: u32, surface: Surface) -> GraphSurfaceAxes {
 
 fn graph_plane_tap(frame: u32, plane: u32, side: vec3<f32>, axes: GraphSurfaceAxes, point: vec2<f32>) -> GraphTap {
     if all(axes.across == vec3(0.0)) && all(axes.down == vec3(0.0)) {
-        return GraphTap(point, axes.length);
+        return graph_square_tap(point, axes.length);
     }
 
     let across = graph_image_axis(frame, graph_plane_axis(axes.across, plane, side));
     let down = graph_image_axis(frame, graph_plane_axis(axes.down, plane, side));
-    // compose::placed: one read at the level of the geometric mean of the texel's sides
+    // compose::placed: TextureCraft's own rules read once at the level of the geometric mean of the texel's sides
     let side_mean = sqrt(length(across) * length(down));
-    return GraphTap(point, select(0.0, side_mean, graph_finite(side_mean)));
+    return GraphTap(point, select(0.0, side_mean, graph_finite(side_mean)), across, down);
 }
 
 fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>, read: u32) -> vec4<f32> {
-    var table = 0u;
-    var detail = 0.0;
-    let flags = srgb[image + 2u];
-    if tap.footprint > 0.0 {
-        let side = f32(max(srgb[image], srgb[image + 1u]));
-        let footprint = tap.footprint * side * select(1.0, MEASURED_GRAPH_FOOTPRINT, measured_blend);
-        if footprint > 1.0 && graph_finite(footprint) {
-            if (flags & 512u) != 0u {
-                // The level table follows the base image's planes
-                table = image + 3u + 3u * image_plane_count(flags & 255u);
-                detail = min(log2(footprint), f32(srgb[table]));
-            }
-        }
-    }
-    let linearize = read == 2u && (flags & 256u) != 0u;
-
-    let fine = u32(floor(detail));
-    let blend = detail - f32(fine);
-    let levels = select(1u, 2u, blend > 0.0);
     if !placed_uv_covered(tap.uv, repeat) { return vec4(0.0); }
+    let flags = srgb[image + 2u];
+    // The level table follows the base image's planes
+    let table = image + 3u + 3u * image_plane_count(flags & 255u);
+    var coarsest = 0u;
+    if (flags & 512u) != 0u { coarsest = srgb[table]; }
+    let size = vec2<f32>(vec2(srgb[image], srgb[image + 1u]));
 
-    var samples = array<vec4<f32>, 2>(vec4(0.0), vec4(0.0));
-    for (var level = 0u; level < levels; level++) {
-        let index = fine + level;
-        var descriptor = image;
-        if index > 0u { descriptor = srgb[table + index]; }
-        samples[level] = material_image_at_with_repeat(descriptor, tap.uv, repeat);
-        if linearize && index == 0u {
-            let encoded = clamp(samples[level].rgb, vec3(0.0), vec3(1.0));
-            samples[level] = vec4(select(pow((encoded + 0.055) / 1.055, vec3(2.4)), encoded / 12.92, encoded <= vec3(0.04045)), samples[level].a);
+    // TextureCraft's own rules read once between two levels, as the last of the measured reads
+    var first = 8u;
+    var minified = Minify(0u, 0.0, 0.0);
+    if measured_reads {
+        minified = minify(tap.across * size, tap.down * size);
+        if minified.share > 0.0 { first = 0u; }
+    } else {
+        let footprint = tap.footprint * max(size.x, size.y);
+        if footprint > 1.0 && graph_finite(footprint) {
+            let detail = min(log2(footprint), f32(coarsest));
+            minified = Minify(u32(floor(detail)), fract(detail), 0.0);
         }
     }
-    return samples[0] + (samples[1] - samples[0]) * blend;
+
+    let linearize = read == 2u && (flags & 256u) != 0u;
+    var sum = vec4(0.0);
+    for (var index = first; index < 9u; index++) {
+        let place = minify_read(minified, index);
+        var level = minified;
+        if measured_reads && !one_read && index == 8u { level = Minify(0u, 0.0, 0.0); }
+        for (var coarser = 0u; coarser < 2u; coarser++) {
+            let weight = place.z * select(1.0 - level.lean, level.lean, coarser == 1u);
+            if weight <= 0.0 { continue; }
+            let at = min(level.level + coarser, coarsest);
+            var descriptor = image;
+            if at > 0u { descriptor = srgb[table + at]; }
+            let uv = tap.uv + tap.across * place.x + tap.down * place.y;
+            sum += weight * material_image_at_in_light(descriptor, uv, repeat, linearize && at == 0u);
+        }
+    }
+    return sum;
 }

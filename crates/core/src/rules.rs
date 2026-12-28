@@ -8,6 +8,7 @@
 //! - [`HeightNormal`]: how the exported normal map is derived from the height channel and combined with the baked
 //!   normal and the normal channel.
 //! - [`SharedUvs`]: which surface a texel shows where UVs overlap.
+//! - [`MinifiedReads`]: how a fill reads an image smaller than it is stored.
 
 use serde::{Deserialize, Serialize};
 
@@ -22,12 +23,15 @@ pub struct CompositeRules {
     pub height_normal: HeightNormal,
     #[serde(default, skip_serializing_if = "SharedUvs::is_native")]
     pub shared_uvs: SharedUvs,
+    #[serde(default, skip_serializing_if = "MinifiedReads::is_native")]
+    pub minified: MinifiedReads,
 }
 
 impl CompositeRules {
-    /// The rules measured from the reference app, with the height filter of the document it came from.
+    /// The rules measured from the reference app, with the height filter of the document it came from (the image filter is
+    /// its current one, see [`MinifiedReads::for_document_format`]).
     pub fn measured(height_normal: HeightNormal) -> CompositeRules {
-        CompositeRules { blend: BlendRules::Measured, height_normal, shared_uvs: SharedUvs::NearestToOrigin }
+        CompositeRules { blend: BlendRules::Measured, height_normal, shared_uvs: SharedUvs::NearestToOrigin, minified: MinifiedReads::Nine }
     }
 
     /// True for TextureCraft's own rules (the project file leaves the setting out).
@@ -55,37 +59,15 @@ pub enum BlendRules {
     ///   `t w (1 - a) + b a (1 - w) + f(b, t) w a` ([`mix_over`]), so over nothing it shows its own value whatever its
     ///   mode, and so does an effect over the content below it in its layer. A folder that does not pass through
     ///   composites its children on their own, from nothing, and lays the result over the stack below with its own mode.
-    /// - A graph fill read smaller than it was cooked, and an image tiled over the UVs or laid through a placed
-    ///   projection, takes a sharper mip level ([`MEASURED_GRAPH_FOOTPRINT`]).
+    /// - Brush tips and stencils are read once, sharper than the texel ([`MEASURED_PAINT_FOOTPRINT`]).
     Measured,
 }
 
-/// Under [`BlendRules::Measured`] a prefiltered graph fill's footprint counts as this share of the texel: 2^-0.9, the
-/// mip level 0.9 sharper than the texel's own. Measured with `verify` against the stored results of three projects
-/// (each with tiled fabric graphs): in each the error is least at a level
-/// 0.9 to 1.0 sharper and grows on both sides (0.7, 1.25). Height mean error 2.31, 1.87, 1.82 at the texel's own
-/// level against 0.50, 0.60, 0.46 at this one.
-///
-/// Images tiled over the UVs follow it too: on a set of a fourth project whose masks tile 4096 px scratch images over 1024
-/// texels, the roughness error is least at this very share (standard deviation in 8-bit steps: 6.04 at the texel's own
-/// level, 3.26 at 0.57, 3.16 here, 3.19 at 0.5, 4.19 at 0.4), where the finest detail also is as strong as the original's.
-///
-/// So do graphs and images laid by placed projections, read once at the level of the texel's mean side: over a whole set
-/// of a fifth project (107 tri-planar fills) the finest detail is then as strong as the original's on every surface, and
-/// the roughness and normal errors fall from 3.10 and 1.34 to 2.60 and 0.99.
-pub const MEASURED_GRAPH_FOOTPRINT: f32 = 0.535_886_7;
+/// Under [`BlendRules::Measured`] a brush tip or a stencil reads the mip level of this share of the texel's footprint:
+/// 2^-0.9, 0.9 levels sharper than the texel's own. Fitted to the original's stored results (see the two readers).
+pub const MEASURED_PAINT_FOOTPRINT: f32 = 0.535_886_7;
 
 impl BlendRules {
-    /// The footprint a prefiltered graph fill or image reads its mip levels by under these rules:
-    /// `footprint` (image units per texel) as TextureCraft's own rules take it, [`MEASURED_GRAPH_FOOTPRINT`] of it under
-    /// the measured ones.
-    pub fn graph_footprint(self, footprint: f32) -> f32 {
-        match self {
-            BlendRules::Native => footprint,
-            BlendRules::Measured => footprint * MEASURED_GRAPH_FOOTPRINT,
-        }
-    }
-
     /// One component of a separable blend under these rules (non-separable modes act as `Normal`).
     pub fn blend1(self, mode: BlendMode, a: f32, b: f32) -> f32 {
         match self {
@@ -150,6 +132,34 @@ impl SharedUvs {
     /// True for TextureCraft's own rule (the project file leaves the setting out).
     pub fn is_native(&self) -> bool {
         *self == SharedUvs::Native
+    }
+}
+
+/// How a fill reads a graph or an image smaller than it is stored, over the UVs or laid through a placed projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+pub enum MinifiedReads {
+    /// TextureCraft's own: once, between the two levels nearest to the texel's size (over the UVs its longer side).
+    #[default]
+    Native,
+    /// Measured of a document of format 35: once, between the two levels nearest to the geometric mean of the texel's sides,
+    /// a colour in linear light. One graph laid 15 by 2 times over the set tells the mean from either side.
+    Once,
+    /// Measured: nine times, a third of the texel apart, and a colour averaged in linear light (`compose`'s `minify`). An
+    /// image laid 1:1 over the texture set is still read once.
+    Nine,
+}
+
+impl MinifiedReads {
+    /// True for TextureCraft's own reading (the project file leaves the setting out).
+    pub fn is_native(&self) -> bool {
+        *self == MinifiedReads::Native
+    }
+
+    /// The reading behind the stored results of a document of format `version`: the one measured of format 35, whose fills
+    /// have no filtering setting yet, reads once. Fills have the setting from format 55 at the latest, and the documents
+    /// measured from there on read nine times.
+    pub fn for_document_format(version: u32) -> MinifiedReads {
+        if version < 55 { MinifiedReads::Once } else { MinifiedReads::Nine }
     }
 }
 
@@ -409,6 +419,8 @@ mod tests {
         assert_eq!(HeightNormal::for_document_format(59), HeightNormal::Sobel);
         assert_eq!(HeightNormal::for_document_format(61), HeightNormal::Sobel);
         assert_eq!(HeightNormal::for_document_format(64), HeightNormal::Backward);
+        assert_eq!(MinifiedReads::for_document_format(35), MinifiedReads::Once);
+        assert_eq!(MinifiedReads::for_document_format(80), MinifiedReads::Nine);
         assert_eq!(HeightNormal::Native.gradient(|_, _| 1.0), None);
         // a ramp of 0.01 per texel in x: both filters see 0.01
         for f in [HeightNormal::Sobel, HeightNormal::Backward] {
@@ -425,12 +437,12 @@ mod tests {
     fn rules_round_trip_through_json() {
         let r = CompositeRules::measured(HeightNormal::Sobel);
         let json = serde_json::to_value(r).unwrap_or_default();
-        assert_eq!(json, serde_json::json!({"blend": "Measured", "height_normal": "Sobel", "shared_uvs": "NearestToOrigin"}));
+        assert_eq!(json, serde_json::json!({"blend": "Measured", "height_normal": "Sobel", "shared_uvs": "NearestToOrigin", "minified": "Nine"}));
         assert_eq!(serde_json::from_value::<CompositeRules>(json).ok(), Some(r));
         assert_eq!(serde_json::from_value::<CompositeRules>(serde_json::json!({})).ok(), Some(CompositeRules::default()));
-        // a project saved before the rule was known keeps the look it was saved with
+        // a project saved before the last two rules were known keeps the look it was saved with
         let saved = serde_json::json!({"blend": "Measured", "height_normal": "Sobel"});
-        let old = CompositeRules { shared_uvs: SharedUvs::Native, ..r };
+        let old = CompositeRules { shared_uvs: SharedUvs::Native, minified: MinifiedReads::Native, ..r };
         assert_eq!(serde_json::from_value::<CompositeRules>(saved.clone()).ok(), Some(old));
         assert_eq!(serde_json::to_value(old).ok(), Some(saved));
     }

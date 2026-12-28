@@ -10,7 +10,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use rayon::prelude::*;
-use texturecraft_core::rules::MEASURED_GRAPH_FOOTPRINT;
+use texturecraft_core::rules::MEASURED_PAINT_FOOTPRINT;
 use texturecraft_texel::noise;
 
 pub use crate::alpha_control::AlphaControl;
@@ -333,7 +333,7 @@ impl AlphaImage {
     ///
     /// The library's own alphas take a whole level, [`AlphaImage::level_for`], whatever the slope. A shape from outside
     /// takes the level by the area of the stamp a texel covers, which shrinks as the surface turns away, at
-    /// [`MEASURED_GRAPH_FOOTPRINT`] of its width. Measured on six projects against their stored results: where the two
+    /// [`MEASURED_PAINT_FOOTPRINT`] of its width. Measured on six projects against their stored results: where the two
     /// rules differ the error falls from 6.2 to 2.3 steps of 8 bits (metallic of a suit of armour, whose finest detail
     /// goes from 0.78 of the original's strength to its own), and on steep faces a scratched edge keeps the grain that
     /// a level taken without the slope wears down to less than half.
@@ -341,7 +341,7 @@ impl AlphaImage {
         if !self.outside {
             return self.level_for(radius) as f32;
         }
-        let texels = BASE as f32 / (radius * 2.0) * cosine.abs().sqrt() * MEASURED_GRAPH_FOOTPRINT;
+        let texels = BASE as f32 / (radius * 2.0) * cosine.abs().sqrt() * MEASURED_PAINT_FOOTPRINT;
         if texels.is_nan() {
             return 0.0;
         }

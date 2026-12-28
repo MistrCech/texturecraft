@@ -45,14 +45,15 @@ impl MaterialImages {
         index
     }
 
-    pub(crate) fn register_graph(&mut self, key: &Arc<str>, (name, image): (&str, &TileImage), cooked: &Cooked, mipmapped: bool) -> u32 {
+    pub(crate) fn register_graph(&mut self, key: &Arc<str>, (name, image): (&str, &TileImage), cooked: &Cooked, (mipmapped, light): (bool, bool)) -> u32 {
         for (index, source) in self.sources.iter_mut().enumerate() {
-            if let MaterialSource::Graph { key: existing_key, name: existing_name, levels, .. } = source
+            if let MaterialSource::Graph { key: existing_key, name: existing_name, light: existing_light, levels, .. } = source
                 && existing_key == key
                 && existing_name == name
+                && (*existing_light == light || !mipmapped)
             {
                 if mipmapped && levels.is_none() {
-                    *levels = cooked.output_mips(name);
+                    *levels = cooked.output_mips(name, light);
                 }
                 return index as u32;
             }
@@ -60,8 +61,8 @@ impl MaterialImages {
 
         let index = self.sources.len() as u32;
         let srgb = !cooked.is_linear(Some(name));
-        let levels = mipmapped.then(|| cooked.output_mips(name)).flatten();
-        self.sources.push(MaterialSource::Graph { key: key.clone(), name: name.to_owned(), image: image.clone(), srgb, levels });
+        let levels = mipmapped.then(|| cooked.output_mips(name, light)).flatten();
+        self.sources.push(MaterialSource::Graph { key: key.clone(), name: name.to_owned(), image: image.clone(), srgb, light, levels });
         index
     }
 
@@ -171,8 +172,17 @@ impl MaterialImages {
     pub(crate) fn atlas_images(&self) -> impl Iterator<Item = (ColorImage<'_>, AtlasMips)> {
         let authored = self.atlas.iter().map(|(image, mips)| (ColorImage::Authored(image), *mips));
         authored.chain(self.sources.iter().filter_map(|source| match source {
-            MaterialSource::Graph { key, name, image, srgb, levels } => {
-                let mips = if levels.as_ref().is_none_or(|levels| levels.is_empty()) { AtlasMips::None } else { AtlasMips::Stored };
+            MaterialSource::Graph { key, name, image, srgb, light, levels } => {
+                let mips = match levels {
+                    Some(levels) if !levels.is_empty() => {
+                        if *light {
+                            AtlasMips::LinearColor
+                        } else {
+                            AtlasMips::Stored
+                        }
+                    }
+                    _ => AtlasMips::None,
+                };
                 Some((ColorImage::Cooked { key, name, image, srgb: *srgb, levels: levels.as_ref() }, mips))
             }
             MaterialSource::Named(..) => None,

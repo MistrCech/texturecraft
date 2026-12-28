@@ -11,6 +11,8 @@ pub(crate) use device_variants::DeviceVariants;
 mod tests {
     use std::collections::HashMap;
 
+    use texturecraft_core::MinifiedReads;
+
     use super::super::packages::ShaderFlags;
     use super::pipeline_features::PipelineFeatures;
     use crate::gpu_composite::{GpuCompositor, oracle};
@@ -53,6 +55,7 @@ mod tests {
             thumb: 0,
             extended_blend_modes: true,
             measured_blend: true,
+            minified: MinifiedReads::Nine,
             generators: true,
             generator_controls: true,
             curvature: true,
@@ -77,13 +80,6 @@ mod tests {
         let levels = format!("const FOLDER_LEVELS: u32 = {}u;", texturecraft_core::project::MAX_DEPTH + 1);
 
         assert!(include_str!("../shaders/composite_spatial.wgsl").contains(&levels));
-    }
-
-    #[test]
-    fn the_composite_shader_takes_the_measured_graph_footprint() {
-        let share = format!("const MEASURED_GRAPH_FOOTPRINT: f32 = {};", texturecraft_core::rules::MEASURED_GRAPH_FOOTPRINT);
-
-        assert!(include_str!("../shaders/composite.wgsl").contains(&share), "{share}");
     }
 
     fn entry_points(features: PipelineFeatures) -> Vec<&'static str> {

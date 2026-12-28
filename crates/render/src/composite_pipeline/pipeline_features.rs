@@ -2,6 +2,8 @@ use super::super::packages::{self, ShaderFlags};
 use super::super::{
     ANCHOR_PUBLISH_LAYER, ANCHOR_SOURCE, COLOR_SELECTION_OPCODE, CompositeProgram, FIRST_EXTENDED_PATTERN, FIRST_GENERATOR, TILE_GENERATOR_OPCODE,
 };
+use texturecraft_core::MinifiedReads;
+
 use crate::gpu_image_source::{DECAL_PROJECTION, IMAGE_SOURCE_OPCODE, PLACED_UV_PROJECTION};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -20,6 +22,7 @@ pub(super) struct PipelineFeatures {
     pub(super) thumb: u32,
     pub(super) extended_blend_modes: bool,
     pub(super) measured_blend: bool,
+    pub(super) minified: MinifiedReads,
     pub(super) generators: bool,
     // P1: an operation on the wear, section or light controls
     pub(super) generator_controls: bool,
@@ -55,6 +58,7 @@ impl PipelineFeatures {
             curved_warp: program.material_images.has_curved_warp(),
             mask_preview: program.is_mask_preview(),
             measured_blend: program.measured_blend,
+            minified: program.minified,
             extended_blend_modes: program.measured_blend && program.groups.depth != 0,
             thumb: program.thumb[0],
             spatial: !program.filters.stages.is_empty(),
@@ -142,7 +146,7 @@ impl PipelineFeatures {
                 self.authored_images,
                 include_str!("../shaders/material_image.wgsl"),
                 "fn authored_image_sample(layer: Operation, uv: vec2<f32>, surface: Surface, with_alpha: bool) -> vec4<f32> { return vec4(layer.low.rgb, 1.0); }\n                 fn decal_fill_point(layer: Operation, uv: vec2<f32>, surface: Surface) -> DecalPoint { return DecalPoint(uv, 1.0, true, vec4(layer.low.rgb, 1.0)); }\n                 fn material_image_at(image: u32, uv: vec2<f32>) -> vec4<f32> { return vec4(0.0); }\n                 fn material_image_texel(image: u32, pixel: vec2<i32>, size: vec2<i32>) -> vec4<f32> { return vec4(0.0); }\n                 const MISSING_IMAGE: u32 = 0xffffffffu;\n                 fn decode_image_sample(layer: Operation, rgb: vec3<f32>) -> vec3<f32> { return rgb; }
-                 fn authored_image_placed(layer: Operation, uv: vec2<f32>, repeat: vec2<bool>, footprint: f32) -> vec4<f32> { return vec4(layer.low.rgb, 1.0); }
+                 fn authored_image_placed(layer: Operation, tap: GraphTap, repeat: vec2<bool>) -> vec4<f32> { return vec4(layer.low.rgb, 1.0); }
                  fn authored_image_triplanar(layer: Operation, surface: Surface, with_alpha: bool) -> vec4<f32> { return vec4(layer.low.rgb, 1.0); }
                  fn authored_image_warp(layer: Operation, surface: Surface, with_alpha: bool) -> vec4<f32> { return vec4(layer.low.rgb, 1.0); }
                  fn material_image_at_with_repeat(image: u32, uv: vec2<f32>, repeat: vec2<bool>) -> vec4<f32> { return vec4(0.0); }",
@@ -152,11 +156,12 @@ impl PipelineFeatures {
                 include_str!("../shaders/graph_prefilter.wgsl"),
                 "fn graph_prefilters(layer: Operation) -> bool { return false; }
                  fn placed_image_read(layer: Operation) -> u32 { return 0u; }
-                 fn graph_uv_footprint(layer: Operation) -> f32 { return 0.0; }
+                 fn graph_square_tap(uv: vec2<f32>, footprint: f32) -> GraphTap { return GraphTap(uv, 0.0, vec2(0.0), vec2(0.0)); }
+                 fn graph_uv_tap(layer: Operation, uv: vec2<f32>) -> GraphTap { return GraphTap(uv, 0.0, vec2(0.0), vec2(0.0)); }
                  fn graph_projection_footprint(layer: Operation, surface: Surface) -> f32 { return 0.0; }
                  fn graph_warp_footprint(frame: u32, surface: Surface, image_per_grid: f32) -> f32 { return 0.0; }
                  fn graph_triplanar_axes(frame: u32, surface: Surface) -> GraphSurfaceAxes { return GraphSurfaceAxes(vec3(0.0), vec3(0.0), 0.0); }
-                 fn graph_plane_tap(frame: u32, plane: u32, side: vec3<f32>, axes: GraphSurfaceAxes, point: vec2<f32>) -> GraphTap { return GraphTap(point, 0.0); }
+                 fn graph_plane_tap(frame: u32, plane: u32, side: vec3<f32>, axes: GraphSurfaceAxes, point: vec2<f32>) -> GraphTap { return GraphTap(point, 0.0, vec2(0.0), vec2(0.0)); }
                  fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>, read: u32) -> vec4<f32> { return material_image_at_with_repeat(image, tap.uv, repeat); }",
             ),
             include(
@@ -264,7 +269,7 @@ impl PipelineFeatures {
         .join("\n")
     }
 
-    pub(super) fn constants(self, grouped: bool) -> [(&'static str, f64); 12] {
+    pub(super) fn constants(self, grouped: bool) -> [(&'static str, f64); 14] {
         [
             ("enable_authored_images", f64::from(u8::from(self.built_in_image_fills))),
             ("enable_placed_uv", f64::from(u8::from(self.placed_uv))),
@@ -278,6 +283,8 @@ impl PipelineFeatures {
             ("composite_capture", f64::from(u8::from(self.capture))),
             ("composite_thumb", f64::from(self.thumb)),
             ("measured_blend", f64::from(u8::from(self.measured_blend))),
+            ("measured_reads", f64::from(u8::from(!self.minified.is_native()))),
+            ("one_read", f64::from(u8::from(self.minified == MinifiedReads::Once))),
         ]
     }
 }

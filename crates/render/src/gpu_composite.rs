@@ -893,16 +893,18 @@ fn graph_operation(
         && match projection {
             Projection::Uv { scale, rotation, offset } => *scale != [1.0, 1.0] || *rotation != 0.0 || *offset != [0.0, 0.0],
             Projection::Triplanar { .. } | Projection::Planar { .. } | Projection::Placed(_) => true,
-            _ => false,
+            // the measured reads average a colour in linear light through every projection
+            _ => !inputs.minified.is_native(),
         };
     // a graph the compositor gives what it reads (the UV mask, each UV tile's baked maps) is read from its use's cook, as one
     // reading the stack is
     let tiles = inputs.tile_grid.map_or(1, |grid| grid.cols * grid.rows);
     let from_use = dynamic || texturecraft_compose::eval::cooked_by_compositor(graph, projection, tiles);
-    let Some((binding, alpha_slot)) = inputs.graph_image(graph, output, alpha, owner, from_use, prefilter)? else { return Ok(None) };
+    let light = prefilter && !inputs.minified.is_native() && channel == ChannelKind::Color;
+    let Some((binding, alpha_slot, light)) = inputs.graph_image(graph, output, alpha, owner, from_use, (prefilter, light))? else { return Ok(None) };
     let mut op = Operation { ids: [0, IMAGE_SOURCE_OPCODE, binding, kind], ..Operation::zeroed() };
     op.procedural[1] = alpha_slot;
-    op.ext[0] = u32::from(prefilter);
+    op.ext[0] = u32::from(prefilter) + u32::from(light);
     op.procedural[2] = u32::from(texturecraft_compose::eval::cook_spans_atlas(graph, projection, tiles));
     let unsupported = "An imported graph uses a projection that uses CPU compositing.";
     if dynamic {
@@ -945,7 +947,7 @@ fn placed_uv_projection(op: &mut Operation, scale: &[f32; 2], rotation: f32, off
 /// `ext[0]` of an authored image read Bilinear HQ through a placed projection: each tap reads the
 /// level of its footprint, as the CPU's placed reads do (compose `eval::placed_image`). 2 marks an
 /// sRGB colour read, whose halved levels are linear (`ImageUse::MipmappedColor`), 1 any other read.
-/// A graph's prefilter word is 1 too; WGSL `placed_image_read` tells the two apart by the image kind.
+/// A graph's prefilter word is the same, 2 only under the measured rules (`graph_operation`).
 fn placed_image_levels(channel: ChannelKind) -> u32 {
     if channel == ChannelKind::Color { 2 } else { 1 }
 }
@@ -3848,7 +3850,7 @@ mod procedural_tests {
     #[test]
     fn imported_graph_sources_and_stack_effects_keep_gpu_compositing() {
         use texturecraft_compose::{Composite, composite_tiles, eval::prepare_texture_set_graphs, tile_bytes};
-        use texturecraft_core::{CompositeRules, GraphInput, HeightNormal, ImagePlacement, PlacedProjection, Volume};
+        use texturecraft_core::{CompositeRules, GraphInput, HeightNormal, ImagePlacement, MinifiedReads, PlacedProjection, Volume};
 
         let Some(mut gpu) = Headless::for_required_tests() else { return };
         let mesh = Arc::new(primitives::plane(1.0, 1));
@@ -3937,8 +3939,17 @@ mod procedural_tests {
                 image: ImagePlacement { tiling: [scale; 2], offset: [-0.25 / scale, 0.0], ..Default::default() },
                 repeat: Default::default(),
             })),
+            // one and a half and seven graph pixels per texel, turned
+            Projection::Uv { scale: [scale * 0.09, scale * 0.44], rotation: 17.0, offset: [0.1, 0.2] },
+            Projection::Placed(Box::new(PlacedProjection {
+                mode: PlacedMode::Uv { scale: [scale * 0.3, scale * 0.4], rotation: -29.0, offset: [0.1, 0.2] },
+                volume: Volume::default(),
+                image: ImagePlacement::default(),
+                repeat: Default::default(),
+            })),
+            Projection::UvTile,
         ];
-        let channels = [Channel::Roughness, Channel::Metallic];
+        let channels = [Channel::BaseColor, Channel::Roughness, Channel::Metallic];
         let mut scaled = Project::new("Scaled graph fill", "builtin:plane");
         scaled.texture_sets.push(TextureSet::new("Plane", 0, TILE));
         let mut sharp = GraphRef::new(halves, "Halves");
@@ -3946,15 +3957,20 @@ mod procedural_tests {
         sharp.unfiltered = true;
         let id = scaled.alloc_id();
         let fill = Fill {
-            sources: BTreeMap::from([(Channel::Roughness, Source::Graph(Box::new(filtered))), (Channel::Metallic, Source::Graph(Box::new(sharp)))]),
+            sources: BTreeMap::from([
+                (Channel::BaseColor, Source::Graph(Box::new(filtered.clone()))),
+                (Channel::Roughness, Source::Graph(Box::new(filtered))),
+                (Channel::Metallic, Source::Graph(Box::new(sharp))),
+            ]),
             projection: projections[0].clone(),
             ..Default::default()
         };
         scaled.insert_layer(0, Layer::new(id, "Scale", LayerKind::Fill(fill), &channels), None, true).unwrap();
-        // the measured rules read the filtered graph at a sharper mip level, on the GPU as on the CPU
-        for (rules, projection) in [CompositeRules::default(), CompositeRules::measured(HeightNormal::Backward)]
+        // the measured rules read the filtered graph nine times (an old document's once), on the GPU as on the CPU
+        let measured = CompositeRules::measured(HeightNormal::Backward);
+        for (rules, (index, projection)) in [CompositeRules::default(), measured, CompositeRules { minified: MinifiedReads::Once, ..measured }]
             .into_iter()
-            .flat_map(|rules| projections.iter().map(move |projection| (rules, projection.clone())))
+            .flat_map(|rules| projections.iter().cloned().enumerate().map(move |projection| (rules, projection)))
         {
             scaled.rules = rules;
             let LayerKind::Fill(fill) = &mut scaled.layers.get_mut(&id).unwrap().kind else { panic!("expected the graph fill") };
@@ -3970,14 +3986,16 @@ mod procedural_tests {
             let expected = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::Orm, 0, 0);
             let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][1]).unwrap();
             let sample = ((10 * TILE + 10) * 4) as usize;
-            if rules.is_native() {
-                assert!(expected[sample + 1].abs_diff(128) <= 2, "the filtered graph should average to gray");
+            if index < 2 && rules.minified != MinifiedReads::Nine {
+                assert!(expected[sample + 1].abs_diff(128) <= 2, "the filtered graph should average to gray: {:?}", rules.minified);
                 assert!(expected[sample + 1].abs_diff(expected[sample + 2]) > 100, "the unfiltered graph should keep its contrast");
-            } else {
-                assert!(expected[sample + 1].abs_diff(128) > 30, "the measured rules read a sharper level: {}", expected[sample + 1]);
+            } else if index < 2 {
+                assert!(expected[sample + 1].abs_diff(128) > 30, "the nine reads keep some of the contrast: {}", expected[sample + 1]);
             }
-            for (index, (gpu, cpu)) in actual.iter().zip(expected).enumerate() {
-                assert!(gpu.abs_diff(cpu) <= 2, "scaled graph sample {index}: GPU {gpu}, CPU {cpu}");
+            let color = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::BaseColor, 0, 0);
+            let (_, _, actual_color) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap();
+            for (at, (gpu, cpu)) in actual.iter().chain(&actual_color).zip(expected.iter().chain(&color)).enumerate() {
+                assert!(gpu.abs_diff(*cpu) <= 2, "scaled graph {index} sample {at}: GPU {gpu}, CPU {cpu}");
             }
         }
     }
@@ -4242,11 +4260,13 @@ mod procedural_tests {
         let projections =
             [placed(PlacedMode::TriPlanar { hardness: 0.5 }), placed(PlacedMode::Uv { scale: [tiling; 2], rotation: 7.0, offset: [0.013, 0.021] })];
         let channels = [Channel::BaseColor, Channel::Roughness];
-        for projection in projections {
+        let measured = texturecraft_core::CompositeRules::measured(texturecraft_core::HeightNormal::Backward);
+        for (projection, rules) in projections.iter().flat_map(|projection| [Default::default(), measured].map(|rules| (projection.clone(), rules))) {
             let mut spreads = Vec::new();
             for filtering in [Filtering::BilinearHq, Filtering::BilinearSharp] {
                 let sampling = Sampling { filtering, ..Sampling::SAVED_BEFORE };
                 let mut project = Project::new("Placed image levels", "builtin:plane");
+                project.rules = rules;
                 project.texture_sets.push(TextureSet::new("Plane", 0, SIZE));
                 let fill = Fill {
                     sources: BTreeMap::from([(Channel::BaseColor, Source::image("color")), (Channel::Roughness, Source::image("gray"))]),
@@ -4345,6 +4365,7 @@ mod paint_window_tests {
             display_outputs: 0,
             glossiness: false,
             measured_blend: false,
+            minified: Default::default(),
             unit_channels: 0,
             mix_baked_ao: false,
             ambient_occlusion: false,

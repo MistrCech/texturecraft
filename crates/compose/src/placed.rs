@@ -11,10 +11,9 @@
 //! | warp | the image coordinate of the grid's surface over the point ([`warp`]) | clip, within the depth of the surface, depth falloff over it |
 //!
 //! Prefilter: planar and tri-planar carry the texel's own two axes on the surface through the plane and the placement
-//! into image units and read once, at the mip level of the geometric mean of their lengths. Several reads along the
-//! longer axis at the shorter one's level come no closer to the reference app's results, and one read at the longer
-//! axis' level is further from them. Spherical, cylindrical, warp and texels without axes
-//! take the texel's size on the surface.
+//! into image units. TextureCraft's own rules read once, at the mip level of the geometric mean of their lengths; the
+//! measured ones read as [`crate::minify::Minify`] says. Spherical, cylindrical, warp and texels without axes take the
+//! texel's size on the surface.
 
 pub mod warp;
 
@@ -33,6 +32,14 @@ pub struct Tap {
     pub weight: f32,
     /// The texel's size in image units, for the prefilter.
     pub footprint: f32,
+    /// The texel's sides across and down in image units (a square of `footprint` where the projection bends).
+    pub sides: [Vec2; 2],
+}
+
+impl Tap {
+    fn square(uv: Vec2, weight: f32, footprint: f32) -> Tap {
+        Tap { uv, weight, footprint, sides: [Vec2::new(footprint, 0.0), Vec2::new(0.0, footprint)] }
+    }
 }
 
 /// Up to three taps and the projection's coverage at the point.
@@ -235,11 +242,12 @@ pub fn tri_planar_planes(l: Vec3, n: Vec3) -> [Vec2; 3] {
 /// A tap at projection coordinates `coords`, prefiltered by the texel's local axes `d` through `plane` (a local
 /// displacement → projection coordinates) when known, else by the isotropic local length `len`.
 fn plane_tap(place: &Placement, coords: Vec2, weight: f32, d: &[Vec3; 2], plane: impl Fn(Vec3) -> Vec2, len: f32) -> Tap {
-    let mut tap = Tap { uv: place.apply(coords), weight, footprint: len * place.scale };
+    let mut tap = Tap::square(place.apply(coords), weight, len * place.scale);
     if d.iter().any(|a| *a != Vec3::ZERO) {
-        let footprint = (place.linear(plane(d[0])).length() * place.linear(plane(d[1])).length()).sqrt();
+        let sides = d.map(|axis| place.linear(plane(axis)));
+        let footprint = (sides[0].length() * sides[1].length()).sqrt();
         if footprint.is_finite() {
-            tap.footprint = footprint;
+            tap = Tap { footprint, sides, ..tap };
         }
     }
     tap
@@ -250,9 +258,11 @@ pub fn taps(p: &PlacedProjection, bounds: (Vec3, Vec3), pt: &Point) -> Taps {
     if let PlacedMode::Uv { scale, rotation, offset } = &p.mode {
         let (sn, cs) = finite(*rotation, 0.0).to_radians().sin_cos();
         let s = Vec2::new(finite(scale[0], 1.0), finite(scale[1], 1.0));
-        let uv = Vec2::new(pt.uv.x * cs - pt.uv.y * sn, pt.uv.x * sn + pt.uv.y * cs) * s + Vec2::new(finite(offset[0], 0.0), finite(offset[1], 0.0));
+        let turned = |v: Vec2| Vec2::new(v.x * cs - v.y * sn, v.x * sn + v.y * cs) * s;
+        let uv = turned(pt.uv) + Vec2::new(finite(offset[0], 0.0), finite(offset[1], 0.0));
         let footprint = s.x.abs().max(s.y.abs()) * pt.texel_len;
-        return Taps::one(Tap { uv, weight: 1.0, footprint }, 1.0);
+        let sides = [turned(Vec2::new(pt.texel_len, 0.0)), turned(Vec2::new(0.0, pt.texel_len))];
+        return Taps::one(Tap { uv, weight: 1.0, footprint, sides }, 1.0);
     }
     let vol = VolumeFrame::new(&p.volume, bounds);
     let place = Placement::new(&p.image);
@@ -292,7 +302,7 @@ pub fn taps(p: &PlacedProjection, bounds: (Vec3, Vec3), pt: &Point) -> Taps {
             let lat = if r > 1e-9 { (l.y / r).clamp(-1.0, 1.0).asin() } else { 0.0 };
             let footprint = len / (std::f32::consts::PI * r.max(1e-3)) * place.scale;
             let coords = Vec2::new(0.5 + lon / std::f32::consts::TAU, 0.5 - lat / std::f32::consts::PI);
-            Taps::one(Tap { uv: place.apply(coords), weight: 1.0, footprint }, vol.clip_coverage(l))
+            Taps::one(Tap::square(place.apply(coords), 1.0, footprint), vol.clip_coverage(l))
         }
         PlacedMode::Cylindrical { facing, coverage, hide_caps } => {
             let angle_range = if coverage.is_finite() { coverage.clamp(1e-3, 360.0) } else { 360.0 }.to_radians();
@@ -304,7 +314,7 @@ pub fn taps(p: &PlacedProjection, bounds: (Vec3, Vec3), pt: &Point) -> Taps {
             let cover = if inside && !cap { vol.clip_coverage(l) * facing_falloff(facing, radial_cos) } else { 0.0 };
             let footprint = len.max(len / (angle_range * r.max(1e-3))) * place.scale;
             let coords = Vec2::new(0.5 + angle / angle_range, 0.5 - l.y);
-            Taps::one(Tap { uv: place.apply(coords), weight: 1.0, footprint }, cover)
+            Taps::one(Tap::square(place.apply(coords), 1.0, footprint), cover)
         }
         PlacedMode::Warp { depth, grid } => {
             let Ok(surface) = warp::surface_for(grid) else { return Taps::default() };
@@ -318,7 +328,7 @@ pub fn taps(p: &PlacedProjection, bounds: (Vec3, Vec3), pt: &Point) -> Taps {
             let cover = vol.clip_coverage(l) * depth_falloff(depth, dz, reach);
             let footprint = len * warp::GRID_PER_LOCAL * hit.image_per_grid as f32 * place.scale;
             let uv = Vec2::new(hit.uv[0] as f32, hit.uv[1] as f32);
-            Taps::one(Tap { uv: place.apply(uv), weight: 1.0, footprint }, cover)
+            Taps::one(Tap::square(place.apply(uv), 1.0, footprint), cover)
         }
         PlacedMode::Uv { .. } => Taps::default(),
     }

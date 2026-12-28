@@ -4,7 +4,7 @@ use super::{
 };
 use super::{Arc, BTreeMap, Channel, CompositeGraphs, Cooked, GRAPH_OUTPUT_PENDING, GraphRef, GraphUse, LayerId, generator_p2, gpu_curvature, p3b};
 
-use texturecraft_core::{TileGrid, UDIM_RANGE};
+use texturecraft_core::{MinifiedReads, TileGrid, UDIM_RANGE};
 
 /// A UV tile without its image in a tile-image table.
 pub(crate) const TILE_IMAGE_ABSENT: u32 = 0xffff_fffe;
@@ -60,6 +60,8 @@ pub(super) struct ProceduralInputs<'a> {
     /// P8: the UV tile atlas's grid of blocks (None for a classic set), where a fill with one
     /// image per UV tile finds each block's image (`pack_tile_images`)
     pub(super) tile_grid: Option<TileGrid>,
+    /// How a fill reads a minified image
+    pub(super) minified: MinifiedReads,
     /// The tile-image tables packed so far (`pack_tile_images`): their tiles, how their images
     /// are read, and their offset
     pub(super) tile_tables: Vec<(BTreeMap<u32, String>, ImageUse, u32)>,
@@ -100,6 +102,7 @@ impl<'a> ProceduralInputs<'a> {
             color_inputs: BTreeSet::new(),
             p3b_fields: Vec::new(),
             micro: generator_p2::MicroPlan::default(),
+            minified: MinifiedReads::Native,
             tile_grid: None,
             tile_tables: Vec::new(),
         }
@@ -107,7 +110,8 @@ impl<'a> ProceduralInputs<'a> {
 
     /// The bindings of `graph`'s `output` (and `alpha`) as `owner`'s use reads it: with `dynamic`, the cook the use
     /// notes (a graph reading the stack, or one the compositor gives its inputs, cooked by the CPU's preparation), else
-    /// the graph's own cook.
+    /// the graph's own cook. `prefilter`: whether the output is read through its mip levels, and whether those are of its
+    /// colour in linear light, which only an sRGB output's are (the third value).
     pub(super) fn graph_image(
         &mut self,
         graph: &GraphRef,
@@ -115,8 +119,8 @@ impl<'a> ProceduralInputs<'a> {
         alpha: Option<&str>,
         owner: (LayerId, Option<Channel>),
         dynamic: bool,
-        prefilter: bool,
-    ) -> Result<Option<(u32, u32)>, &'static str> {
+        (prefilter, light): (bool, bool),
+    ) -> Result<Option<(u32, u32, bool)>, &'static str> {
         let inputs = self.graphs.ok_or(GRAPH_OUTPUT_PENDING)?;
         let use_ = GraphUse { set: self.set, id: owner.0, channel: owner.1 };
         if dynamic && !inputs.prepared_stack {
@@ -142,10 +146,11 @@ impl<'a> ProceduralInputs<'a> {
         let (key, cooked) = self.cooked.get(&key).ok_or(GRAPH_OUTPUT_PENDING)?;
         let output = output.or_else(|| cooked.outputs.keys().next().map(String::as_str));
         let Some((name, image)) = output.and_then(|name| cooked.outputs.get_key_value(name)) else { return Ok(None) };
-        let slot = self.materials.register_graph(key, (name, image), cooked, prefilter);
+        let light = light && !cooked.is_linear(Some(name));
+        let slot = self.materials.register_graph(key, (name, image), cooked, (prefilter, light));
         let alpha = alpha.and_then(|name| cooked.outputs.get_key_value(name));
-        let alpha = alpha.map_or(0, |(name, image)| self.materials.register_graph(key, (name, image), cooked, prefilter) + 1);
-        Ok(Some((slot, alpha)))
+        let alpha = alpha.map_or(0, |(name, image)| self.materials.register_graph(key, (name, image), cooked, (prefilter, false)) + 1);
+        Ok(Some((slot, alpha, light)))
     }
 
     /// The side-table table of one image per UV tile, read by `uv_tile_image` in WGSL: the

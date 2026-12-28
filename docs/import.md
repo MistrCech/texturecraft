@@ -111,7 +111,10 @@ are then left out of the project file. An imported project switches on the rules
 renders: measured blend formulas, the blended value clamped to 0..1 before the opacity on channels that store 0..1, a
 layer's mode applying only where something is below (the stack carries coverage), folders that do not pass through
 composited on their own, and the exported normal derived from height with the document's filter (Sobel or backward
-differences) at the measured slope, laid onto the baked normal before the normal channel. Such a project is
+differences) at the measured slope, laid onto the baked normal before the normal channel. A graph or an image a fill
+reads smaller than it is stored is averaged from nine reads a third of the texel apart, colours in linear light
+(`compose::minify`, and the same in the shaders); an image laid 1:1 over the texture set, and every one in a document
+older than format 55, is read once on the level of its texel. Such a project is
 composited without the stack cache below the edited layer (it keeps no coverage).
 
 ## Locked layers and imported projects

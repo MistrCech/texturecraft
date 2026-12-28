@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use rayon::prelude::*;
-use texturecraft_core::rules::MEASURED_GRAPH_FOOTPRINT;
+use texturecraft_core::rules::MEASURED_PAINT_FOOTPRINT;
 use texturecraft_geom::glam::{Mat3, Vec2, Vec3};
 
 /// The stencil's grey and where it lies on the view.
@@ -112,8 +112,8 @@ impl ViewStencil {
 
     /// What the stencil lets through at the view's normalised device coordinates `ndc` (y up), for a texel whose
     /// neighbours lie `steps` from it on the view (along its row and its column): the image's grey there, 0 outside it.
-    /// Where a step passes over several image texels the grey comes from the image's halved copies, as sharp as the
-    /// original reads a minified graph ([`MEASURED_GRAPH_FOOTPRINT`]; measured on a project painted through 14 photo
+    /// Where a step passes over several image texels the grey comes from the image's halved copies, read
+    /// at [`MEASURED_PAINT_FOOTPRINT`] of the step (measured on a project painted through 14 photo
     /// stencils up to 6K: from the full image alone, at the step's own level and at 0.35x the step, all further off).
     pub fn at(&self, ndc: Vec2, steps: [Vec2; 2]) -> f32 {
         let levels = match &self.grey {
@@ -128,7 +128,7 @@ impl ViewStencil {
         }
         let size = levels.0.first().map_or(Vec2::ONE, |l| Vec2::new(l.width as f32, l.height as f32));
         let [a, b] = steps.map(|s| ((self.to_image * Vec3::new(s.x, s.y, 0.0)).truncate() * size).length());
-        levels.at(u, v, a.max(b) * MEASURED_GRAPH_FOOTPRINT)
+        levels.at(u, v, a.max(b) * MEASURED_PAINT_FOOTPRINT)
     }
 }
 

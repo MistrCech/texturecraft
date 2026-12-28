@@ -119,6 +119,16 @@ struct GraphSurfaceAxes {
 struct GraphTap {
     uv: vec2<f32>,
     footprint: f32,
+    // The texel's sides across and down in image units, for the measured rules
+    across: vec2<f32>,
+    down: vec2<f32>,
+}
+
+// How a texel reads an image stored larger under the measured rules (compose minify.rs)
+struct Minify {
+    level: u32,
+    lean: f32,
+    share: f32,
 }
 
 struct WarpHit {
@@ -367,8 +377,7 @@ fn placed_uv_value(layer: Operation, uv: vec2<f32>, with_alpha: bool) -> vec4<f3
         return vec4(0.0);
     }
     if enable_authored_images && layer.ids.y == IMAGE_SOURCE_OPCODE {
-        let footprint = graph_uv_footprint(layer);
-        let sample = authored_image_placed(layer, point, repeat, footprint);
+        let sample = authored_image_placed(layer, graph_uv_tap(layer, point), repeat);
         return vec4(sample.rgb, select(1.0, sample.a, with_alpha));
     }
     return vec4(layer.low.rgb, 1.0);
@@ -834,10 +843,30 @@ fn overlay(a: f32, b: f32) -> f32 {
 // Keep uncommon blend math out of the inlined basic pipeline
 override enable_extended_blend_modes: bool = false;
 override measured_blend: bool = false;
+// A fill reads a minified image as the measured rules do (core MinifiedReads): nine times, or once with `one_read`
+override measured_reads: bool = false;
+override one_read: bool = false;
 
-// texturecraft_core::rules::MEASURED_GRAPH_FOOTPRINT: under the measured rules a graph fill and an image tiled over the UVs
-// or placed read a sharper mip level
-const MEASURED_GRAPH_FOOTPRINT: f32 = 0.5358867;
+// compose Minify::new of a texel spanning `across` and `down` image pixels
+fn minify(across: vec2<f32>, down: vec2<f32>) -> Minify {
+    let sides = vec2(length(across), length(down));
+    let span = select(min(sides.x, sides.y), sqrt(sides.x * sides.y), one_read);
+    if !(span > 1.0 && span <= 3.402823466e38) { return Minify(0u, 0.0, 0.0); }
+    if one_read { return Minify(u32(log2(span)), fract(log2(span)), 0.0); }
+    let detail = max(log2(span / 3.0), 0.0);
+    let between = fract(detail);
+    let lean = between * between * between * (between * (between * 6.0 - 15.0) + 10.0);
+    return Minify(u32(detail), lean, min(span - 1.0, 1.0));
+}
+
+// Read `index` of the nine (compose Minify::read): its steps across and down in texels and its weight. The last is the
+// single read of the full image, the tent's missing corner; with `one_read` it is the only one, on `read`'s own level.
+fn minify_read(read: Minify, index: u32) -> vec3<f32> {
+    if index >= 8u { return vec3(0.0, 0.0, 1.0 - read.share); }
+    let step = vec2(f32(index % 3u), f32(index / 3u)) - 1.0;
+    let tent = 2.0 - abs(step);
+    return vec3(step / 3.0, read.share * select(tent.x * tent.y, 5.0, index == 4u) / 16.0);
+}
 
 fn blend_scalar(mode: u32, a: f32, b: f32) -> f32 {
     switch mode {

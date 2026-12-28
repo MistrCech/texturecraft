@@ -45,6 +45,7 @@
 //! (`crate::gpu_composite::oracle`) per context (colour, other channel, mask), per setting value,
 //! with opacity below 1 and a non-Normal blend.
 
+use texturecraft_compose::eval::laid_one_to_one;
 use texturecraft_compose::frame_placement::warp_reach;
 use texturecraft_compose::pattern::{MIN_CYLINDER_ANGLE, cylinder_axis_index, decal_axes, projector_stretch};
 use texturecraft_core::{
@@ -54,7 +55,7 @@ use texturecraft_geom::glam::{EulerRot, Mat3};
 
 use super::packages::PROJECTION_SELECTORS;
 use super::{ANCHOR_SOURCE, CompositeProgram, Operation, ProceduralInputs, UV_TILE_PROJECTION};
-use crate::gpu_image_source::{DECAL_PROJECTION, IMAGE_SOURCE_OPCODE, ImageUse};
+use crate::gpu_image_source::{DECAL_PROJECTION, IMAGE_SOURCE_OPCODE, ImageUse, PLACED_TRIPLANAR_PROJECTION};
 
 /// Library filter ids P1 still leaves on the CPU (see `gpu_composite_packages.rs`).
 pub(crate) const LIBRARY_STILL_ON_CPU: &[&str] = &[];
@@ -91,6 +92,7 @@ const FLAG_FRAMED: u32 = 1 << 11;
 const FLAG_IMAGE_ALPHA: u32 = 1 << 12;
 const FLAG_FRAME_VALID: u32 = 1 << 13;
 const FLAG_UV_PLACED: u32 = 1 << 14;
+const FLAG_MINIFIED: u32 = 1 << 15;
 /// The symmetry's copy count, from this bit on (the shader reads the count from the side table)
 const COPIES_SHIFT: u32 = 16;
 /// Flags of a coverage that can leave a texel uncovered, so symmetry copies under it get evaluated too
@@ -267,6 +269,11 @@ pub(super) fn place_cover(projection: &Projection, sampling: Sampling, op: &mut 
 
     let mut flags = FLAG_ROUTED;
     let words = side_table(projection, sampling, &mut flags)?;
+    // compose Texel::image_sides
+    let over_uvs = matches!(projection, Projection::Uv { .. } | Projection::UvTile);
+    if !inputs.minified.is_native() && flags & FLAG_HQ != 0 && over_uvs && !laid_one_to_one(projection) {
+        flags |= FLAG_MINIFIED;
+    }
     let offset = inputs.pack_words(&words)?;
 
     // The grids are built over the mesh, their directory written into the side table on upload
@@ -554,6 +561,10 @@ fn put_symmetry(words: &mut [u32; SLOT_WORDS], symmetry: &FillSymmetry) -> Optio
     put(words, SLOT_SYMMETRY_SPAN, &[span])
 }
 
+/// The most reads of a minified image under the measured rules: eight at two mip levels each and one of the full image
+/// (`minify_read` in composite.wgsl).
+const MINIFY_READS: u64 = 17;
+
 /// The work per output texel of operation `op`, whose own work (a Tile Generator's placements
 /// per plane and sample, 0 for other operations) is `own`: P1 adds its fills' cost here, so
 /// bands shrink and one submission stays short; a costly update runs in more bands and
@@ -563,16 +574,22 @@ fn put_symmetry(words: &mut [u32; SLOT_WORDS], symmetry: &FillSymmetry) -> Optio
 /// Bilinear HQ) plus the footprint's neighbours, a pattern or uniform once, and depth culling
 /// and a frame's image alpha add their reads. Symmetry multiplies by the copies only where a
 /// copy can leave the texel uncovered: otherwise the first copy covers it and the rest are
-/// skipped. Fills on the built-in paths add nothing.
-pub(super) fn work_per_texel(op: &Operation, own: u64) -> u64 {
+/// skipped. With the measured reads of a minified image (`measured`) an image or graph read by its texel's sides takes [`MINIFY_READS`] on each plane.
+/// Other fills on the built-in paths add nothing.
+pub(super) fn work_per_texel(op: &Operation, own: u64, measured: bool) -> u64 {
     let flags = op.ext[1];
+    let planes = if matches!(op.procedural[3], TRIPLANAR_PROJECTION | PLACED_TRIPLANAR_PROJECTION) { 3 } else { 1 };
     if flags == 0 {
-        return own;
+        let minified = measured && op.ids[1] == IMAGE_SOURCE_OPCODE && op.ext[0] != 0;
+        return own.saturating_add(if minified { planes * MINIFY_READS } else { 0 });
     }
 
     let hq = u64::from(flags & FLAG_HQ != 0);
-    let planes = if op.procedural[3] == TRIPLANAR_PROJECTION { 3 } else { 1 };
-    let reads = if op.ids[1] == IMAGE_SOURCE_OPCODE { planes * (1 + hq) + hq } else { 1 };
+    let reads = match op.ids[1] == IMAGE_SOURCE_OPCODE {
+        true if flags & FLAG_MINIFIED != 0 => MINIFY_READS,
+        true => planes * (1 + hq) + hq,
+        false => 1,
+    };
     let cover = u64::from(flags & FLAG_DEPTH != 0) + u64::from(flags & FLAG_IMAGE_ALPHA != 0) * (1 + 2 * hq);
     let copies = if flags & FLAG_SYMMETRY != 0 && flags & PARTIAL_COVER != 0 { u64::from(flags >> COPIES_SHIFT) } else { 1 };
     own.saturating_add(copies * (reads + cover))
@@ -585,7 +602,7 @@ pub(super) fn uses_shader(program: &CompositeProgram) -> bool {
 
 /// Whether every fill that reaches P1 is a UV image with no projector coverage or symmetry.
 pub(super) fn uses_only_uv_images(program: &CompositeProgram) -> bool {
-    let sampling = FLAG_ROUTED | FLAG_NEAREST | FLAG_HQ | FLAG_CLAMP_U | FLAG_CLAMP_V;
+    let sampling = FLAG_ROUTED | FLAG_NEAREST | FLAG_HQ | FLAG_CLAMP_U | FLAG_CLAMP_V | FLAG_MINIFIED;
     program.operations.iter().all(|op| {
         let flags = op.ext[1];
         flags == 0
@@ -607,9 +624,9 @@ mod tests {
     use texturecraft_compose::eval::{Composite, Inputs, composite_tiles};
     use texturecraft_compose::{BakedMaps, ImageRes, ImageStore, PixelStore};
     use texturecraft_core::{
-        Backface, BlendMode, Channel, ChannelBlend, ContentsOffset, Decal, DepthCulling, Effect, EffectKind, Fill, FillSymmetry, Filter, Filtering, Layer,
-        LayerId, LayerKind, Mask, MaskBackground, NormalFormat, OutputResolution, Procedural, ProceduralKind, Project, Projection, Projector, Sampling,
-        ShapeCrop, Source, SymmetryKind, TextureSet, UvTransform, UvWrap,
+        Backface, BlendMode, Channel, ChannelBlend, CompositeRules, ContentsOffset, Decal, DepthCulling, Effect, EffectKind, Fill, FillSymmetry, Filter,
+        Filtering, HeightNormal, Layer, LayerId, LayerKind, Mask, MaskBackground, MinifiedReads, NormalFormat, OutputResolution, Procedural, ProceduralKind,
+        Project, Projection, Projector, Sampling, ShapeCrop, Source, SymmetryKind, TextureSet, UvTransform, UvWrap,
     };
     use texturecraft_geom::{Mesh, UvGBuffer, primitives};
     use texturecraft_texel::TILE;
@@ -838,7 +855,7 @@ mod tests {
         // A fill the built-in paths evaluate costs what the bands counted before
         let op = source_operation(Some(&image), &Projection::triplanar(), Sampling::SAVED_BEFORE, [0.5; 3], ChannelKind::Color, &mut ProceduralInputs::new(64))
             .unwrap();
-        assert_eq!((super::work_per_texel(&op, 0), super::work_per_texel(&op, 7)), (0, 7));
+        assert_eq!((super::work_per_texel(&op, 0, false), super::work_per_texel(&op, 7, false)), (0, 7));
     }
 
     /// Image sources read the nearest texel through every projection the built-in paths have
@@ -1194,10 +1211,14 @@ mod tests {
         ];
         for (label, mesh, projection, sampling, flips) in cases {
             assert_fill_matches_material(&mut gpu, &mesh, &projection, sampling, flips, &format!("bilinear HQ {label}"));
-            // The measured rules read a sharper level over the UVs, and the same as before elsewhere
-            let (mut project, owner) = fill_project(&projection, sampling, Some(NormalFormat::DirectX));
-            project.rules = texturecraft_core::CompositeRules::measured(texturecraft_core::HeightNormal::Backward);
-            assert_project_matches(&mut gpu, &mesh, (project, owner), Tolerance::BILINEAR.with_flips(flips), (true, false), &format!("measured {label}"));
+            // The measured rules read a minified image nine times a third of the texel apart
+            // (an old document's once)
+            for minified in [MinifiedReads::Nine, MinifiedReads::Once] {
+                let (mut project, owner) = fill_project(&projection, sampling, Some(NormalFormat::DirectX));
+                project.rules = CompositeRules { minified, ..CompositeRules::measured(HeightNormal::Backward) };
+                let label = format!("measured {label} {minified:?}");
+                assert_project_matches(&mut gpu, &mesh, (project, owner), Tolerance::BILINEAR.with_flips(flips), (true, false), &label);
+            }
         }
     }
 

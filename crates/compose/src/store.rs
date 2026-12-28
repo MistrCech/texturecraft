@@ -5,9 +5,11 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
-use texturecraft_core::{Channel, ChannelKind, Filtering, LayerId, Sampling, UvWrap};
+use texturecraft_core::{Channel, ChannelKind, Filtering, LayerId, MinifiedReads, Sampling, UvWrap};
+use texturecraft_geom::glam::Vec2;
 use texturecraft_texel::{TileImage, from_u16, from_u16_signed, srgb_to_linear};
 
+use crate::minify::{Minify, pixel_pair};
 use crate::mip_level::MipLevel;
 
 /// Painted data of one paint layer channel: premultiplied value(s) plus coverage, u16 per
@@ -242,15 +244,18 @@ pub(crate) fn texel_of(rgba: &[[f32; 4]], width: u32, height: u32, x: i64, y: i6
 
 /// Bilinear sample of `rgba` (texture coordinates, v down), wrapping around on the axes that `repeat`
 fn bilinear(rgba: &[[f32; 4]], width: u32, height: u32, u: f32, v: f32, repeat: (bool, bool)) -> [f32; 4] {
+    bilinear_with(rgba, width, height, u, v, repeat, |texel| texel)
+}
+
+/// [`bilinear`] between the texels as `read` turns them
+fn bilinear_with(rgba: &[[f32; 4]], width: u32, height: u32, u: f32, v: f32, repeat: (bool, bool), read: impl Fn([f32; 4]) -> [f32; 4]) -> [f32; 4] {
     // Texel centres sit half a texel in from the texel's corner
     let texel_x = u * width as f32 - 0.5;
     let texel_y = v * height as f32 - 0.5;
-    let (left, top) = (texel_x.floor() as i64, texel_y.floor() as i64);
     let (across, down) = (texel_x - texel_x.floor(), texel_y - texel_y.floor());
-
-    // A huge coordinate saturates to the last texel instead of overflowing past it
-    let (right, bottom) = (left.saturating_add(1), top.saturating_add(1));
-    let texel = |x, y| texel_of(rgba, width, height, x, y, repeat);
+    let [left, right] = pixel_pair(texel_x.floor() as i64, width as usize, repeat.0);
+    let [top, bottom] = pixel_pair(texel_y.floor() as i64, height as usize, repeat.1);
+    let texel = |x, y| read(rgba.get(y * width as usize + x).copied().unwrap_or([0.0; 4]));
     let (top_left, top_right) = (texel(left, top), texel(right, top));
     let (bottom_left, bottom_right) = (texel(left, bottom), texel(right, bottom));
     let mut blended = [0.0; 4];
@@ -419,6 +424,26 @@ impl ImageRes {
         };
         let sampling = Sampling { filtering: Filtering::BilinearHq, wrap, ..Sampling::SAVED_BEFORE };
         Some(if linear_color { self.sample_srgb_color(u, v, sampling, footprint) } else { self.sample_filtered(u, v, sampling, footprint) })
+    }
+
+    /// The image at `uv` as a texel spanning `across` and `down` (image units) reads it under the measured rules
+    /// ([`Minify`]), the edge extended along the axes `repeat` does not name. `light`: an sRGB colour, read and returned in
+    /// linear light.
+    pub(crate) fn sample_minified(&self, uv: Vec2, sides: [Vec2; 2], repeat: (bool, bool), light: bool, reads: MinifiedReads) -> [f32; 4] {
+        if !uv.is_finite() {
+            return [0.0; 4];
+        }
+        let minify = Minify::new(reads, sides, Vec2::new(self.width as f32, self.height as f32));
+        let levels = match (minify.reads_mips(), light) {
+            (false, _) => &[],
+            (true, false) => self.mips(),
+            (true, true) => self.linear_mip_chain(),
+        };
+        minify.read(uv, |at, level| match level.checked_sub(1).and_then(|k| levels.get(k).or(levels.last())) {
+            Some(mip) => bilinear(&mip.rgba, mip.width, mip.height, at.x, at.y, repeat),
+            None if light => bilinear_with(&self.rgba, self.width, self.height, at.x, at.y, repeat, linearize_rgb),
+            None => bilinear(&self.rgba, self.width, self.height, at.x, at.y, repeat),
+        })
     }
 
     /// [`ImageRes::sample`] repeating only along the axes `wrap` names (u, v): along the others the edge texels extend

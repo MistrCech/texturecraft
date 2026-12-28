@@ -17,9 +17,10 @@ use texturecraft_core::{
     AnisotropicKuwahara, BakedMap, Bevel, BevelSmooth, BlendMode, BlockScales, Channel, ChannelFormat, ChannelKind, ColorMatch, CompareSource, CompositeRules,
     ContentsOffset, CurvatureDetail, CurvatureMode, Effect, EffectKind, FLAT_CURVATURE, Fill, Filter, Filtering, Generator, GeneratorGlobal, GeneratorKind,
     GeometryMask, GraphInput, GraphRef, GrayscaleConversionParameters, HeightMask, HeightToNormal, HeightToNormalMethod, HighpassSpace, ImageInput,
-    KindControls, Layer, LayerId, LayerKind, Mask, MaskBackground, MaskOutline, Mirror, NormalFormat, PlacedProjection, PreparedColorMatch, PreparedGradient,
-    Project, Projection, RepeatMode, Sampling, SectionParameters, ShapeCrop, SharedUvs, Source, SourceColorMode, SourceSlopeBlur, SourceWarp, StylizedShading,
-    TargetColorMode, TextureSet, TileGrid, TileTransform, UvPaddingMode, WarpSourceMode, WearParameters, blend1, blend3, lum, mix3, per_unit, posterize,
+    KindControls, Layer, LayerId, LayerKind, Mask, MaskBackground, MaskOutline, MinifiedReads, Mirror, NormalFormat, PlacedProjection, PreparedColorMatch,
+    PreparedGradient, Project, Projection, RepeatMode, Sampling, SectionParameters, ShapeCrop, SharedUvs, Source, SourceColorMode, SourceSlopeBlur, SourceWarp,
+    StylizedShading, TargetColorMode, TextureSet, TileGrid, TileTransform, UvPaddingMode, WarpSourceMode, WearParameters, blend1, blend3, lum, mix3, per_unit,
+    posterize,
     rules::{BlendRules, mix_over},
 };
 use texturecraft_geom::glam::{Vec2, Vec3};
@@ -362,8 +363,13 @@ impl Inputs<'_> {
     }
 }
 
+/// The sides of a texel `side` wide in an image it lies straight in.
+fn square(side: f32) -> [Vec2; 2] {
+    [Vec2::new(side, 0.0), Vec2::new(0.0, side)]
+}
+
 /// Whether `projection` lays an image on 1:1: each texel reads its own texel of an image as large as the working atlas.
-fn laid_one_to_one(projection: &Projection) -> bool {
+pub fn laid_one_to_one(projection: &Projection) -> bool {
     matches!(projection, Projection::Uv { scale, rotation, offset } if *scale == [1.0, 1.0] && *rotation == 0.0 && *offset == [0.0, 0.0])
 }
 
@@ -4851,7 +4857,6 @@ impl<'a, 'b> Texel<'a, 'b> {
             } else {
                 (step * size).max_element()
             };
-            let span = self.inp.project.rules.blend.graph_footprint(span);
             return [if span.is_finite() { span.max(1.0) } else { 1.0 }, 1.0, 1.0];
         }
 
@@ -5153,10 +5158,11 @@ impl<'a, 'b> Texel<'a, 'b> {
         self.anchors.iter().rev().find(|(id, ..)| *id == anchor).is_some_and(|(_, _, mask)| *mask)
     }
 
-    /// Output `output` of a cook of `graph` sampled through `projection`, as the graph holds it (RGBA); None without it
-    fn graph_sample(&mut self, cooked: Option<&Cooked>, graph: &GraphRef, output: Option<&str>, projection: &Projection) -> Option<[f32; 4]> {
+    /// Output `output` of a cook of `graph` sampled through `projection`, as the graph holds it (RGBA); None without it.
+    /// `light`: the output is sRGB colour, read and returned in linear light (only where [`Self::minified`]).
+    fn graph_sample(&mut self, cooked: Option<&Cooked>, graph: &GraphRef, output: Option<&str>, projection: &Projection, light: bool) -> Option<[f32; 4]> {
         if let Projection::Placed(p) = projection {
-            return self.placed_graph(cooked?, output, p, graph.unfiltered);
+            return self.placed_graph(cooked?, output, p, graph.unfiltered, light);
         }
         let image = cooked?.output(output)?;
 
@@ -5173,8 +5179,19 @@ impl<'a, 'b> Texel<'a, 'b> {
         }
 
         let (coords, _) = self.projected(projection);
-        let footprint = if graph.unfiltered { 0.0 } else { self.inp.project.rules.blend.graph_footprint(self.footprint(projection)) };
         let cooked = cooked?;
+        if let Some(reads) = self.minified(graph, projection) {
+            let sides = self.uv_sides(projection).unwrap_or_else(|| square(self.footprint(projection)));
+            let mut sum = [0.0f32; 4];
+            for (uv, weight) in self.image_uvs(projection, &coords).into_iter().filter(|(_, weight)| *weight > 0.0) {
+                let value = cooked.sample_minified(output, uv, sides, [true, true], light, reads).unwrap_or([0.0; 4]);
+                for (total, value) in sum.iter_mut().zip(value) {
+                    *total += value * weight;
+                }
+            }
+            return Some(sum);
+        }
+        let footprint = if graph.unfiltered { 0.0 } else { self.footprint(projection) };
         let mut sum = [0.0f32; 4];
         for (uv, weight) in self.image_uvs(projection, &coords).into_iter().filter(|(_, weight)| *weight > 0.0) {
             let value = cooked.sample_filtered(output, uv.x, uv.y, footprint).unwrap_or_else(|| graphs::sample(image, uv.x, uv.y));
@@ -5183,6 +5200,50 @@ impl<'a, 'b> Texel<'a, 'b> {
             }
         }
         Some(sum)
+    }
+
+    /// How the project's fills read a minified image where the rules are measured ([`crate::minify::Minify`]).
+    fn measured_reads(&self) -> Option<MinifiedReads> {
+        let reads = self.inp.project.rules.minified;
+        (!reads.is_native()).then_some(reads)
+    }
+
+    /// [`Self::measured_reads`] of `graph` laid through `projection`: only resampled and not set to one read per texel.
+    fn minified(&self, graph: &GraphRef, projection: &Projection) -> Option<MinifiedReads> {
+        self.measured_reads().filter(|_| !graph.unfiltered && !laid_one_to_one(projection))
+    }
+
+    /// `output` of `graph` laid through `projection`, read as a channel of `kind`.
+    fn graph_channel(
+        &mut self,
+        cooked: Option<&Cooked>,
+        graph: &GraphRef,
+        output: Option<&str>,
+        projection: &Projection,
+        kind: ChannelKind,
+    ) -> Option<[f32; 3]> {
+        let linear = cooked.is_some_and(|cook| cook.is_linear(output));
+        let light = kind == ChannelKind::Color && !linear && self.minified(graph, projection).is_some();
+        let value = self.graph_sample(cooked, graph, output, projection, light)?;
+        Some(graphs::graph_to_channel(kind, value, linear || light))
+    }
+
+    /// This texel's sides across and down in the image a UV projection lays (`None` for the others).
+    fn uv_sides(&self, projection: &Projection) -> Option<[Vec2; 2]> {
+        let step = self.inp.mesh_uv_step(self.x, self.y);
+        let sides = [Vec2::new(step.x, 0.0), Vec2::new(0.0, step.y)];
+        match projection {
+            Projection::Uv { scale, rotation, .. } => Some(sides.map(placement(Vec2::from(*scale), *rotation, Vec2::ZERO))),
+            Projection::UvTile => Some(sides),
+            _ => None,
+        }
+    }
+
+    /// [`Self::uv_sides`] where an image laid with `sampling` is filtered as the measured rules read a minified one: laid 1:1,
+    /// one larger than the texture set is read once, at its own level.
+    fn image_sides(&self, projection: &Projection, sampling: Sampling) -> Option<([Vec2; 2], MinifiedReads)> {
+        let reads = self.measured_reads().filter(|_| sampling.filtering == Filtering::BilinearHq && !laid_one_to_one(projection))?;
+        Some((self.uv_sides(projection)?, reads))
     }
 
     /// The size of this texel in the image coordinates `projection` reads ([`image_samples_with_rules`]): the UV tiling over the
@@ -5298,13 +5359,16 @@ impl<'a, 'b> Texel<'a, 'b> {
     }
 
     /// Output `output` of a cook through placed projection `p`: each tap prefiltered by its own footprint
-    /// (`unfiltered`: one bilinear read).
-    fn placed_graph(&mut self, cooked: &Cooked, output: Option<&str>, p: &PlacedProjection, unfiltered: bool) -> Option<[f32; 4]> {
+    /// (`unfiltered`: one bilinear read; `light`: as [`Self::graph_sample`]).
+    fn placed_graph(&mut self, cooked: &Cooked, output: Option<&str>, p: &PlacedProjection, unfiltered: bool, light: bool) -> Option<[f32; 4]> {
         cooked.output(output)?;
         let wrap = p.sampling_repeat().axes();
-        let rules = self.inp.project.rules.blend;
+        let reads = self.measured_reads().filter(|_| !unfiltered);
         Some(self.placed_read(p, |tap| {
-            let footprint = if unfiltered { 0.0 } else { rules.graph_footprint(tap.footprint) };
+            if let Some(reads) = reads {
+                return cooked.sample_minified(output, tap.uv, tap.sides, wrap, light, reads);
+            }
+            let footprint = if unfiltered { 0.0 } else { tap.footprint };
             cooked.sample_wrapped(output, tap.uv.x, tap.uv.y, footprint, wrap)
         }))
     }
@@ -5317,9 +5381,12 @@ impl<'a, 'b> Texel<'a, 'b> {
         if sampling.filtering != Filtering::BilinearHq {
             return self.placed_read(p, |tap| image.sample_wrapped(tap.uv.x, tap.uv.y, wrap));
         }
+        if let Some(reads) = self.measured_reads() {
+            let covered = |uv: Vec2| (wrap[0] || (0.0..=1.0).contains(&uv.x)) && (wrap[1] || (0.0..=1.0).contains(&uv.y));
+            return self.placed_read(p, |tap| covered(tap.uv).then(|| image.sample_minified(tap.uv, tap.sides, (wrap[0], wrap[1]), linear_color, reads)));
+        }
         let side = image.width.max(image.height);
-        let rules = self.inp.project.rules.blend;
-        self.placed_read(p, |tap| image.sample_filtered_wrapped(tap.uv.x, tap.uv.y, rules.graph_footprint(tap.footprint) * side as f32, wrap, linear_color))
+        self.placed_read(p, |tap| image.sample_filtered_wrapped(tap.uv.x, tap.uv.y, tap.footprint * side as f32, wrap, linear_color))
     }
 
     /// The coverage of a fill source: 1, or a graph source's alpha output. A source reading its alpha output itself (a
@@ -5328,7 +5395,7 @@ impl<'a, 'b> Texel<'a, 'b> {
     fn source_alpha(&mut self, source: Option<&Source>, cooked: Option<&Cooked>, projection: &Projection) -> f32 {
         match source {
             Some(Source::Graph(graph)) if graph.alpha_output.is_some() && graph.output != graph.alpha_output => self
-                .graph_sample(cooked, graph, graph.alpha_output.as_deref(), projection)
+                .graph_sample(cooked, graph, graph.alpha_output.as_deref(), projection, false)
                 .map_or(1.0, |alpha| if alpha[0].is_finite() { alpha[0].clamp(0.0, 1.0) } else { 0.0 }),
             _ => 1.0,
         }
@@ -5375,11 +5442,8 @@ impl<'a, 'b> Texel<'a, 'b> {
     /// The value `source` gives this texel through `projection`, read as a channel of `kind` (`cooked` holds a graph source's outputs)
     fn source(&mut self, source: &Source, projection: &Projection, sampling: Sampling, kind: ChannelKind, cooked: Option<&Cooked>) -> [f32; 3] {
         match source {
-            Source::Graph(graph) => match self.graph_sample(cooked, graph, graph.output.as_deref(), projection) {
-                Some(value) => graphs::graph_to_channel(kind, value, cooked.is_some_and(|c| c.is_linear(graph.output.as_deref()))),
-                // Not rendered (the reason is in the graph store's problems)
-                None => [0.5; 3],
-            },
+            // `None`: not rendered (the reason is in the graph store's problems)
+            Source::Graph(graph) => self.graph_channel(cooked, graph, graph.output.as_deref(), projection, kind).unwrap_or([0.5; 3]),
             Source::Uniform(value) => *value,
 
             Source::Anchor { anchor, channel, ramp } if kind == ChannelKind::Color && !ramp.is_empty() => {
@@ -5478,15 +5542,22 @@ impl<'a, 'b> Texel<'a, 'b> {
             Filtering::BilinearSharp | Filtering::Nearest => [1.0; 3],
         };
 
-        // Blend projected planes in the same space when any of them reads a linear mip
+        // Blend projected planes in the same space when any of them reads a linear mip; the measured rules read every
+        // colour in linear light
+        let sides = self.image_sides(projection, sampling);
         let is_srgb_color = kind == ChannelKind::Color && image.srgb;
         let planes = samples.into_iter().zip(footprints).filter(|((_, weight), _)| *weight > 0.0);
-        let blend_linear = is_srgb_color && planes.clone().any(|(_, footprint)| crate::store::uses_mips(footprint));
+        let blend_linear = is_srgb_color && (sides.is_some() || planes.clone().any(|(_, footprint)| crate::store::uses_mips(footprint)));
         let mut rgb = [0.0; 3];
         let mut alpha = 0.0;
         for ((uv, weight), footprint) in planes {
-            let sampled =
-                if blend_linear { image.sample_srgb_color(uv.x, uv.y, sampling, footprint) } else { image.sample_filtered(uv.x, uv.y, sampling, footprint) };
+            let sampled = if let Some((sides, reads)) = sides {
+                image.sample_minified(uv, sides, sampling.wrap.repeats(), blend_linear, reads)
+            } else if blend_linear {
+                image.sample_srgb_color(uv.x, uv.y, sampling, footprint)
+            } else {
+                image.sample_filtered(uv.x, uv.y, sampling, footprint)
+            };
 
             for (total, value) in rgb.iter_mut().zip(sampled) {
                 *total += value * weight;
@@ -6005,7 +6076,7 @@ impl<'a, 'b> Texel<'a, 'b> {
                 // A graph reading the stack comes precomputed through `MaskPlan::start`; one that could not be rendered
                 // changes nothing
                 EffectKind::Graph { graph, projection } => {
-                    if let Some(v) = self.graph_sample(effect.graph.as_deref(), graph, graph.output.as_deref(), projection) {
+                    if let Some(v) = self.graph_sample(effect.graph.as_deref(), graph, graph.output.as_deref(), projection, false) {
                         let cover = self.projection_cover(projection);
                         value += (rules.blended1(effect.blend, value, v[0], true) - value) * opacity * cover;
                     }
@@ -6540,11 +6611,10 @@ impl<'a, 'b> Texel<'a, 'b> {
             EffectKind::Graph { graph, projection } => match Channel::ALL.get(chan_plan.ch).and_then(|ch| Some((*ch, graph.output_for(*ch)?))) {
                 Some((ch, output)) => {
                     let cooked = effect.graph.as_deref();
-                    match self.graph_sample(cooked, graph, output, projection) {
-                        Some(sample) => {
-                            let laid = graphs::graph_to_channel(ch.kind(), sample, cooked.is_some_and(|cook| cook.is_linear(output)));
+                    match self.graph_channel(cooked, graph, output, projection, ch.kind()) {
+                        Some(laid) => {
                             let alpha = match graph.output_alphas.get(&ch).map(String::as_str).or(graph.alpha_output.as_deref()) {
-                                Some(alpha) => self.graph_sample(cooked, graph, Some(alpha), projection).map_or(1.0, |alpha| alpha[0].clamp(0.0, 1.0)),
+                                Some(alpha) => self.graph_sample(cooked, graph, Some(alpha), projection, false).map_or(1.0, |alpha| alpha[0].clamp(0.0, 1.0)),
                                 None => 1.0,
                             };
                             let cover = self.projection_cover(projection);
@@ -7962,8 +8032,8 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Res
 mod tests {
     use super::*;
     use texturecraft_core::{
-        ChannelBlend, CompareOp, CompositeRules, Effect, HeightNormal, Layer, Levels, MicroDetails, OutputResolution, PbrValidate, Procedural, ProceduralKind,
-        ResolutionMode, StylizedLighting, TextureSet,
+        ChannelBlend, CompareOp, CompositeRules, Effect, HeightNormal, Layer, Levels, MicroDetails, MinifiedReads, OutputResolution, PbrValidate, Procedural,
+        ProceduralKind, ResolutionMode, StylizedLighting, TextureSet,
     };
     use texturecraft_geom::primitives;
 
@@ -8758,7 +8828,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_rules_read_minified_graph_fills_a_sharper_level() {
+    fn measured_rules_read_minified_graph_fills_nine_times() {
         // white on the left half of the image, black on the right
         let halves = "format 3\nsize 64\nsubgraph c\nmeta kind \"function\"\nnode 2 f_pos\nnode 3 f_swizzle a=@2 mask=\"x\"\nnode 4 f_float v=0.5\nnode 5 f_lt a=@3 b=@4\nnode 1 f_out in=@5\nend\nnode 1 pixel_processor fn=\"c\"\noutput out 1\n";
         let mut graphs = GraphStore::default();
@@ -8776,9 +8846,10 @@ mod tests {
         };
         let native = roughness(CompositeRules::default());
         assert!((native - 0.5).abs() < 0.02, "the texel's own level, the 1 x 1 mean: {native}");
-        // 0.9 levels sharper: mostly the 2 x 2 level, its black texel
+        // the reads a third of a texel to each side fall on the white half: 0.833 white on the 4 x 4 level, 0.667 on the
+        // 2 x 2 one 0.35 of the way to it, with 7 of the 16 parts of the weight
         let measured = roughness(CompositeRules::measured(HeightNormal::Native));
-        assert!((measured - 0.05).abs() < 0.02, "a sharper level: {measured}");
+        assert!((measured - 0.339).abs() < 0.005, "nine reads: {measured}");
     }
 
     #[test]
@@ -12876,27 +12947,37 @@ soft {soft:?}"
     }
 
     #[test]
-    fn images_tiled_over_the_uvs_read_a_sharper_level_under_the_measured_rules() {
-        // one-texel stripes, two image texels per texel of the set, each texel's centre on a white one
+    fn images_tiled_over_the_uvs_are_read_nine_times_under_the_measured_rules() {
+        // stripes, two image texels per texel of the set
         const SIDE: u32 = 128;
-        let stripes = (0..SIDE * SIDE).map(|i| if i % 2 == 1 { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] }).collect();
-        let images = ImageStore::from([("stripes".to_owned(), Arc::new(ImageRes::new(SIDE, SIDE, stripes, false)))]);
-        let read = |rules: CompositeRules| {
+        let stripes = |width: u32| {
+            let texels = (0..SIDE * SIDE).map(|i| if i / width % 2 == 1 { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] }).collect();
+            Arc::new(ImageRes::new(SIDE, SIDE, texels, false))
+        };
+        let images = ImageStore::from([("thin".to_owned(), stripes(1)), ("wide".to_owned(), stripes(2))]);
+        let read = |rules: CompositeRules, name: &str, offset: f32, x: u32| {
             let mut f = fixture();
             f.project.rules = rules;
             let id = fill_layer(&mut f.project, [0.0; 3], 0.0);
             if let Some(LayerKind::Fill(fill)) = f.project.layers.get_mut(&id).map(|l| &mut l.kind) {
-                fill.sources.insert(Channel::Roughness, Source::image("stripes"));
-                fill.projection = Projection::Uv { scale: [1.0; 2], rotation: 0.0, offset: [0.5 / SIDE as f32, 0.0] };
+                fill.sources.insert(Channel::Roughness, Source::image(name));
+                fill.projection = Projection::Uv { scale: [1.0; 2], rotation: 0.0, offset: [offset / SIDE as f32, 0.0] };
                 fill.sampling.filtering = Filtering::BilinearHq;
             }
-            run_with_images(&f, None, &images).value(Channel::Roughness, 10, 10)[0]
+            run_with_images(&f, None, &images).value(Channel::Roughness, x, 10)[0]
         };
-        let native = read(CompositeRules::default());
-        assert!((native - 0.5).abs() < 1e-2, "the half-sized level: {native}");
-        // 0.1 of the way to it: the mean on that level, white on the image itself
-        let measured = read(CompositeRules::measured(HeightNormal::Native));
-        assert!((measured - 0.95).abs() < 1e-2, "{measured}");
+        let measured = CompositeRules::measured(HeightNormal::Native);
+        let old_document = CompositeRules { minified: MinifiedReads::Once, ..measured };
+        // each texel's centre on a white stripe
+        for once in [CompositeRules::default(), old_document] {
+            let level = read(once, "thin", 0.5, 10);
+            assert!((level - 0.5).abs() < 1e-2, "the half-sized level: {level}");
+        }
+        // of the image itself: white at the centre, a third white two thirds of a pixel to each side
+        let nine = read(measured, "thin", 0.5, 10);
+        assert!((nine - (9.0 + 7.0 / 3.0) / 16.0).abs() < 1e-2, "{nine}");
+        // laid 1:1 a texel is the mean of its own four pixels, all black or all white
+        assert!(read(measured, "wide", 0.0, 10) < 1e-3 && read(measured, "wide", 0.0, 11) > 1.0 - 1e-3);
     }
 
     #[test]

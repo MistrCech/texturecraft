@@ -27,8 +27,18 @@ fn material_image_texel_with_repeat(image: u32, pixel: vec2<i32>, size: vec2<i32
     }
 }
 
+fn image_light(encoded: vec4<f32>) -> vec4<f32> {
+    let rgb = clamp(encoded.rgb, vec3(0.0), vec3(1.0));
+    return vec4(select(pow((rgb + 0.055) / 1.055, vec3(2.4)), rgb / 12.92, rgb <= vec3(0.04045)), encoded.a);
+}
+
 // Match ImageRes::sample: wrap and bilinearly mix the file's encoded samples
 fn material_image_at_with_repeat(image: u32, uv: vec2<f32>, repeat: vec2<bool>) -> vec4<f32> {
+    return material_image_at_in_light(image, uv, repeat, false);
+}
+
+// The same with an sRGB colour's samples taken to linear light (`light`): the measured rules before they are mixed, TextureCraft's own after
+fn material_image_at_in_light(image: u32, uv: vec2<f32>, repeat: vec2<bool>, light: bool) -> vec4<f32> {
     let size = vec2<i32>(i32(srgb[image]), i32(srgb[image + 1u]));
     let grid = uv * vec2<f32>(size) - 0.5;
     if !all(abs(grid) <= vec2(3.402823466e38)) {
@@ -42,13 +52,21 @@ fn material_image_at_with_repeat(image: u32, uv: vec2<f32>, repeat: vec2<bool>) 
     }
     let at = vec2<i32>(base_grid);
     let f = grid - floor_grid;
-    let a = material_image_texel_with_repeat(image, at, size, repeat);
-    let b = material_image_texel_with_repeat(image, at + vec2(1, 0), size, repeat);
-    let c = material_image_texel_with_repeat(image, at + vec2(0, 1), size, repeat);
-    let d = material_image_texel_with_repeat(image, at + vec2(1, 1), size, repeat);
+    var a = material_image_texel_with_repeat(image, at, size, repeat);
+    var b = material_image_texel_with_repeat(image, at + vec2(1, 0), size, repeat);
+    var c = material_image_texel_with_repeat(image, at + vec2(0, 1), size, repeat);
+    var d = material_image_texel_with_repeat(image, at + vec2(1, 1), size, repeat);
+    if light && measured_reads {
+        a = image_light(a);
+        b = image_light(b);
+        c = image_light(c);
+        d = image_light(d);
+    }
     let top = a + (b - a) * f.x;
     let bottom = c + (d - c) * f.x;
-    return top + (bottom - top) * f.y;
+    let mixed = top + (bottom - top) * f.y;
+    if light && !measured_reads { return image_light(mixed); }
+    return mixed;
 }
 
 fn material_image_at(image: u32, uv: vec2<f32>) -> vec4<f32> {
@@ -69,8 +87,7 @@ fn decode_image_sample(layer: Operation, rgb: vec3<f32>) -> vec3<f32> {
         case 0u, 8u: {
             // A colour read on linear levels (placed_image_read 2) is linear already
             if (srgb[layer.ids.z + 2u] & 256u) != 0u && placed_image_read(layer) != 2u {
-                let encoded = clamp(rgb, vec3(0.0), vec3(1.0));
-                return select(pow((encoded + 0.055) / 1.055, vec3(2.4)), encoded / 12.92, encoded <= vec3(0.04045));
+                return image_light(vec4(rgb, 1.0)).rgb;
             }
         }
         default: {}
@@ -78,7 +95,8 @@ fn decode_image_sample(layer: Operation, rgb: vec3<f32>) -> vec3<f32> {
     return rgb;
 }
 
-fn image_projection(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
+// `layer`'s image through its projection, read as placed_image_read says (`read`)
+fn image_projection(layer: Operation, uv: vec2<f32>, surface: Surface, read: u32) -> vec4<f32> {
     let image = layer.ids.z;
     let mode = layer.procedural.w;
     let footprint = graph_projection_footprint(layer, surface);
@@ -101,14 +119,14 @@ fn image_projection(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f
         var sampled = vec4(0.0);
         for (var plane = 0u; plane < 3u; plane++) {
             if w[plane] > 0.0 {
-                let tap = GraphTap(points[plane], footprint);
-                sampled += w[plane] * graph_image_sample(image, tap, vec2(true), placed_image_read(layer));
+                sampled += w[plane] * graph_image_sample(image, graph_square_tap(points[plane], footprint), vec2(true), read);
             }
         }
         return sampled;
     }
 
     var point = uv;
+    var tap = graph_square_tap(point, footprint);
     switch mode {
         case 2u: { point = vec2(p.z, -p.y) * 0.5 + 0.5; }
         case 3u: { point = p.xz * 0.5 + 0.5; }
@@ -126,9 +144,13 @@ fn image_projection(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f
         }
         case DECAL_PROJECTION: {}
         case UV_TILE_PROJECTION: { point = fract(uv); }
-        default: { point = transformed_uv(layer, uv); }
+        default: {
+            point = transformed_uv(layer, uv);
+            tap = graph_uv_tap(layer, point);
+        }
     }
-    return graph_image_sample(image, GraphTap(point, footprint), vec2(true), placed_image_read(layer));
+    tap.uv = point;
+    return graph_image_sample(image, tap, vec2(true), read);
 }
 
 fn placed_image_coord(frame: u32, p: vec2<f32>) -> vec2<f32> {
@@ -146,7 +168,7 @@ fn triplanar_sample(image: u32, frame: u32, p: vec3<f32>, n: vec3<f32>, weights:
     for (var plane = 0u; plane < 3u; plane++) {
         if weights[plane] > 0.0 {
             let point = placed_image_coord(frame, points[plane]);
-            var tap = GraphTap(point, 0.0);
+            var tap = graph_square_tap(point, 0.0);
             if prefilter {
                 tap = graph_plane_tap(frame, plane, side, axes, point);
             }
@@ -199,7 +221,7 @@ fn authored_image_warp(layer: Operation, surface: Surface, with_alpha: bool) -> 
     if graph_prefilters(layer) {
         footprint = graph_warp_footprint(frame, surface, image_per_grid);
     }
-    let sample = authored_image_placed(layer, point, repeat, footprint);
+    let sample = authored_image_placed(layer, graph_square_tap(point, footprint), repeat);
     return vec4(sample.rgb, coverage * select(1.0, sample.a, with_alpha));
 }
 
@@ -235,7 +257,7 @@ fn authored_image_triplanar(layer: Operation, surface: Surface, with_alpha: bool
         axes = graph_triplanar_axes(frame, surface);
     }
     for (var read = 0u; read < select(1u, 2u, matte); read++) {
-        let sampled = triplanar_sample(select(image, layer.procedural.y - 1u, read == 1u), frame, p, n, weights, axes, prefilter, placed_image_read(layer));
+        let sampled = triplanar_sample(select(image, layer.procedural.y - 1u, read == 1u), frame, p, n, weights, axes, prefilter, select(placed_image_read(layer), 1u, read == 1u));
         if read == 0u {
             sample = sampled;
             if with_alpha && !is_graph_image(layer.ids.w) { alpha = sampled.a; }
@@ -305,7 +327,7 @@ fn authored_image_sample(layer: Operation, uv: vec2<f32>, surface: Surface, with
     for (var read = 0u; read < select(1u, 2u, matte); read++) {
         var source = layer;
         if read == 1u { source.ids.z = layer.procedural.y - 1u; }
-        let projected = image_projection(source, uv, surface);
+        let projected = image_projection(source, uv, surface, select(placed_image_read(layer), 1u, read == 1u));
         if read == 0u {
             sampled = projected;
             alpha = select(projected.a, select(1.0, projected.a, layer.procedural.x >= 2u), is_graph_image(layer.ids.w));
@@ -320,7 +342,7 @@ fn authored_image_sample(layer: Operation, uv: vec2<f32>, surface: Surface, with
     return vec4(decode_image_sample(layer, sampled.rgb), select(1.0, alpha, with_alpha));
 }
 
-fn authored_image_placed(layer: Operation, uv: vec2<f32>, repeat: vec2<bool>, footprint: f32) -> vec4<f32> {
+fn authored_image_placed(layer: Operation, tap: GraphTap, repeat: vec2<bool>) -> vec4<f32> {
     if layer.ids.z == MISSING_IMAGE {
         return vec4(vec3(0.5), 1.0);
     }
@@ -330,7 +352,7 @@ fn authored_image_placed(layer: Operation, uv: vec2<f32>, repeat: vec2<bool>, fo
     var alpha = 1.0;
     for (var read = 0u; read < select(1u, 2u, matte); read++) {
         let image = select(layer.ids.z, layer.procedural.y - 1u, read == 1u);
-        let read_sample = graph_image_sample(image, GraphTap(uv, footprint), repeat, placed_image_read(layer));
+        let read_sample = graph_image_sample(image, tap, repeat, select(placed_image_read(layer), 1u, read == 1u));
         if read == 0u {
             sampled = read_sample;
             alpha = select(read_sample.a, 1.0, is_graph_image(layer.ids.w));
