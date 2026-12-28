@@ -10,7 +10,6 @@ use std::f32::consts::{PI, TAU};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use rayon::prelude::*;
-use texturecraft_core::rules::MEASURED_PAINT_FOOTPRINT;
 use texturecraft_texel::noise;
 
 pub use crate::alpha_control::AlphaControl;
@@ -245,7 +244,8 @@ static CONFIGURED_IMAGES: Mutex<VecDeque<CachedAlpha>> = Mutex::new(VecDeque::ne
 pub struct AlphaImage {
     /// (size, row-major pixels) per level.
     levels: Vec<(usize, Vec<f32>)>,
-    /// Made outside the library ([`AlphaImage::from_pixels`]): read as the program it comes from reads it ([`AlphaImage::level_at`]).
+    /// Made outside the library ([`AlphaImage::from_pixels`]): read nine times a texel, as the program it comes from reads it
+    /// ([`crate::brush::Shape::at_steps`]).
     outside: bool,
 }
 
@@ -304,6 +304,11 @@ impl AlphaImage {
         Some(AlphaImage { outside: true, ..AlphaImage::new(n, out) })
     }
 
+    /// Whether it was made outside the library ([`AlphaImage::from_pixels`]).
+    pub fn is_from_outside(&self) -> bool {
+        self.outside
+    }
+
     pub fn levels(&self) -> usize {
         self.levels.len()
     }
@@ -326,33 +331,6 @@ impl AlphaImage {
             level += 1;
         }
         level
-    }
-
-    /// The level a stamp of `radius` texels is read at on a surface turned by `cosine` from the stamp's plane, as a place
-    /// between two levels ([`AlphaImage::sample_between`]).
-    ///
-    /// The library's own alphas take a whole level, [`AlphaImage::level_for`], whatever the slope. A shape from outside
-    /// takes the level by the area of the stamp a texel covers, which shrinks as the surface turns away, at
-    /// [`MEASURED_PAINT_FOOTPRINT`] of its width. Measured on six projects against their stored results: where the two
-    /// rules differ the error falls from 6.2 to 2.3 steps of 8 bits (metallic of a suit of armour, whose finest detail
-    /// goes from 0.78 of the original's strength to its own), and on steep faces a scratched edge keeps the grain that
-    /// a level taken without the slope wears down to less than half.
-    pub fn level_at(&self, radius: f32, cosine: f32) -> f32 {
-        if !self.outside {
-            return self.level_for(radius) as f32;
-        }
-        let texels = BASE as f32 / (radius * 2.0) * cosine.abs().sqrt() * MEASURED_PAINT_FOOTPRINT;
-        if texels.is_nan() {
-            return 0.0;
-        }
-        texels.max(1.0).log2().min(self.levels.len().saturating_sub(1) as f32)
-    }
-
-    /// [`AlphaImage::sample`] between two levels: the whole part of `level` and the next one, mixed by the rest.
-    pub fn sample_between(&self, level: f32, lx: f32, ly: f32) -> f32 {
-        let (whole, rest) = (level as usize, level.fract());
-        let fine = self.sample(whole, lx, ly);
-        if rest > 0.0 { fine + (self.sample(whole + 1, lx, ly) - fine) * rest } else { fine }
     }
 
     /// Bilinear sample of `level` at local stamp coordinates (−1..1, y up); 0 outside.
@@ -966,28 +944,6 @@ mod tests {
         for l in 0..4 {
             assert!(img.sample(l, 0.0, 0.99) < 0.05, "level {l}");
         }
-    }
-
-    #[test]
-    fn a_shape_from_outside_is_read_by_the_area_a_texel_covers() {
-        // one lit column in every sixteen: each level down to 32 pixels a side halves its strength
-        let px: Vec<f32> = (0..BASE * BASE).map(|i| f32::from(i % 16 == 0)).collect();
-        let (own, img) = (AlphaImage::new(BASE, px.clone()), AlphaImage::from_pixels(BASE, BASE, &px).unwrap());
-        // the library's alphas keep whole levels, whatever the slope
-        assert_eq!((own.level_at(32.0, 1.0), own.level_at(32.0, 0.0)), (3.0, 3.0));
-        // 8 pixels a texel read at 8 x 2^-0.9
-        assert!((img.level_at(32.0, 1.0) - 2.1).abs() < 1e-5);
-        // turned so far that a texel covers a quarter of the area (either way), it is read one level finer; edge on, at the finest
-        assert!((img.level_at(32.0, 0.25) - 1.1).abs() < 1e-5 && (img.level_at(32.0, -0.25) - 1.1).abs() < 1e-5);
-        assert_eq!(
-            (img.level_at(32.0, 0.0), img.level_at(BASE as f32, 1.0), img.level_at(f32::INFINITY, 1.0), img.level_at(f32::NAN, 1.0)),
-            (0.0, 0.0, 0.0, 0.0)
-        );
-        assert_eq!(img.level_at(0.0, 1.0), (img.levels() - 1) as f32);
-
-        let (fine, coarse) = (img.sample(1, 0.0, 0.1), img.sample(2, 0.0, 0.1));
-        assert!((fine - coarse).abs() > 0.05);
-        assert_eq!((img.sample_between(1.0, 0.0, 0.1), img.sample_between(1.5, 0.0, 0.1)), (fine, fine + (coarse - fine) * 0.5));
     }
 
     #[test]

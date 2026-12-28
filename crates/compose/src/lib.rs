@@ -42,7 +42,7 @@ mod histogram_scan;
 mod image_identity;
 mod mask_gray;
 mod micro_detail;
-mod minify;
+pub mod minify;
 pub mod mip_level;
 mod organic;
 pub mod orm_export;

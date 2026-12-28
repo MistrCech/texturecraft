@@ -59,13 +59,8 @@ pub enum BlendRules {
     ///   `t w (1 - a) + b a (1 - w) + f(b, t) w a` ([`mix_over`]), so over nothing it shows its own value whatever its
     ///   mode, and so does an effect over the content below it in its layer. A folder that does not pass through
     ///   composites its children on their own, from nothing, and lays the result over the stack below with its own mode.
-    /// - Brush tips and stencils are read once, sharper than the texel ([`MEASURED_PAINT_FOOTPRINT`]).
     Measured,
 }
-
-/// Under [`BlendRules::Measured`] a brush tip or a stencil reads the mip level of this share of the texel's footprint:
-/// 2^-0.9, 0.9 levels sharper than the texel's own. Fitted to the original's stored results (see the two readers).
-pub const MEASURED_PAINT_FOOTPRINT: f32 = 0.535_886_7;
 
 impl BlendRules {
     /// One component of a separable blend under these rules (non-separable modes act as `Normal`).

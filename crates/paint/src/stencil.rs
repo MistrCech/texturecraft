@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use rayon::prelude::*;
-use texturecraft_core::rules::MEASURED_PAINT_FOOTPRINT;
+use texturecraft_compose::minify::Minify;
+use texturecraft_core::MinifiedReads;
 use texturecraft_geom::glam::{Mat3, Vec2, Vec3};
 
 /// The stencil's grey and where it lies on the view.
@@ -45,16 +46,6 @@ impl StencilLevels {
             levels.push(next);
         }
         Some(StencilLevels(levels.into()))
-    }
-
-    /// The grey at `(u, v)` (0..1, rows down) of a texel `footprint` image texels across.
-    fn at(&self, u: f32, v: f32, footprint: f32) -> f32 {
-        let last = self.0.len().saturating_sub(1);
-        let level = if footprint > 1.0 { footprint.log2().min(last as f32) } else { 0.0 };
-        let (fine, t) = (level.floor(), level.fract());
-        let read = |i: usize| self.0.get(i).map_or(0.0, |l| l.at(u, v));
-        let a = read(fine as usize);
-        if t > 0.0 { a + (read(fine as usize + 1) - a) * t } else { a }
     }
 }
 
@@ -112,9 +103,8 @@ impl ViewStencil {
 
     /// What the stencil lets through at the view's normalised device coordinates `ndc` (y up), for a texel whose
     /// neighbours lie `steps` from it on the view (along its row and its column): the image's grey there, 0 outside it.
-    /// Where a step passes over several image texels the grey comes from the image's halved copies, read
-    /// at [`MEASURED_PAINT_FOOTPRINT`] of the step (measured on a project painted through 14 photo
-    /// stencils up to 6K: from the full image alone, at the step's own level and at 0.35x the step, all further off).
+    /// Where the steps pass over several image texels it is read nine times, as the fills of the reference app read a
+    /// minified image ([`Minify`]).
     pub fn at(&self, ndc: Vec2, steps: [Vec2; 2]) -> f32 {
         let levels = match &self.grey {
             Grey::Uniform(v) => return *v,
@@ -127,8 +117,9 @@ impl ViewStencil {
             return 0.0;
         }
         let size = levels.0.first().map_or(Vec2::ONE, |l| Vec2::new(l.width as f32, l.height as f32));
-        let [a, b] = steps.map(|s| ((self.to_image * Vec3::new(s.x, s.y, 0.0)).truncate() * size).length());
-        levels.at(u, v, a.max(b) * MEASURED_PAINT_FOOTPRINT)
+        let sides = steps.map(|s| (self.to_image * Vec3::new(s.x, s.y, 0.0)).truncate() * Vec2::new(1.0, -1.0));
+        let read = |at: Vec2, level: usize| [levels.0.get(level).or(levels.0.last()).map_or(0.0, |l| l.at(at.x, at.y)); 4];
+        Minify::new(MinifiedReads::Nine, sides, size).read(Vec2::new(u, v), read)[0]
     }
 }
 
@@ -161,12 +152,11 @@ mod tests {
         let s = ViewStencil::image(StencilLevels::new(64, 64, values).unwrap(), [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 1.0]).unwrap();
         // the centre of column 33 (a view is 2 across, a texel 1/32)
         let at = Vec2::new(1.5 / 32.0, 0.0);
-        let read = |texels: f32| s.at(at, [Vec2::new(texels / 32.0, 0.0), Vec2::new(0.0, 1.0 / 32.0)]);
+        let read = |texels: f32| s.at(at, [Vec2::new(texels / 32.0, 0.0), Vec2::new(0.0, texels / 32.0)]);
         assert!(read(1.0) > 0.99, "a texel as big as the image's reads it as it is: {}", read(1.0));
-        assert!((read(4.0) - 0.5).abs() < 0.01, "one passing over four columns reads their mean: {}", read(4.0));
+        assert!((read(6.0) - 0.5).abs() < 0.01, "one passing over six columns reads their mean: {}", read(6.0));
         assert!(read(2.5) > 0.5 && read(2.5) < 0.95, "between the two in between: {}", read(2.5));
-        // the longer of the two steps counts
-        let across = s.at(at, [Vec2::new(0.0, 0.0), Vec2::new(4.0 / 32.0, 0.0)]);
-        assert_eq!(across, read(4.0));
+        // the shorter of the two steps counts
+        assert_eq!(s.at(at, [Vec2::new(0.0, 1.0 / 32.0), Vec2::new(6.0 / 32.0, 0.0)]), read(1.0));
     }
 }

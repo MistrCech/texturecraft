@@ -807,8 +807,8 @@ fn a_stencil_finer_than_the_texture_is_read_minified() {
     // black and white columns, 15 to a texel in the 2D view (fewer through the camera): read at single points they
     // alternate from texel to texel
     let width = RES * 15;
-    let columns: Arc<[f32]> = (0..width).map(|x| (x % 2) as f32).collect();
-    let stencil = ReplayStencil { image: StencilImage::Image { width, height: 1, values: columns }, matrix: [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 1.0] };
+    let columns: Arc<[f32]> = (0..width * width).map(|i| (i % width % 2) as f32).collect();
+    let stencil = ReplayStencil { image: StencilImage::Image { width, height: width, values: columns }, matrix: [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 1.0] };
     // one dab: more would fill in the grey
     for (space, point) in [(StrokeSpace::Uv, [0.5, 0.5]), (camera(Vec3::Y), [0.0, 0.0])] {
         let mut s = step(PaintMode::Paint, vec![stroke(space.clone(), &[point])]);

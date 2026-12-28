@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use texturecraft_compose::ImageRes;
-use texturecraft_geom::glam::{Mat3, Vec3};
+use texturecraft_compose::minify::Minify;
+use texturecraft_core::MinifiedReads;
+use texturecraft_geom::glam::{Mat3, Vec2, Vec3};
 use texturecraft_texel::noise;
 
 pub use crate::stamp_blending::StampBlending;
@@ -100,12 +102,21 @@ pub struct Shape<'a> {
     library: Option<&'a AlphaImage>,
     params: AlphaParams,
     rotation: (f32, f32),
-    level: f32,
+    reading: Reading,
+}
+
+/// How a [`Shape`] reads its library alpha.
+#[derive(Clone, Copy)]
+enum Reading {
+    /// Bilinearly at one mip level.
+    Level(usize),
+    /// Over the texel, placed by the stamp's coordinates with y down (two to the image's side).
+    Minified(Minify),
 }
 
 impl<'a> Shape<'a> {
     pub fn new(alpha: BrushAlpha, image: Option<&'a ImageRes>, library: Option<&'a AlphaImage>, params: AlphaParams) -> Self {
-        Self { alpha, image, library, params, rotation: params.rotation.to_radians().sin_cos(), level: 0.0 }
+        Self { alpha, image, library, params, rotation: params.rotation.to_radians().sin_cos(), reading: Reading::Level(0) }
     }
 
     /// Shape value at local stamp coordinates (see [`BrushAlpha::sample`]), placed and graded by
@@ -115,7 +126,10 @@ impl<'a> Shape<'a> {
         let (x, y) = ((lx * cos + ly * sin) / self.params.size_x, (-lx * sin + ly * cos) / self.params.size_y);
         let value = match (self.image, self.library) {
             (Some(img), _) => image_alpha(img, x, y),
-            (None, Some(lib)) => lib.sample_between(self.level, x, y),
+            (None, Some(lib)) => match self.reading {
+                Reading::Level(level) => lib.sample(level, x, y),
+                Reading::Minified(minify) => minify.read(Vec2::new(x, -y), |at, level| [lib.sample(level, at.x, -at.y); 4])[0],
+            },
             (None, None) if self.alpha == BrushAlpha::Round && self.params.roundness < 1.0 => {
                 // Between the square's edge distance (0) and the circle's (1)
                 let (square, circle) = (x.abs().max(y.abs()), (x * x + y * y).sqrt());
@@ -126,16 +140,30 @@ impl<'a> Shape<'a> {
         self.params.grade(value, lx, ly)
     }
 
-    /// This shape for a stamp `radius` texels wide (picks the library alpha's mip level) on a surface in the stamp's plane.
+    /// This shape for a stamp `radius` texels wide on a surface in the stamp's plane.
     pub fn at_radius(self, radius: f32) -> Self {
-        self.at_slope(radius, 1.0)
+        self.at_steps(radius, [Vec2::new(1.0 / radius, 0.0), Vec2::new(0.0, -1.0 / radius)])
     }
 
-    /// [`Shape::at_radius`] on a surface whose normal is `cosine` away from the stamp's ([`AlphaImage::level_at`]).
-    pub fn at_slope(self, radius: f32, cosine: f32) -> Self {
-        // A shrunk alpha covers fewer texels, so it wants a finer mip level
-        let covered = radius * self.params.size_x.min(self.params.size_y);
-        Shape { level: self.library.map_or(0.0, |l| l.level_at(covered, cosine)), ..self }
+    /// This shape for a stamp `radius` texels wide where a texel and its neighbours across and down lie `steps` apart in
+    /// stamp coordinates (y up).
+    ///
+    /// The library's own alphas take a whole mip level ([`AlphaImage::level_for`]), whatever the slope. A shape from
+    /// outside is read as the reference app's fills read a minified image ([`Minify`]). Measured on six projects at their
+    /// own resolution against their stored results: where it differs from a single read half a texel wide (the best one
+    /// level can do), the error falls by up to four fifths; two channels of one project got worse, on some hundred texels.
+    pub fn at_steps(self, radius: f32, steps: [Vec2; 2]) -> Self {
+        let reading = match self.library {
+            Some(library) if library.is_from_outside() => {
+                let (sin, cos) = self.rotation;
+                let place = |step: Vec2| Vec2::new((step.x * cos + step.y * sin) / self.params.size_x, (step.x * sin - step.y * cos) / self.params.size_y);
+                Reading::Minified(Minify::new(MinifiedReads::Nine, steps.map(place), Vec2::splat(crate::alphas::BASE as f32 / 2.0)))
+            }
+            // A shrunk alpha covers fewer texels, so it wants a finer mip level
+            Some(library) => Reading::Level(library.level_for(radius * self.params.size_x.min(self.params.size_y))),
+            None => Reading::Level(0),
+        };
+        Shape { reading, ..self }
     }
 }
 
@@ -446,6 +474,28 @@ fn pressure_on() -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_tip_from_outside_is_read_nine_times_and_the_library_s_at_one_level() {
+        // one lit column in every sixteen
+        let columns: Vec<f32> = (0..BASE * BASE).map(|i| f32::from(i % 16 == 0)).collect();
+        let tip = AlphaImage::from_pixels(BASE, BASE, &columns).unwrap();
+        let shape = |library| Shape::new(BrushAlpha::Round, None, Some(library), AlphaParams::default());
+        let read = |shape: Shape| [0.0, 0.1, 0.23].map(|x| shape.sample(x, 0.1, 1.0, 0));
+        // a texel 48 pixels wide has its reads 16 pixels, one whole column pattern, apart: all on the level of 16 pixels
+        let wide = shape(&tip).at_radius(BASE as f32 / 96.0);
+        assert!(read(wide).iter().all(|value| (value - 1.0 / 16.0).abs() < 1e-3), "{:?}", read(wide));
+        // seen from the side across the columns, its shorter side is a pixel: read once from the full image
+        let radius = BASE as f32 / 96.0;
+        let side_on = shape(&tip).at_steps(radius, [Vec2::new(2.0 / BASE as f32, 0.0), Vec2::new(0.0, -1.0 / radius)]);
+        assert_eq!(read(side_on), [0.0, 0.1, 0.23].map(|x| tip.sample(0, x, 0.1)));
+
+        let own = crate::alphas::find("scratches").unwrap().image();
+        let level = own.level_for(20.0);
+        for steps in [[Vec2::new(0.05, 0.0), Vec2::new(0.0, -0.05)], [Vec2::new(0.05, 0.0), Vec2::ZERO]] {
+            assert_eq!(read(shape(own).at_steps(20.0, steps)), [0.0, 0.1, 0.23].map(|x| own.sample(level, x, 0.1)), "whatever the slope");
+        }
+    }
+
+    #[test]
     fn size_pressure_off_keeps_a_light_pen_at_full_size() {
         let pressed = BrushSettings { size: 0.1, min_size: 0.2, ..BrushSettings::default() };
         let mouse = BrushSettings { size_pressure: false, ..pressed.clone() };
@@ -474,6 +524,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::alphas::BASE;
 
     #[test]
     fn alphas_are_bounded_and_zero_outside() {
@@ -540,7 +591,7 @@ mod tests {
             for (x, y) in grid() {
                 let before = match (shape.image, shape.library) {
                     (Some(img), _) => image_alpha(img, x, y),
-                    (None, Some(lib)) => lib.sample(shape.level as usize, x, y),
+                    (None, Some(lib)) => lib.sample(0, x, y),
                     (None, None) => shape.alpha.sample(x, y, 0.4, 7),
                 };
 

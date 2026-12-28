@@ -604,7 +604,14 @@ fn scan_triangle<T>(
     // Stamp radius in texels on this triangle: texel area over world area
     let uv_area = (*uv_b - *uv_a).perp_dot(*uv_c - *uv_a).abs() * width as f32 * height as f32;
     let world_area = world_cross.length();
-    let shape = context.shape.at_slope(stamp.radius * (uv_area / world_area).sqrt(), world_cross.dot(stamp.normal) / world_area);
+    // A step of one texel across and down on this triangle, in stamp coordinates
+    let texel_size = Vec2::new(width as f32, height as f32);
+    let (uv_first, uv_second) = ((*uv_b - *uv_a) * texel_size, (*uv_c - *uv_a) * texel_size);
+    let (edge_first, edge_second) = (*position_b - *position_a, *position_c - *position_a);
+    let turn = uv_first.perp_dot(uv_second);
+    let steps = [(edge_first * uv_second.y - edge_second * uv_first.y) / turn, (edge_second * uv_first.x - edge_first * uv_second.x) / turn]
+        .map(|step| Vec2::new(step.dot(stamp.tangent), step.dot(stamp.bitangent)) / stamp.radius);
+    let shape = context.shape.at_steps(stamp.radius * (uv_area / world_area).sqrt(), steps);
 
     // A texel's side on this triangle in world units
     let texel_side = if uv_area > 0.0 { (world_area / uv_area).sqrt() } else { 0.0 };
@@ -614,7 +621,6 @@ fn scan_triangle<T>(
 
     // Layouts without UV overlaps only scan texels owned by this triangle
     let shared_uvs = context.gbuf.shared_surfaces;
-    let texel_size = Vec2::new(width as f32, height as f32);
     let uv_texels = [*uv_a * texel_size, *uv_b * texel_size, *uv_c * texel_size];
 
     let mut texels = Vec::new();
@@ -2391,7 +2397,7 @@ fn uv_stamp_texels(texels: &mut Vec<(u32, u32, f32)>, gbuf: &UvGBuffer, shape: S
     let y0 = ((cy - reach).floor() as u32).max(top);
     let y1 = ((cy + reach).ceil() as u32).min(height).min(bottom);
     let (sin, cos) = stamp.angle.to_radians().sin_cos();
-    let shape = shape.at_radius(radius);
+    let shape = shape.at_steps(radius, [Vec2::new(cos, -sin) / radius, Vec2::new(-sin, -cos) / radius]);
     for y in y0..y1 {
         for x in x0..x1 {
             if islands_only && gbuf.tri.get((y * width + x) as usize).copied().unwrap_or(NO_TRI) == NO_TRI {
