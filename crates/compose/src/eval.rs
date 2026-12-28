@@ -3039,14 +3039,13 @@ fn tile_cook(inp: &Inputs, graph: &GraphRef, given: &[(u32, Tex)], (rx0, ry0, w)
     let size = (inp.gbuf.width, inp.gbuf.height);
     for (k, input) in &graph.inputs {
         let GraphInput::Baked(map) = input else { continue };
-        let [r, g, b] = map.neutral();
         let normal = *map == BakedMap::Normal;
         let px = (0..s * s)
             .map(|i| {
                 let (x, y) = (x0 + (i % s) as u32, y0 + (i / s) as u32);
-                let v = inp.baked.sample_working(*map, x, y, size, &inp.block_scales).unwrap_or([r, g, b]);
                 // normal maps with green pointing down, as the graph's own normals
-                [v[0], if normal { 1.0 - v[1] } else { v[1] }, v[2], 1.0]
+                let texel = |v: [f32; 3]| [v[0], if normal { 1.0 - v[1] } else { v[1] }, v[2], 1.0];
+                inp.baked.sample_working(*map, x, y, size, &inp.block_scales).map_or(graphs::UNBAKED, texel)
             })
             .collect();
         cropped.push((*k, Tex { w: s, h: s, px }));

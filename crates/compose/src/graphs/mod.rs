@@ -990,11 +990,15 @@ impl GraphStore {
         for (k, input) in &g.inputs {
             h.u64(u64::from(*k));
             match input {
-                GraphInput::Baked(m) => {
-                    h.str("baked").str(m.id());
-                    let fp = env.baked.maps.get(m).map_or(0, |d| self.fingerprint_texels(d));
-                    h.u64(u64::from(env.baked.resolution)).bytes(&fp.to_le_bytes());
-                }
+                GraphInput::Baked(m) => match env.baked.maps.get(m) {
+                    Some(texels) => {
+                        h.str("baked").str(m.id());
+                        h.u64(u64::from(env.baked.resolution)).bytes(&self.fingerprint_texels(texels).to_le_bytes());
+                    }
+                    None => {
+                        h.str("unbaked").str(m.id());
+                    }
+                },
                 GraphInput::Constant(c) => {
                     h.str("constant").f32(c[0]).f32(c[1]).f32(c[2]);
                 }
@@ -1574,10 +1578,13 @@ fn sampled_tex([width, height]: [usize; 2], pool: Option<&ThreadPool>, texel: im
     }
 }
 
-/// A baked map as a graph reads it, at `across` × `down` (normal maps with green pointing down, as the graph's own normals).
+/// What a graph reads from a mesh map the set doesn't have: white, whichever the map (measured on sets without mesh maps:
+/// with the map's neutral value the mask of a paint worn by curvature covers all of a part the original leaves bare).
+pub(crate) const UNBAKED: [f32; 4] = [1.0; 4];
+
+/// A baked map as a graph reads it, at `across` × `down` (normal maps with green pointing down, as the graph's own normals), [`UNBAKED`] when the set has none.
 fn baked_tex(baked: &BakedMaps, map: BakedMap, [across, down]: [usize; 2], pool: Option<&ThreadPool>) -> Tex {
-    let [r, g, b] = map.neutral();
-    let mut tex = Tex::solid(across, down, [r, g, b, 1.0]);
+    let mut tex = Tex::solid(across, down, UNBAKED);
     let Some(data) = baked.maps.get(&map).filter(|_| across > 0 && down > 0) else { return tex };
 
     // Match BakedMaps::sample's integer nearest-texel mapping. The source map and

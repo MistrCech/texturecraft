@@ -80,6 +80,23 @@ fn a_graph_renders_in_the_shape_of_its_set() {
 }
 
 #[test]
+fn a_mesh_map_the_set_does_not_have_reads_white() {
+    let text = "format 3\nsize 32\nnode 2 input idx=0\noutput read 2\n";
+    let s = store(&[text]);
+    let images = ImageStore::default();
+    for map in [BakedMap::Curvature, BakedMap::Position, BakedMap::WorldNormal] {
+        let mut g = GraphRef::new(text_key(text), "map");
+        g.inputs.insert(0, GraphInput::Baked(map));
+        g.keep = ["read".to_string()].into();
+        let (missing, cooked) = s.cook(&g, &env(&BakedMaps::default(), &images), &[]).unwrap();
+        assert!(at_texel(&cooked.outputs["read"], 3, 3, (8, 8))[..map.components()].iter().all(|v| *v == 1.0), "{map:?}");
+        let baked = BakedMaps { resolution: 8, maps: [(map, Arc::new(Texels::new(vec![0.0; 64 * map.components()])))].into() };
+        let (there, cooked) = s.cook(&g, &env(&baked, &images), &[]).unwrap();
+        assert!(there != missing && at_texel(&cooked.outputs["read"], 3, 3, (8, 8))[0] == 0.0, "{map:?}");
+    }
+}
+
+#[test]
 fn parameters_seed_and_size_change_the_key_and_the_pixels() {
     let s = store(&[COLOUR]);
     let (baked, images) = (BakedMaps::default(), ImageStore::default());
