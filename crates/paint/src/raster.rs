@@ -83,12 +83,13 @@ impl StrokeCanvas {
         }
     }
 
-    /// Multiply the stroke's coverage by `factor(self, x, y)` (clamped to 0..1) on every texel it touched: a stencil
-    /// limiting the stroke as a whole ([`crate::stencil`]).
-    pub fn scale(&mut self, factor: impl Fn(&StrokeCanvas, u32, u32) -> f32 + Sync) {
+    /// An empty canvas like this one whose stamps are each limited by `factor(self, x, y)` (clamped to 0..1) on the texels
+    /// this one touched, and lay nothing on any other: a stroke laid here first for where it lies, then through a stencil
+    /// ([`crate::stencil`]). Takes the place of a quick mask the canvas has.
+    pub fn limited(self, factor: impl Fn(&StrokeCanvas, u32, u32) -> f32 + Sync) -> StrokeCanvas {
         let (width, height) = (self.alpha.width(), self.alpha.height());
-        let canvas = &*self;
-        let scaled: Vec<((u32, u32), Vec<u16>)> = self
+        let canvas = &self;
+        let tiles: Vec<((u32, u32), Vec<u16>)> = canvas
             .dirty
             .par_iter()
             .filter_map(|&(tx, ty)| {
@@ -99,13 +100,19 @@ impl StrokeCanvas {
                         continue;
                     }
                     let f = factor(canvas, x, y);
-                    *v = to_u16(from_u16(*v) * if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 });
+                    *v = to_u16(if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 });
                 }
                 Some(((tx, ty), data))
             })
             .collect();
-        for ((tx, ty), data) in scaled {
-            self.alpha.set_tile(tx, ty, Some(std::sync::Arc::new(data)));
+        let mut limit = TileImage::new(width, height, 1);
+        for ((tx, ty), data) in tiles {
+            limit.set_tile(tx, ty, Some(std::sync::Arc::new(data)));
+        }
+        StrokeCanvas {
+            limit: Some((limit, false)),
+            places: self.places.as_ref().map(|_| HashMap::new()),
+            ..StrokeCanvas::new(width, height).with_stamp_blending(self.stamp_blending)
         }
     }
 

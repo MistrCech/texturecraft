@@ -784,11 +784,21 @@ fn a_stencil_limits_the_stroke_on_its_view() {
         assert!(line[40] > 0.95, "painted through the white half: {}", line[40]);
         assert!(line[(RES - 40) as usize] < 0.01, "held back by the black half: {}", line[(RES - 40) as usize]);
     }
-    // a uniform stencil scales the whole stroke
-    let mut s = step(PaintMode::Paint, vec![stroke(StrokeSpace::Uv, &[[0.2, 0.5], [0.8, 0.5]])]);
-    s.stencil = Some(ReplayStencil { image: StencilImage::Uniform(0.5), matrix: [0.0; 9] });
-    let (_, cover) = mask_at(&replay(&mesh, &[job_of(s)])[0], RES / 2, RES / 2);
-    assert!((cover - 0.5).abs() < 0.01, "{cover}");
+}
+
+#[test]
+fn a_stencil_limits_each_dab() {
+    let mesh = wall();
+    // square dabs half their width apart: two on each texel of the stroke's middle, each let through by half
+    for (spacing, expected) in [(1.0, 0.5), (0.5, 0.75)] {
+        let mut s = step(PaintMode::Paint, vec![stroke(StrokeSpace::Uv, &[[0.2, 0.5], [0.8, 0.5]])]);
+        s.brush.spacing = spacing;
+        s.brush.tip = ReplayTip::Image { width: 1, height: 1, values: Arc::from(vec![1.0]) };
+        s.stencil = Some(ReplayStencil { image: StencilImage::Uniform(0.5), matrix: [0.0; 9] });
+        let line = row(&replay(&mesh, &[job_of(s)])[0], RES / 2);
+        let middle = line[(RES / 2 - 3) as usize];
+        assert!((middle - expected).abs() < 0.01, "dabs {spacing} of their width apart: {middle}");
+    }
 }
 
 #[test]
@@ -799,8 +809,11 @@ fn a_stencil_finer_than_the_texture_is_read_minified() {
     let width = RES * 15;
     let columns: Arc<[f32]> = (0..width).map(|x| (x % 2) as f32).collect();
     let stencil = ReplayStencil { image: StencilImage::Image { width, height: 1, values: columns }, matrix: [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 1.0] };
-    for (space, points) in [(StrokeSpace::Uv, [[0.2, 0.5], [0.8, 0.5]]), (camera(Vec3::Y), [[-0.3, 0.0], [0.3, 0.0]])] {
-        let mut s = step(PaintMode::Paint, vec![stroke(space.clone(), &points)]);
+    // one dab: more would fill in the grey
+    for (space, point) in [(StrokeSpace::Uv, [0.5, 0.5]), (camera(Vec3::Y), [0.0, 0.0])] {
+        let mut s = step(PaintMode::Paint, vec![stroke(space.clone(), &[point])]);
+        s.brush.radius = 0.2;
+        s.brush.tip = ReplayTip::Image { width: 1, height: 1, values: Arc::from(vec![1.0]) };
         s.stencil = Some(ReplayStencil { matrix: on_view(&space, stencil.matrix), ..stencil.clone() });
         let line = row(&replay(&mesh, &[job_of(s)])[0], RES / 2);
         for x in RES / 2 - 8..RES / 2 + 8 {

@@ -139,7 +139,7 @@ without `paint`) rasterises nothing but hands replay jobs (stroke records, the b
 tip or a dynamic alpha's stamps, stencil, camera, symmetry, seed, and the layer, content effect or mask effect painted) to a `StrokeReplayer`, which the
 engine implements with `paint` (`engine::import_replay`) and passes in through the import's hooks; the import calls
 it per texture set before the safety net measures. The brush draws each stroke's jitter from its seed as the
-file's app does, and lays strokes through their stencil on the view; path strokes (curves on the mesh) are walked by their
+file's app does, and lays each dab through the stroke's stencil on the view; path strokes (curves on the mesh) are walked by their
 length in the mesh's space (`paint::path::SpaceCurve`), and ribbon brushes lay their tip along them as a band
 (`paint::ribbon`); particle brushes lay the dabs of a small simulation per stroke (`paint::particles::simulate`,
 the receiver's numbers read by `import::replay::particles`). Brushes painting an image or a compiled graph paint it per texel (the graph a fill of it runs,

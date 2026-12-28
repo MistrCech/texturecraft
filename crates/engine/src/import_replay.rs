@@ -30,8 +30,10 @@
 //!   (measured: laid on the mesh, a copy in a narrow throat reached the throat's far wall and whitened a mask the
 //!   reference leaves dark).
 //! - **Dynamic alphas**: dab `k` lays stamp `k + start` of the cycle (`start` drawn from the seed where the alpha says).
-//! - **Stencil**: once a stroke's dabs are laid, its coverage is multiplied by the stencil where each texel lies on the
-//!   stroke's view ([`texturecraft_paint::ViewStencil`]), minified by how far the next texels lie there.
+//! - **Stencil**: each dab is multiplied by the stencil where the texel lies on the stroke's view
+//!   ([`texturecraft_paint::ViewStencil`]), minified by how far the next texels lie there, so overlapping dabs fill in
+//!   where the stencil is grey (measured: the soft edges of runes painted through a stencil; limiting the finished
+//!   stroke leaves them up to 150 levels off).
 //! - **Projection painting** (masks): the grey laid at each texel is the projected image's where the texel lies on the
 //!   stroke's view, placed as a stencil is ([`texturecraft_paint::commit_mask_texels`]).
 //! - **Smudge**: dab by dab, in order, each dab's texels (as the brush lays them, times the effect's opacity) draw what
@@ -629,11 +631,11 @@ impl OnView<'_> {
     }
 }
 
-/// Multiplies a laid stroke's coverage by `stencil` where each texel lies on the stroke's view (nothing behind the
-/// camera).
-fn through(set: &SetMesh, stroke: &ReplayStroke, stencil: &ViewStencil, canvas: &mut StrokeCanvas) {
+/// An empty canvas that lays the stroke already on `canvas` through `stencil`: every dab limited by it where the texel
+/// lies on the stroke's view (nothing behind the camera).
+fn through(set: &SetMesh, stroke: &ReplayStroke, stencil: &ViewStencil, canvas: StrokeCanvas) -> StrokeCanvas {
     let on = OnView::of(set, stroke);
-    canvas.scale(|canvas, x, y| on.at(canvas, x, y).map_or(0.0, |p| stencil.at(p, on.steps(canvas, x, y, p))));
+    canvas.limited(|canvas, x, y| on.at(canvas, x, y).map_or(0.0, |p| stencil.at(p, on.steps(canvas, x, y, p))))
 }
 
 /// Lays every step of `job` into its target. A stroke's or a path's dabs do not depend on what earlier strokes painted,
@@ -844,17 +846,19 @@ impl Piece<'_> {
                 };
                 // a material with its own coverage is a stamp: read in the square of the last dab reaching the texel
                 let stamped = sources.stamps() && step.particles.is_none() && step.placed.is_none();
-                let places = match stamped.then(|| lay_stamped_stroke(set, &step.brush, tip, stroke, &mut canvas)).flatten() {
+                let lay = |canvas: &mut StrokeCanvas| match stamped.then(|| lay_stamped_stroke(set, &step.brush, tip, stroke, canvas)).flatten() {
                     Some(places) => places,
                     None => {
-                        lay_stroke(set, step, tip, stroke, pens, &mut canvas);
+                        lay_stroke(set, step, tip, stroke, pens, canvas);
                         HashMap::new()
                     }
                 };
                 if let Some(stencil) = &self.paint.stencil {
-                    through(set, stroke, stencil, &mut canvas);
+                    // laid once for where its texels lie on the view
+                    lay(&mut canvas);
+                    canvas = through(set, stroke, stencil, canvas);
                 }
-                places
+                lay(&mut canvas)
             }
             // a source painted along the path is read at each texel's place on the band or in its last dab's square
             Laying::Path(path) => match &step.ribbon {

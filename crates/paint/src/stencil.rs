@@ -1,6 +1,6 @@
-//! A stencil a stroke paints through: a grey image laid on the view. Once the stroke's stamps are laid, its coverage at
-//! each texel is multiplied by the stencil where that texel's surface point lies on the view
-//! ([`crate::StrokeCanvas::scale`]), so the stencil limits the stroke as a whole, not each stamp.
+//! A stencil a stroke paints through: a grey image laid on the view. Each of the stroke's stamps is multiplied by the
+//! stencil where a texel's surface point lies on the view ([`crate::StrokeCanvas::limited`]), so overlapping stamps fill
+//! in where the stencil is grey.
 
 use std::sync::Arc;
 
