@@ -101,7 +101,7 @@ fn image_projection(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f
         var sampled = vec4(0.0);
         for (var plane = 0u; plane < 3u; plane++) {
             if w[plane] > 0.0 {
-                let tap = GraphTap(points[plane], footprint, vec2(0.0), 1u);
+                let tap = GraphTap(points[plane], footprint);
                 sampled += w[plane] * graph_image_sample(image, tap, vec2(true), placed_image_read(layer));
             }
         }
@@ -128,7 +128,7 @@ fn image_projection(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f
         case UV_TILE_PROJECTION: { point = fract(uv); }
         default: { point = transformed_uv(layer, uv); }
     }
-    return graph_image_sample(image, GraphTap(point, footprint, vec2(0.0), 1u), vec2(true), placed_image_read(layer));
+    return graph_image_sample(image, GraphTap(point, footprint), vec2(true), placed_image_read(layer));
 }
 
 fn placed_image_coord(frame: u32, p: vec2<f32>) -> vec2<f32> {
@@ -146,7 +146,7 @@ fn triplanar_sample(image: u32, frame: u32, p: vec3<f32>, n: vec3<f32>, weights:
     for (var plane = 0u; plane < 3u; plane++) {
         if weights[plane] > 0.0 {
             let point = placed_image_coord(frame, points[plane]);
-            var tap = GraphTap(point, 0.0, vec2(0.0), 1u);
+            var tap = GraphTap(point, 0.0);
             if prefilter {
                 tap = graph_plane_tap(frame, plane, side, axes, point);
             }
@@ -330,7 +330,7 @@ fn authored_image_placed(layer: Operation, uv: vec2<f32>, repeat: vec2<bool>, fo
     var alpha = 1.0;
     for (var read = 0u; read < select(1u, 2u, matte); read++) {
         let image = select(layer.ids.z, layer.procedural.y - 1u, read == 1u);
-        let read_sample = graph_image_sample(image, GraphTap(uv, footprint, vec2(0.0), 1u), repeat, placed_image_read(layer));
+        let read_sample = graph_image_sample(image, GraphTap(uv, footprint), repeat, placed_image_read(layer));
         if read == 0u {
             sampled = read_sample;
             alpha = select(read_sample.a, 1.0, is_graph_image(layer.ids.w));

@@ -11,10 +11,10 @@
 //! | warp | the image coordinate of the grid's surface over the point ([`warp`]) | clip, within the depth of the surface, depth falloff over it |
 //!
 //! Prefilter: planar and tri-planar carry the texel's own two axes on the surface through the plane and the placement
-//! into image units and filter anisotropically ([`anisotropic_footprint`]): `ceil(longer / shorter)` probes (at most
-//! [`MAX_ANISOTROPY`]) along the longer axis, each prefiltered by the longer axis over their count, so every texel is
-//! filtered by its own size and shape on the surface. Spherical, cylindrical, warp and texels without axes take one
-//! isotropic footprint from the texel's size on the surface.
+//! into image units and read once, at the mip level of the geometric mean of their lengths. Several reads along the
+//! longer axis at the shorter one's level come no closer to the reference app's results, and one read at the longer
+//! axis' level is further from them. Spherical, cylindrical, warp and texels without axes
+//! take the texel's size on the surface.
 
 pub mod warp;
 
@@ -25,20 +25,14 @@ use texturecraft_geom::glam::{Mat3, Vec2, Vec3};
 const HALF: f32 = 0.5;
 /// Below this the normal's share along a cylinder's axis counts as a cap (45°).
 const CAP_COS: f32 = std::f32::consts::FRAC_1_SQRT_2;
-/// The most probes anisotropic filtering spreads along a texel's longer axis.
-pub const MAX_ANISOTROPY: f32 = 16.0;
-
 /// One sample position in the projected image.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Tap {
     /// Image coordinate (0 … 1 across the image once, v down).
     pub uv: Vec2,
     pub weight: f32,
-    /// The texel's size in image units (each probe's when `probes` > 1), for the prefilter.
+    /// The texel's size in image units, for the prefilter.
     pub footprint: f32,
-    /// The span in image units over which `probes` samples spread evenly, centred on `uv`.
-    pub major: Vec2,
-    pub probes: u8,
 }
 
 /// Up to three taps and the projection's coverage at the point.
@@ -238,29 +232,14 @@ pub fn tri_planar_planes(l: Vec3, n: Vec3) -> [Vec2; 3] {
     [Vec2::new(0.5 - l.z * sign(n.x), 0.5 - l.y), Vec2::new(l.x + 0.5, 0.5 + l.z * sign(n.y)), Vec2::new(0.5 + l.x * sign(n.z), 0.5 - l.y)]
 }
 
-/// Anisotropic prefilter of a texel whose image-space axes are `a` and `b`: `ceil(longer / shorter)` probes (at most
-/// [`MAX_ANISOTROPY`]), each prefiltered by the longer axis over their count, spread over the rest of the longer axis.
-/// Returns the probes' footprint, their span and count.
-pub fn anisotropic_footprint(a: Vec2, b: Vec2) -> (f32, Vec2, u8) {
-    let (major, minor) = if a.length() >= b.length() { (a, b) } else { (b, a) };
-    let (lmaj, lmin) = (major.length(), minor.length());
-    if !lmaj.is_finite() || lmaj <= 0.0 {
-        return (0.0, Vec2::ZERO, 1);
-    }
-    let probes = if lmin > 0.0 { (lmaj / lmin).ceil().clamp(1.0, MAX_ANISOTROPY) } else { MAX_ANISOTROPY };
-    let footprint = lmaj / probes;
-    let k = ((lmaj - footprint) / lmaj).max(0.0);
-    (footprint, major * k, probes as u8)
-}
-
 /// A tap at projection coordinates `coords`, prefiltered by the texel's local axes `d` through `plane` (a local
 /// displacement → projection coordinates) when known, else by the isotropic local length `len`.
 fn plane_tap(place: &Placement, coords: Vec2, weight: f32, d: &[Vec3; 2], plane: impl Fn(Vec3) -> Vec2, len: f32) -> Tap {
-    let mut tap = Tap { uv: place.apply(coords), weight, footprint: len * place.scale, ..Tap::default() };
+    let mut tap = Tap { uv: place.apply(coords), weight, footprint: len * place.scale };
     if d.iter().any(|a| *a != Vec3::ZERO) {
-        let (footprint, major, probes) = anisotropic_footprint(place.linear(plane(d[0])), place.linear(plane(d[1])));
-        if footprint.is_finite() && major.is_finite() {
-            (tap.footprint, tap.major, tap.probes) = (footprint, major, probes);
+        let footprint = (place.linear(plane(d[0])).length() * place.linear(plane(d[1])).length()).sqrt();
+        if footprint.is_finite() {
+            tap.footprint = footprint;
         }
     }
     tap
@@ -273,7 +252,7 @@ pub fn taps(p: &PlacedProjection, bounds: (Vec3, Vec3), pt: &Point) -> Taps {
         let s = Vec2::new(finite(scale[0], 1.0), finite(scale[1], 1.0));
         let uv = Vec2::new(pt.uv.x * cs - pt.uv.y * sn, pt.uv.x * sn + pt.uv.y * cs) * s + Vec2::new(finite(offset[0], 0.0), finite(offset[1], 0.0));
         let footprint = s.x.abs().max(s.y.abs()) * pt.texel_len;
-        return Taps::one(Tap { uv, weight: 1.0, footprint, ..Tap::default() }, 1.0);
+        return Taps::one(Tap { uv, weight: 1.0, footprint }, 1.0);
     }
     let vol = VolumeFrame::new(&p.volume, bounds);
     let place = Placement::new(&p.image);
@@ -313,7 +292,7 @@ pub fn taps(p: &PlacedProjection, bounds: (Vec3, Vec3), pt: &Point) -> Taps {
             let lat = if r > 1e-9 { (l.y / r).clamp(-1.0, 1.0).asin() } else { 0.0 };
             let footprint = len / (std::f32::consts::PI * r.max(1e-3)) * place.scale;
             let coords = Vec2::new(0.5 + lon / std::f32::consts::TAU, 0.5 - lat / std::f32::consts::PI);
-            Taps::one(Tap { uv: place.apply(coords), weight: 1.0, footprint, ..Tap::default() }, vol.clip_coverage(l))
+            Taps::one(Tap { uv: place.apply(coords), weight: 1.0, footprint }, vol.clip_coverage(l))
         }
         PlacedMode::Cylindrical { facing, coverage, hide_caps } => {
             let angle_range = if coverage.is_finite() { coverage.clamp(1e-3, 360.0) } else { 360.0 }.to_radians();
@@ -325,7 +304,7 @@ pub fn taps(p: &PlacedProjection, bounds: (Vec3, Vec3), pt: &Point) -> Taps {
             let cover = if inside && !cap { vol.clip_coverage(l) * facing_falloff(facing, radial_cos) } else { 0.0 };
             let footprint = len.max(len / (angle_range * r.max(1e-3))) * place.scale;
             let coords = Vec2::new(0.5 + angle / angle_range, 0.5 - l.y);
-            Taps::one(Tap { uv: place.apply(coords), weight: 1.0, footprint, ..Tap::default() }, cover)
+            Taps::one(Tap { uv: place.apply(coords), weight: 1.0, footprint }, cover)
         }
         PlacedMode::Warp { depth, grid } => {
             let Ok(surface) = warp::surface_for(grid) else { return Taps::default() };
@@ -339,35 +318,10 @@ pub fn taps(p: &PlacedProjection, bounds: (Vec3, Vec3), pt: &Point) -> Taps {
             let cover = vol.clip_coverage(l) * depth_falloff(depth, dz, reach);
             let footprint = len * warp::GRID_PER_LOCAL * hit.image_per_grid as f32 * place.scale;
             let uv = Vec2::new(hit.uv[0] as f32, hit.uv[1] as f32);
-            Taps::one(Tap { uv: place.apply(uv), weight: 1.0, footprint, ..Tap::default() }, cover)
+            Taps::one(Tap { uv: place.apply(uv), weight: 1.0, footprint }, cover)
         }
         PlacedMode::Uv { .. } => Taps::default(),
     }
-}
-
-/// A tap's value through `sample` (the image at a coordinate with a footprint; `None` outside a non-repeating image)
-/// for an image `side` texels across: the mean of its probes along the longer axis when it has several and the texel
-/// covers more than one image texel, else one sample at its coordinate. Probes outside are left out; `None` if all are.
-/// `unfiltered`: one sample at the coordinate, no prefilter.
-pub fn filtered(tap: &Tap, side: u32, unfiltered: bool, mut sample: impl FnMut(Vec2, f32) -> Option<[f32; 4]>) -> Option<[f32; 4]> {
-    if unfiltered {
-        return sample(tap.uv, 0.0);
-    }
-    let n = tap.probes;
-    if n <= 1 || tap.footprint * side as f32 <= 1.0 {
-        return sample(tap.uv, tap.footprint);
-    }
-    let (mut sum, mut k) = ([0.0f32; 4], 0u32);
-    for i in 0..n {
-        let t = (f32::from(i) + 0.5) / f32::from(n) - 0.5;
-        if let Some(v) = sample(tap.uv + tap.major * t, tap.footprint) {
-            for (s, v) in sum.iter_mut().zip(v) {
-                *s += v;
-            }
-            k += 1;
-        }
-    }
-    (k > 0).then(|| sum.map(|s| s / k as f32))
 }
 
 /// True when `uv` lies where a [`texturecraft_core::Repeat`] of `axes` (u, v repeat) has image.
@@ -477,14 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn stretched_texels_filter_along_their_long_axis() {
-        let (f, major, n) = anisotropic_footprint(Vec2::new(4.0, 0.0), Vec2::new(0.0, 1.0));
-        assert_eq!(n, 4);
-        assert!((f - 1.0).abs() < 1e-6 && (major - Vec2::new(3.0, 0.0)).length() < 1e-6);
-        let (f, _, n) = anisotropic_footprint(Vec2::new(1.1, 0.0), Vec2::new(0.0, 1.0));
-        assert_eq!(n, 2, "barely longer: two probes at half the level");
-        assert!((f - 0.55).abs() < 1e-6);
-        assert_eq!(anisotropic_footprint(Vec2::ZERO, Vec2::ZERO), (0.0, Vec2::ZERO, 1));
+    fn a_leaning_or_stretched_texel_reads_the_level_of_its_mean_side() {
         // a planar texel stretched along x on the surface
         let p = PlacedProjection {
             mode: PlacedMode::Planar { depth: Falloff::default(), facing: FacingFalloff::default() },
@@ -494,14 +441,15 @@ mod tests {
         };
         let pt = Point { axes: [Vec3::new(0.04, 0.0, 0.0), Vec3::new(0.0, 0.01, 0.0)], ..at(Vec3::ZERO, Vec3::Z) };
         let t = taps(&p, (Vec3::splat(-1.0), Vec3::splat(1.0)), &pt).taps[0];
-        assert_eq!(t.probes, 4);
-        assert!((t.footprint - 0.005).abs() < 1e-6 && t.major.y.abs() < 1e-7, "{t:?}");
-        // probes average along the axis; one outside a clipped image is left out
-        let ramp = |uv: Vec2, _| covered(uv, [false, true]).then_some([uv.x; 4]);
-        let tap = Tap { uv: Vec2::new(0.5, 0.5), weight: 1.0, footprint: 0.01, major: Vec2::new(0.3, 0.0), probes: 4 };
-        assert!((filtered(&tap, 512, false, ramp).unwrap()[0] - 0.5).abs() < 1e-5);
-        assert_eq!(filtered(&tap, 512, true, ramp).unwrap()[0], 0.5);
-        let edge = Tap { uv: Vec2::new(0.95, 0.5), ..tap };
-        assert!(filtered(&edge, 512, false, ramp).unwrap()[0] < 0.95);
+        assert!((t.footprint - 0.01).abs() < 1e-6, "{t:?}");
+
+        // Leaning a hair off its plane changes the level a hair, not by a whole one
+        let tri = PlacedProjection { mode: PlacedMode::TriPlanar { hardness: 0.5 }, ..p };
+        let leaning = |degrees: f32| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let axes = [Vec3::new(0.01 * cos, 0.0, -0.01 * sin), Vec3::new(0.0, 0.01, 0.0)];
+            taps(&tri, (Vec3::splat(-1.0), Vec3::splat(1.0)), &Point { axes, ..at(Vec3::ZERO, Vec3::new(sin, 0.0, cos)) }).taps[0].footprint
+        };
+        assert!((leaning(0.0) - 0.005).abs() < 1e-6 && (leaning(1.0) - 0.005).abs() < 1e-5, "{} {}", leaning(0.0), leaning(1.0));
     }
 }

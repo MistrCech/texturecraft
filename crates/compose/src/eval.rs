@@ -5292,32 +5292,29 @@ impl<'a, 'b> Texel<'a, 'b> {
         if total > 0.0 { sum.map(|s| s / total) } else { [0.0; 4] }
     }
 
-    /// Output `output` of a cook through placed projection `p`: each tap prefiltered by its own footprint and probes
+    /// Output `output` of a cook through placed projection `p`: each tap prefiltered by its own footprint
     /// (`unfiltered`: one bilinear read).
     fn placed_graph(&mut self, cooked: &Cooked, output: Option<&str>, p: &PlacedProjection, unfiltered: bool) -> Option<[f32; 4]> {
-        let image = cooked.output(output)?;
-        let side = image.width().max(image.height());
+        cooked.output(output)?;
         let wrap = p.sampling_repeat().axes();
         let rules = self.inp.project.rules.blend;
         Some(self.placed_read(p, |tap| {
-            placed::filtered(tap, side, unfiltered, |uv, footprint| cooked.sample_wrapped(output, uv.x, uv.y, rules.graph_footprint(footprint), wrap))
+            let footprint = if unfiltered { 0.0 } else { rules.graph_footprint(tap.footprint) };
+            cooked.sample_wrapped(output, tap.uv.x, tap.uv.y, footprint, wrap)
         }))
     }
 
     /// An image through placed projection `p`: with [`Filtering::BilinearHq`] each tap prefiltered by its own footprint
-    /// and probes (`linear_color`: in linear light, an sRGB colour image's values come back linear); otherwise one
-    /// bilinear read of the full image per tap, as stored. Unlike a graph's output, an image reads the level of its
-    /// footprint as it is under the measured rules too: on a project of tri-planar speck masks the original came
-    /// closest at 1× the footprint (0.3×, 0.54×, 1.5× and 2× all further off).
+    /// (`linear_color`: in linear light, an sRGB colour image's values come back linear); otherwise one bilinear read of
+    /// the full image per tap, as stored.
     fn placed_image(&mut self, p: &PlacedProjection, image: &crate::store::ImageRes, sampling: Sampling, linear_color: bool) -> [f32; 4] {
         let wrap = p.sampling_repeat().axes();
         if sampling.filtering != Filtering::BilinearHq {
             return self.placed_read(p, |tap| image.sample_wrapped(tap.uv.x, tap.uv.y, wrap));
         }
         let side = image.width.max(image.height);
-        self.placed_read(p, |tap| {
-            placed::filtered(tap, side, false, |uv, footprint| image.sample_filtered_wrapped(uv.x, uv.y, footprint * side as f32, wrap, linear_color))
-        })
+        let rules = self.inp.project.rules.blend;
+        self.placed_read(p, |tap| image.sample_filtered_wrapped(tap.uv.x, tap.uv.y, rules.graph_footprint(tap.footprint) * side as f32, wrap, linear_color))
     }
 
     /// The coverage of a fill source: 1, or a graph source's alpha output. A source reading its alpha output itself (a

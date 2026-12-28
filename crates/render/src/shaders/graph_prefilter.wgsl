@@ -9,8 +9,8 @@ fn graph_prefilters(layer: Operation) -> bool {
     return layer.ids.y == IMAGE_SOURCE_OPCODE && layer.ext.x != 0u;
 }
 
-// How graph_image_sample reads `layer`'s image: 0 a graph's output (the measured rules sharpen its footprint), 1 an
-// authored image's stored levels, 2 an authored sRGB colour image's linear levels, its own texels linearized to match
+// How graph_image_sample reads `layer`'s image: 0 a graph's output, 1 an authored
+// image's stored levels, 2 an authored sRGB colour image's linear levels, its own texels linearized to match
 fn placed_image_read(layer: Operation) -> u32 {
     return select(layer.ext.x, 0u, is_graph_image(layer.ids.w));
 }
@@ -106,35 +106,24 @@ fn graph_triplanar_axes(frame: u32, surface: Surface) -> GraphSurfaceAxes {
 
 fn graph_plane_tap(frame: u32, plane: u32, side: vec3<f32>, axes: GraphSurfaceAxes, point: vec2<f32>) -> GraphTap {
     if all(axes.across == vec3(0.0)) && all(axes.down == vec3(0.0)) {
-        return GraphTap(point, axes.length, vec2(0.0), 1u);
+        return GraphTap(point, axes.length);
     }
 
     let across = graph_image_axis(frame, graph_plane_axis(axes.across, plane, side));
     let down = graph_image_axis(frame, graph_plane_axis(axes.down, plane, side));
-    let across_len = length(across);
-    let down_len = length(down);
-    let longer = max(across_len, down_len);
-    let shorter = min(across_len, down_len);
-    if !(longer > 0.0 && graph_finite(longer)) { return GraphTap(point, 0.0, vec2(0.0), 1u); }
-
-    // Keep the same probe cap as compose::placed::MAX_ANISOTROPY
-    let max_probes = 16.0;
-    let probes = select(max_probes, clamp(ceil(longer / shorter), 1.0, max_probes), shorter > 0.0);
-    let footprint = longer / probes;
-    let major = select(down, across, across_len >= down_len);
-    return GraphTap(point, footprint, major * max((longer - footprint) / longer, 0.0), u32(probes));
+    // compose::placed: one read at the level of the geometric mean of the texel's sides
+    let side_mean = sqrt(length(across) * length(down));
+    return GraphTap(point, select(0.0, side_mean, graph_finite(side_mean)));
 }
 
 fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>, read: u32) -> vec4<f32> {
     var table = 0u;
     var detail = 0.0;
-    var probes = 1u;
     let flags = srgb[image + 2u];
     if tap.footprint > 0.0 {
         let side = f32(max(srgb[image], srgb[image + 1u]));
-        let footprint = tap.footprint * side * select(1.0, MEASURED_GRAPH_FOOTPRINT, measured_blend && read == 0u);
+        let footprint = tap.footprint * side * select(1.0, MEASURED_GRAPH_FOOTPRINT, measured_blend);
         if footprint > 1.0 && graph_finite(footprint) {
-            probes = tap.probes;
             if (flags & 512u) != 0u {
                 // The level table follows the base image's planes
                 table = image + 3u + 3u * image_plane_count(flags & 255u);
@@ -147,25 +136,18 @@ fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>, read: u32) 
     let fine = u32(floor(detail));
     let blend = detail - f32(fine);
     let levels = select(1u, 2u, blend > 0.0);
-    var rgba = vec4(0.0);
-    var count = 0u;
-    for (var probe = 0u; probe < probes; probe++) {
-        let along = (f32(probe) + 0.5) / f32(probes) - 0.5;
-        let uv = tap.uv + tap.span * along;
-        if !placed_uv_covered(uv, repeat) { continue; }
-        var samples = array<vec4<f32>, 2>(vec4(0.0), vec4(0.0));
-        for (var level = 0u; level < levels; level++) {
-            let index = fine + level;
-            var descriptor = image;
-            if index > 0u { descriptor = srgb[table + index]; }
-            samples[level] = material_image_at_with_repeat(descriptor, uv, repeat);
-            if linearize && index == 0u {
-                let encoded = clamp(samples[level].rgb, vec3(0.0), vec3(1.0));
-                samples[level] = vec4(select(pow((encoded + 0.055) / 1.055, vec3(2.4)), encoded / 12.92, encoded <= vec3(0.04045)), samples[level].a);
-            }
+    if !placed_uv_covered(tap.uv, repeat) { return vec4(0.0); }
+
+    var samples = array<vec4<f32>, 2>(vec4(0.0), vec4(0.0));
+    for (var level = 0u; level < levels; level++) {
+        let index = fine + level;
+        var descriptor = image;
+        if index > 0u { descriptor = srgb[table + index]; }
+        samples[level] = material_image_at_with_repeat(descriptor, tap.uv, repeat);
+        if linearize && index == 0u {
+            let encoded = clamp(samples[level].rgb, vec3(0.0), vec3(1.0));
+            samples[level] = vec4(select(pow((encoded + 0.055) / 1.055, vec3(2.4)), encoded / 12.92, encoded <= vec3(0.04045)), samples[level].a);
         }
-        rgba += samples[0] + (samples[1] - samples[0]) * blend;
-        count += 1u;
     }
-    return rgba / f32(max(count, 1u));
+    return samples[0] + (samples[1] - samples[0]) * blend;
 }

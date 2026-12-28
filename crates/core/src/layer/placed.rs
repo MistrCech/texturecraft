@@ -1,6 +1,6 @@
 //! [`PlacedProjection`]: a projection with every placement setting spelled out: a volume placed, turned and sized in
 //! the scene, the image's tiling, turn and offset inside it, repetition per image axis, and the sampling rules that go
-//! with them (the tri-planar blend curve, depth and facing falloffs, a per-texel anisotropic prefilter).
+//! with them (the tri-planar blend curve, depth and facing falloffs, a per-texel prefilter).
 //!
 //! TextureCraft's own projections ([`super::Projection::Triplanar`] and the others) stay as they are; nothing made in
 //! TextureCraft uses this one. A project import writes it for fills whose placement the plain projections cannot

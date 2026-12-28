@@ -103,8 +103,8 @@ MIT OR Apache-2.0, like the rest of the workspace.
 
 Imported fills can carry a placed projection (`core::PlacedProjection`, evaluated by `compose::placed`):
 a volume placed, turned and sized in the scene's bounding box, the image's placement in it, repetition per image
-axis, the tri-planar blend curve, depth and facing falloffs, cylinder coverage, a Bézier warp grid, and a per-texel
-anisotropic prefilter of graph outputs; TextureCraft's own projections are left as they are.
+axis, the tri-planar blend curve, depth and facing falloffs, cylinder coverage, a Bézier warp grid, and a prefilter
+by each texel's own size on the surface; TextureCraft's own projections are left as they are.
 
 A project's compositing rules (`core::rules::CompositeRules`, `Project::rules`) default to TextureCraft's own and
 are then left out of the project file. An imported project switches on the rules measured from the reference app's

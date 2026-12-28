@@ -156,7 +156,7 @@ impl PipelineFeatures {
                  fn graph_projection_footprint(layer: Operation, surface: Surface) -> f32 { return 0.0; }
                  fn graph_warp_footprint(frame: u32, surface: Surface, image_per_grid: f32) -> f32 { return 0.0; }
                  fn graph_triplanar_axes(frame: u32, surface: Surface) -> GraphSurfaceAxes { return GraphSurfaceAxes(vec3(0.0), vec3(0.0), 0.0); }
-                 fn graph_plane_tap(frame: u32, plane: u32, side: vec3<f32>, axes: GraphSurfaceAxes, point: vec2<f32>) -> GraphTap { return GraphTap(point, 0.0, vec2(0.0), 1u); }
+                 fn graph_plane_tap(frame: u32, plane: u32, side: vec3<f32>, axes: GraphSurfaceAxes, point: vec2<f32>) -> GraphTap { return GraphTap(point, 0.0); }
                  fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>, read: u32) -> vec4<f32> { return material_image_at_with_repeat(image, tap.uv, repeat); }",
             ),
             include(
