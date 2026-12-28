@@ -34,6 +34,8 @@ const MAX_ANCHOR_PASSES: usize = 8;
 
 /// What the stack builder reads besides the layers.
 pub struct SetInput<'a> {
+    /// The format of the project's document.
+    pub format_version: u32,
     pub channels: &'a SetChannels,
     pub images: &'a ProjectImages<'a>,
     /// The set's mesh map slots, for bitmaps that name one.
@@ -99,6 +101,10 @@ impl crate::replay::SourceGraphs for LayerSources<'_> {
             EffectKind::Graph { graph, .. } => Ok(graph),
             _ => Err(graph_blocker(source, &used.status)),
         }
+    }
+
+    fn format_version(&self) -> u32 {
+        self.input.format_version
     }
 }
 

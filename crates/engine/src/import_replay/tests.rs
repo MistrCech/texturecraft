@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use texturecraft_core::LayerId;
+use texturecraft_core::strokes::MaskGrey;
 use texturecraft_geom::glam::Mat4;
 use texturecraft_geom::primitives;
 use texturecraft_import::replay::{PathPiece, ReplayPath, ReplayRibbon, RibbonTiling as Tiling, StrokePoint, StrokeSpace};
@@ -683,8 +684,9 @@ fn a_tip_aligned_to_the_texture_lies_flat_on_it_where_the_pen_hits() {
     // a source stamped with it is read in the same square
     let (set, s) = (wall_set(&mesh), stamp(TipAlignment::Uv));
     let mut canvas = StrokeCanvas::new(RES, RES);
-    let places = lay_stamped_stroke(&set, &s.brush, &Tip::of(&s.brush).unwrap(), &s.strokes[0], &mut canvas).unwrap();
-    let place = places[&set.index(q - 7, q)];
+    let tip = Tip::of(&s.brush).unwrap();
+    let dabs = lay_stamped_stroke(&set, &s.brush, &tip, &s.strokes[0], &mut canvas).unwrap();
+    let place = last_place(&set, &s.brush, &tip, &dabs, (q - 7, q));
     assert!((place.uv[0] - 0.246).abs() < 0.01 && (place.uv[1] - 0.52).abs() < 0.01 && (place.footprint - 1.0 / 25.6).abs() < 0.001, "{place:?}");
 }
 
@@ -723,10 +725,11 @@ fn a_2d_view_stroke_of_a_tip_on_the_surface_is_laid_on_the_mesh() {
     // a source stamped with it is read in the square of the dab on the mesh
     let (set, s) = (wall_set(&mesh), stamp(TipAlignment::Tangent));
     let mut canvas = StrokeCanvas::new(RES, RES);
-    let places = lay_stamped_stroke(&set, &s.brush, &Tip::of(&s.brush).unwrap(), &s.strokes[0], &mut canvas).unwrap();
-    let (x, y) = (RES / 2 + 1, RES * 3 / 8);
+    let tip = Tip::of(&s.brush).unwrap();
+    let dabs = lay_stamped_stroke(&set, &s.brush, &tip, &s.strokes[0], &mut canvas).unwrap();
+    let texel = (RES / 2 + 1, RES * 3 / 8);
     // the texel's centre lies 1.5 / 64 right of the joint, 0.0734 of the dab's 0.2 from its centre
-    let place = places[&set.index(x, y)];
+    let place = last_place(&set, &s.brush, &tip, &dabs, texel);
     assert!((place.uv[0] - 0.867).abs() < 0.001, "{place:?}");
     let s = stamp(TipAlignment::Uv);
     assert!(lay_stamped_stroke(&set, &s.brush, &Tip::of(&s.brush).unwrap(), &s.strokes[0], &mut canvas).is_none());
@@ -1208,6 +1211,12 @@ fn roughness_at(r: &Result<ReplayedPixels, String>, x: u32, y: u32) -> (f32, f32
     (if cover > 0.0 { from_u16(t[0]) / cover } else { 0.0 }, cover)
 }
 
+/// `texel`'s place in the square of the last of `dabs` that paints it.
+fn last_place(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, dabs: &[Dabs], texel: (u32, u32)) -> Place {
+    let each = dabs.iter().flat_map(|batch| (0..batch.len()).filter_map(|i| batch.texels(set, brush, tip, 0, i)));
+    each.flat_map(|(_, reached)| reached).filter(|r| r.texel == texel).last().unwrap().place
+}
+
 #[test]
 fn a_brush_painting_an_image_lays_it_texel_for_texel() {
     let mesh = wall();
@@ -1335,6 +1344,72 @@ fn a_normal_stamped_with_a_dab_turns_and_mirrors_with_it() {
 }
 
 #[test]
+fn a_stamped_graph_stays_where_later_dabs_do_not_cover_and_changes_from_dab_to_dab() {
+    // two renders covering the left quarter of a dab's square, one dark, one bright
+    let render = |value: f32| {
+        let image = |v: &dyn Fn(u32) -> f32| {
+            let mut out = TileImage::new(16, 16, 4);
+            for (x, y) in (0..16).flat_map(|x| (0..16).map(move |y| (x, y))) {
+                out.set(x, y, &[texturecraft_texel::to_u16(v(x)), 0, 0, 65535]);
+            }
+            out
+        };
+        let outputs = BTreeMap::from([("grey".to_string(), image(&|_| value)), ("cover".to_string(), image(&|x| if x < 4 { 1.0 } else { 0.0 }))]);
+        Arc::new(texturecraft_compose::Cooked::new(outputs, Default::default()))
+    };
+    let stamps = vec![render(0.2), render(0.8)];
+    let source = |grey: Option<MaskGrey>| {
+        let (output, alpha) = (Some("grey".to_string()), Some("cover".to_string()));
+        ReplaySource::Texels(Arc::new(ReplayTexels::Stamps { stamps: stamps.clone(), drawn_start: false, grey, output, alpha }))
+    };
+    // dabs 25.6 texels across, each half of that from the last
+    let mut s = step(PaintMode::Paint, vec![stroke(camera(Vec3::Y), &[[-0.3, 0.0], [0.3, 0.0]])]);
+    s.brush.tip = ReplayTip::Image { width: 1, height: 1, values: Arc::from(vec![1.0]) };
+    (s.brush.radius, s.brush.spacing) = (0.2, 0.5);
+    // the stripes along the middle row: the value and coverage of each (a render repeats, so a stripe shows faintly at the
+    // far side of its square)
+    let stripes = |texel: &dyn Fn(u32) -> (f32, f32)| {
+        let mut out: Vec<(f32, f32)> = Vec::new();
+        let mut inside = false;
+        for (value, cover) in (0..RES).map(texel) {
+            match out.last_mut() {
+                Some(last) if inside && cover > last.1 => *last = (value, cover),
+                _ if !inside && cover > 0.3 => out.push((value, cover)),
+                _ => {}
+            }
+            inside = cover > 0.3;
+        }
+        out
+    };
+    let near = |found: &[(f32, f32)], values: [f32; 2], cover: f32| {
+        assert!(found.len() >= 5, "a stripe for every dab: {found:?}");
+        for (i, (v, a)) in found.iter().enumerate() {
+            assert!((v - values[i % 2]).abs() < 0.01 && (a - cover).abs() < 0.02, "stripe {i} of {found:?}");
+        }
+    };
+    let out = replay(&wall(), &[source_job(s.clone(), source(None))]);
+    near(&stripes(&|x| roughness_at(&out[0], x, RES / 2)), [0.2, 0.8], 1.0);
+    // through a stencil
+    let mut half = s.clone();
+    half.stencil = Some(ReplayStencil { image: StencilImage::Uniform(0.5), matrix: Mat3::IDENTITY.to_cols_array() });
+    let out = replay(&wall(), &[source_job(half, source(None))]);
+    near(&stripes(&|x| roughness_at(&out[0], x, RES / 2)), [0.2, 0.8], 0.5);
+    // a colour's grey in a mask: the mean of its red, the only one here, as it is or in linear light
+    let light = texturecraft_texel::srgb_to_linear;
+    for (grey, values) in [(MaskGrey::Mean, [0.2, 0.8]), (MaskGrey::LightMean, [light(0.2), light(0.8)])] {
+        let mut job = mask_job(vec![]);
+        s.mask_source = Some(source(Some(grey)));
+        job.steps = vec![s.clone()];
+        let out = replay(&wall(), &[job]);
+        let texel = |x| {
+            let (grey, cover) = mask_at(&out[0], x, RES / 2);
+            (3.0 * grey, cover)
+        };
+        near(&stripes(&texel), values, 1.0);
+    }
+}
+
+#[test]
 fn a_graph_stamped_into_small_dabs_is_read_prefiltered() {
     let mesh = wall();
     let c = RES / 2;
@@ -1356,8 +1431,7 @@ fn a_graph_stamped_into_small_dabs_is_read_prefiltered() {
     let set = wall_set(&mesh);
     let tip = Tip::of(&s.brush).unwrap();
     let dabs = path_dabs(&set, &s.brush, &tip, &s.paths[0]);
-    let places = dab_places(&set, &s.brush, &tip, None, &dabs);
-    let at = places[&set.index(c, c)];
+    let at = last_place(&set, &s.brush, &tip, &[Dabs::Mesh(dabs, None)], (c, c));
     assert!((at.footprint - 1.0 / 12.8).abs() < 0.01, "{at:?}");
     // the stripes average out to their grey instead of reading as noise
     let out = replay(&mesh, &[source_job(s, graph)]);

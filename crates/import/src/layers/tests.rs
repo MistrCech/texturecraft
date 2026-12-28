@@ -124,6 +124,7 @@ fn build(layers: Vec<ProjectLayer>) -> ImportedStack {
     let options = ImportOptions::default();
     let parts = ["Body".to_string(), "Eyes".to_string()];
     let input = SetInput {
+        format_version: 81,
         channels: &channels,
         images: &images,
         mesh_maps: &[],
@@ -525,6 +526,7 @@ fn build_replaying(layers: Vec<ProjectLayer>) -> ImportedStack {
     let options = ImportOptions::default();
     let parts = ["Body".to_string()];
     let input = SetInput {
+        format_version: 81,
         channels: &channels,
         images: &images,
         mesh_maps: &[],
@@ -641,6 +643,7 @@ fn a_decompiled_fill_lays_each_channel_with_its_own_blend() {
     let (channels, images, options) = (channels(), ProjectImages::none(), ImportOptions::default());
     let parts = ["Body".to_string()];
     let input = SetInput {
+        format_version: 81,
         channels: &channels,
         images: &images,
         mesh_maps: &[],
@@ -787,6 +790,7 @@ fn build_on_mesh(layers: Vec<ProjectLayer>, mesh: &texturecraft_geom::Mesh, repl
     let parts = ["Body".to_string()];
     let geometry = crate::polygon_fill::geometry::SetGeometry::new(mesh, 0, &[vec![true, false]]);
     let input = SetInput {
+        format_version: 81,
         channels: &channels,
         images: &images,
         mesh_maps: &[],
@@ -812,6 +816,7 @@ fn a_mask_group_of_strokes_with_polygon_fills_above_them_is_one_paint_effect() {
         let (channels, images, options, parts) = (channels(), ProjectImages::none(), ImportOptions::default(), ["Body".to_string()]);
         let geometry = crate::polygon_fill::geometry::SetGeometry::new(&mesh, 0, &[vec![true, false]]);
         let input = SetInput {
+            format_version: 81,
             channels: &channels,
             images: &images,
             mesh_maps: &[],

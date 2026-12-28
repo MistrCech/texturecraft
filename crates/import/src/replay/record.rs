@@ -176,7 +176,9 @@ fn source(s: &ReplaySource) -> StrokeSource {
         ReplaySource::Graph(g) => StrokeSource::Graph(g.clone()),
         ReplaySource::Texels(t) => match &**t {
             ReplayTexels::Image(_) => StrokeSource::NotKept(IMAGE_NOT_KEPT.to_string()),
-            ReplayTexels::Graph { .. } => StrokeSource::NotKept("the graph the brush paints is kept only as its render".to_string()),
+            ReplayTexels::Graph { .. } | ReplayTexels::Stamps { .. } => {
+                StrokeSource::NotKept("the graph the brush paints is kept only as its render".to_string())
+            }
         },
         ReplaySource::Failed(why) => StrokeSource::NotKept(why.clone()),
     }
@@ -390,9 +392,9 @@ mod tests {
         ReplayStep {
             mode,
             values: vec![(Channel::BaseColor, [0.2, 0.4, 0.6], 0.8)],
-            sources: vec![(Channel::Roughness, ReplaySource::Graph(Box::new(GraphRef::new("a".repeat(16), "dirt"))), 0.5)],
+            sources: vec![(Channel::Roughness, ReplaySource::Graph(Box::new(GraphRef::new("a".repeat(16), "dirt").into())), 0.5)],
             mask_value: 0.3,
-            mask_source: Some(ReplaySource::Graph(Box::new(GraphRef::new("b".repeat(16), "edges")))),
+            mask_source: Some(ReplaySource::Graph(Box::new(GraphRef::new("b".repeat(16), "edges").into()))),
             opacity: 0.6,
             brush: brush(),
             stencil: Some(ReplayStencil { image: StencilImage::Image { width: 1, height: 1, values: Arc::from(vec![0.75]) }, matrix: [0.1; 9] }),

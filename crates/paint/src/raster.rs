@@ -2358,6 +2358,14 @@ pub fn footprint_uv(gbuf: &UvGBuffer, shape: Shape, stamp: &UvStamp) -> Vec<(u32
     texels
 }
 
+/// [`footprint_uv`] over every texel the stamp reaches, on the UV islands or between them: what
+/// [`rasterize_uv_unclipped`] lays.
+pub fn footprint_uv_unclipped(gbuf: &UvGBuffer, shape: Shape, stamp: &UvStamp) -> Vec<(u32, u32, f32)> {
+    let mut texels = Vec::new();
+    uv_stamp_texels(&mut texels, gbuf, shape, stamp, false);
+    texels
+}
+
 /// Smudge one mixed-resolution UV dab. Every tile part reads from the same pre-dab canvas.
 pub fn rasterize_uv_smudge(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, shape: Shape, source: Option<StampSource>, parts: impl IntoIterator<Item = UvStamp>) {
     canvas.fit(gbuf);

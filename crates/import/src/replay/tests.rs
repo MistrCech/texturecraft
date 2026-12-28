@@ -295,6 +295,20 @@ fn dynamic(count: u32, wires: u32) -> ProjectSource {
 }
 
 #[test]
+fn a_material_with_seeded_stamps_renders_few_of_them() {
+    use texturecraft_core::strokes::StampCycle;
+    use texturecraft_import_reader::model::STROKE_WIRE_SEED;
+    let ProjectSource::Procedural(numbered) = dynamic(16, STROKE_WIRE_SEED) else { panic!("a procedural") };
+    // a file's own numbers are kept
+    let all = StampCycle { count: 16, numbered: true, seeded: true, drawn_start: false };
+    assert_eq!(tip::material_cycle(&numbered), Some(all));
+    let ProjectSource::Procedural(mut seeded) = shape("fur", vec![]) else { panic!("a procedural") };
+    (seeded.stamp_cycle, seeded.stroke_wires) = (16, STROKE_WIRE_SEED);
+    assert_eq!(tip::material_cycle(&seeded), Some(StampCycle { count: 4, numbered: false, ..all }));
+    assert_eq!(tip::stamp_cycle(&seeded).map(|cycle| cycle.count), Some(16));
+}
+
+#[test]
 fn a_dynamic_alpha_cycles_through_its_stamps() {
     use crate::graph_library::GraphLibrary;
     use texturecraft_import_reader::decompile::Decompiled;
@@ -499,6 +513,10 @@ impl SourceGraphs for Graphs {
     fn mask(&self, source: &ProceduralSource) -> Result<texturecraft_core::GraphRef, texturecraft_import_reader::blockers::Blocker> {
         Graphs::of(source)
     }
+
+    fn format_version(&self) -> u32 {
+        81
+    }
 }
 
 /// A material source on every channel, with a coverage output.
@@ -520,7 +538,7 @@ fn a_brush_painting_a_graph_paints_what_a_fill_of_it_runs() {
     // base colour from the graph; roughness, which it has no output for, not painted
     assert!(s.values.is_empty());
     assert_eq!(s.sources.len(), 1);
-    assert!(matches!(&s.sources[0], (Channel::BaseColor, ReplaySource::Graph(g), o) if g.name == "material" && *o == 1.0));
+    assert!(matches!(&s.sources[0], (Channel::BaseColor, ReplaySource::Graph(g), o) if g.graph.name == "material" && *o == 1.0));
     assert!(s.notes.iter().any(|n| n == brush::GRAPH_TEXELS), "{:?}", s.notes);
     // in a mask: its grey output
     let m = step(&e, StepTarget::Mask, &channels(), &ProjectImages::none(), None, Some(&Graphs)).unwrap();
@@ -539,6 +557,32 @@ fn a_brush_painting_a_graph_paints_what_a_fill_of_it_runs() {
     e.colors = vec![image];
     assert_eq!(of(&e, StepTarget::Mask).unwrap_err().key.to_string(), "brush:paints-bitmap");
     assert_eq!(of(&e, StepTarget::Content).unwrap_err().key.to_string(), "brush:bitmap-unreadable");
+}
+
+#[test]
+fn a_materials_colour_is_painted_into_a_mask_in_linear_light() {
+    use texturecraft_core::strokes::MaskGrey;
+    use texturecraft_import_reader::model::ProceduralOutput;
+    let light = |identifier: &str, channels_wired: u64| {
+        let mut e = effect(PaintTool::Brush);
+        e.colors = vec![material("")];
+        if let ProjectSource::Procedural(p) = &mut e.colors[0]
+            && let Some(q) = &mut p.procedural
+        {
+            q.outputs = vec![ProceduralOutput { identifier: identifier.into(), channels: ChannelMask(channels_wired), alpha: String::new() }];
+            q.mono_output = 0;
+        }
+        let s = step(&e, StepTarget::Mask, &channels(), &ProjectImages::none(), None, Some(&Graphs)).unwrap();
+        let Some(ReplaySource::Graph(g)) = s.mask_source else { panic!("a graph") };
+        g.grey == Some(MaskGrey::LightMean)
+    };
+    // the base colour, wired to the channel or not, and any output wired to it; a grey and a plain output are not
+    let base = channels().project_channel(Channel::BaseColor).bit();
+    let rough = channels().project_channel(Channel::Roughness).bit();
+    assert!(light("baseColor", 0) && light("basecolor", base) && light("output", base));
+    assert!(!light("output", 0) && !light("roughness", rough));
+    // a document without colour management lays every output as the graph gives it
+    assert_eq!([56, 68, 76].map(|version| MaskGrey::for_document_format(version, true)), [MaskGrey::Mean, MaskGrey::Mean, MaskGrey::LightMean]);
 }
 
 #[test]
@@ -605,7 +649,7 @@ fn a_graph_stamped_into_dabs_renders_at_the_side_of_a_tip() {
     graph.keep = ["cover".to_string()].into();
     let painting = |graph: &texturecraft_core::GraphRef| {
         let mut s = of(&effect(PaintTool::Brush), StepTarget::Content).unwrap();
-        s.sources = vec![(Channel::BaseColor, ReplaySource::Graph(Box::new(graph.clone())), 1.0)];
+        s.sources = vec![(Channel::BaseColor, ReplaySource::Graph(Box::new(graph.clone().into())), 1.0)];
         s
     };
     let laid = painting(&graph);
@@ -622,6 +666,57 @@ fn a_graph_stamped_into_dabs_renders_at_the_side_of_a_tip() {
         other => panic!("{other:?}"),
     };
     assert_eq!((side(0), side(1)), (64, tip::TIP_SIDE));
+}
+
+#[test]
+fn a_stamped_graph_renders_once_for_every_stamp_of_its_cycle() {
+    use texturecraft_compose::graphs::RenderEnv;
+    use texturecraft_core::strokes::{StampCycle, StrokeGraph};
+    let mut store = texturecraft_compose::GraphStore::default();
+    let plain = "format 3\nsize 8\nnode 1 color r=0.2 g=0.4 b=0.9\noutput grey 1\n";
+    store.add_text(plain);
+    let mut graph = texturecraft_core::GraphRef::new(texturecraft_core::text_key(plain), "zip");
+    (graph.output, graph.alpha_output) = (Some("grey".into()), Some("grey".into()));
+    let cycle = StampCycle { count: 3, numbered: true, seeded: true, drawn_start: true };
+    let graph = StrokeGraph { graph, cycle: Some(cycle), grey: None };
+    let stamps = graph.stamps();
+    let numbers = |g: &texturecraft_core::GraphRef| (g.params.get(StampCycle::INDEX).cloned(), g.params.get(StampCycle::COUNT).cloned(), g.seed);
+    let int = |v: i32| Some(texturecraft_core::GraphValue::Int(v));
+    assert_eq!(stamps.iter().map(numbers).collect::<Vec<_>>(), [(int(0), int(3), 0), (int(1), int(3), 1), (int(2), int(3), 2)]);
+    let mut s = of(&effect(PaintTool::Brush), StepTarget::Content).unwrap();
+    s.sources = vec![(Channel::BaseColor, ReplaySource::Graph(Box::new(graph)), 1.0)];
+    let mut jobs = [ReplayJob { target: ReplayTarget::Content(LayerId(1)), label: "zip".into(), steps: vec![s], laid: vec![], ground: vec![] }];
+    let (baked, images) = Default::default();
+    source::render(&mut jobs, &store, &RenderEnv { baked: &baked, images: &images, size: [64; 2], signed: false });
+    let ReplaySource::Texels(t) = &jobs[0].steps[0].sources[0].1 else { panic!("rendered") };
+    let ReplayTexels::Stamps { stamps, drawn_start: true, grey: None, .. } = &**t else { panic!("{t:?}") };
+    assert_eq!((stamps.len(), t.drawn_from(), t.covers()), (3, 3, true));
+    // the strokes alone hold them
+    assert!(stamps.iter().all(|s| std::sync::Arc::strong_count(s) == 1), "{:?}", stamps.iter().map(std::sync::Arc::strong_count).collect::<Vec<_>>());
+    source::release(&mut jobs);
+    assert!(jobs[0].steps[0].sources.is_empty());
+}
+
+#[test]
+fn jobs_are_rendered_in_groups_of_few_stamps() {
+    use texturecraft_core::strokes::{StampCycle, StrokeGraph};
+    // job `id` painting with `brushes` cycles of 16 stamps, each brush in two of its outputs
+    let job = |id: u64, brushes: &[&str]| {
+        let mut s = of(&effect(PaintTool::Brush), StepTarget::Content).unwrap();
+        let source = |brush: &str, output: &str| {
+            let mut graph = texturecraft_core::GraphRef::new("a".repeat(16), brush);
+            (graph.output, graph.alpha_output) = (Some(output.into()), Some("cover".into()));
+            let cycle = Some(StampCycle { count: 16, numbered: true, seeded: false, drawn_start: false });
+            (Channel::BaseColor, ReplaySource::Graph(Box::new(StrokeGraph { graph, cycle, grey: None })), 1.0)
+        };
+        s.sources = brushes.iter().flat_map(|b| [source(b, "colour"), source(b, "height")]).collect();
+        ReplayJob { target: ReplayTarget::Content(LayerId(id)), label: id.to_string(), steps: vec![s], laid: vec![], ground: vec![] }
+    };
+    let jobs = vec![job(1, &["a", "b"]), job(2, &["c"]), job(3, &["b"]), job(4, &[]), job(5, &["d", "e", "f"]), job(6, &["c"])];
+    let labels = |groups: Vec<Vec<ReplayJob>>| groups.iter().map(|g| g.iter().map(|j| j.label.as_str()).collect::<String>()).collect::<Vec<_>>();
+    assert_eq!(labels(source::groups(jobs.clone(), 32)), ["134", "26", "5"]);
+    assert_eq!(labels(source::groups(jobs, 1000)), ["123456"]);
+    assert!(source::groups(vec![], 32).is_empty());
 }
 
 #[test]

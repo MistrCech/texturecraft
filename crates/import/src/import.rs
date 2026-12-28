@@ -306,6 +306,7 @@ pub fn import(file: &ProjectFile, file_name: &str, options: &ImportOptions, hook
             SetContext {
                 file,
                 source,
+                format_version: model.as_ref().map_or(0, |model| model.format_version),
                 project_set,
                 mesh: &mesh,
                 polygon_starts: &polygon_starts,
@@ -425,6 +426,8 @@ fn source_label(file: &ProjectFile, file_name: &str) -> String {
 struct SetContext<'a, 'h> {
     file: &'a ProjectFile,
     source: &'a SetSource,
+    /// The layer document's format version.
+    format_version: u32,
     project_set: Option<&'a ProjectTextureSet>,
     mesh: &'a Mesh,
     /// Per submesh, the per-triangle flags of its source polygons.
@@ -512,6 +515,8 @@ const REPLAYING: (f32, f32) = (0.1, 0.25);
 const COOKING: (f32, f32) = (0.35, 0.65);
 /// Share of the replay step that renders the brushes' graphs (the rest lays the strokes).
 const BRUSH_GRAPHS: f32 = 0.3;
+/// Most renders of graphs whose stamps a stroke's dabs take turns with, held at once: a gigabyte at 5 outputs each.
+const MAX_STAMP_RENDERS: usize = 128;
 
 impl SetContext<'_, '_> {
     /// The overall fraction at `share` (0..1) of this set's span.
@@ -826,6 +831,7 @@ fn build_set(
             let replay = ctx.options.replay_strokes && (ctx.hooks.replay.is_some() || only);
             let done = AtomicUsize::new(0);
             let input = SetInput {
+                format_version: ctx.format_version,
                 channels: &declared,
                 images: ctx.images,
                 mesh_maps: &project_set.mesh_maps,
@@ -881,41 +887,48 @@ fn build_set(
         let (set, of) = ctx.index;
         let (progress, at, step) = (ctx.hooks.progress, ctx.at(), Step::ReplayingStrokes { set, of });
         progress(at(REPLAYING.0), step);
-        // the brush graphs (a share of the step by the graphs rendered), then the strokes (by the strokes laid)
-        let (base, expected) = (out.graphs.cook_progress(), crate::replay::source::text_keys(&stack.jobs).len() as f32);
-        let poll = || progress(at(REPLAYING.0 + BRUSH_GRAPHS * REPLAYING.1 * share(out.graphs.cook_progress() - base, expected)), step);
-        watching(WATCH_PERIOD, &poll, || render_brush_sources(stack, ctx.graphs, &out.graphs, &baked, ctx.images, layout.block()));
-        ctx.hooks.check()?;
         let atlas = match layout {
             Layout::Atlas(l) => Some(l),
             Layout::Single(..) => None,
         };
         let scene = ReplayScene { mesh: set_mesh, material: ctx.source.slot, size, texel: own_texel(layout.block(), &ctx.source.record), tiles: atlas };
-        let (base, strokes) = (replayer.strokes_done(), stack.jobs.iter().map(ReplayJob::strokes).sum::<usize>() as f32);
-        let from = REPLAYING.0 + BRUSH_GRAPHS * REPLAYING.1;
-        let poll = || {
-            if let (Some(now), Some(base)) = (replayer.strokes_done(), base) {
-                progress(at(from + (1.0 - BRUSH_GRAPHS) * REPLAYING.1 * share(now.saturating_sub(base) as f32, strokes)), step);
-            }
-        };
         let (pixels, graphs) = (&mut out.pixels, &out.graphs);
+        // the brush graphs are a share of the step by the graphs rendered, the strokes the rest by the strokes laid
+        let (cooked, expected) = (graphs.cook_progress(), crate::replay::source::text_keys(&stack.jobs).len() as f32);
+        let (base, strokes) = (replayer.strokes_done(), stack.jobs.iter().map(ReplayJob::strokes).sum::<usize>() as f32);
+        let poll = || {
+            let laid = replayer.strokes_done().zip(base).map_or(0.0, |(now, base)| share(now.saturating_sub(base) as f32, strokes));
+            let done = BRUSH_GRAPHS * share(graphs.cook_progress() - cooked, expected) + (1.0 - BRUSH_GRAPHS) * laid;
+            progress(at(REPLAYING.0 + REPLAYING.1 * done), step);
+        };
+        let render = |stack: &mut ImportedStack| render_brush_sources(&mut stack.jobs, ctx.graphs, graphs, &baked, ctx.images, layout.block());
         let label = |what: &str| item(what);
         replayed = watching(WATCH_PERIOD, &poll, || -> Result<ReplayCount, ImportError> {
             // what clones waits for the pixels below it
             let clones = crate::replay::ground::take_clones(stack);
-            let mut count = replay_stack(stack, replayer, &scene, pixels, &label, report);
+            let (mut count, mut done) = (ReplayCount::default(), Vec::new());
+            for group in crate::replay::source::groups(std::mem::take(&mut stack.jobs), MAX_STAMP_RENDERS) {
+                stack.jobs = group;
+                render(stack);
+                ctx.hooks.check()?;
+                count.add(replay_stack(stack, replayer, &scene, pixels, &label, report));
+                crate::replay::source::release(&mut stack.jobs);
+                done.append(&mut stack.jobs);
+            }
             if clones.is_empty() {
+                stack.jobs = done;
                 return Ok(count);
             }
             let images: ImageStore = ctx.images.store();
             let defaults = defaults_layer(LayerId(stack.next_id.max(project.next_id)), &declared, shader_model);
-            let mut done = std::mem::take(&mut stack.jobs);
             for mut job in clones {
                 ctx.hooks.check()?;
                 let below = SetScene { project, ts, mesh: set_mesh, pixels, baked: &baked, images: &images, graphs };
                 crate::replay::ground::fill(&mut job, stack, &defaults, &below)?;
                 stack.jobs = vec![job];
+                render(stack);
                 count.add(replay_stack(stack, replayer, &scene, pixels, &label, report));
+                crate::replay::source::release(&mut stack.jobs);
                 done.append(&mut stack.jobs);
                 if let Some(job) = done.last_mut() {
                     job.ground = Vec::new();
@@ -1145,18 +1158,18 @@ fn report_blockers(layers: &[Layer], item: &dyn Fn(&str) -> String, report: &mut
     }
 }
 
-/// Renders the graphs brushes of `stack`'s replay jobs paint, as a fill of them renders (the set's baked maps and
+/// Renders the graphs brushes of the replay `jobs` paint, as a fill of them renders (the set's baked maps and
 /// images, the texture's side), sharing the import's cooks (`graphs`: renders already held, or kept between imports, are
 /// not made again; the project does not keep them, as no layer reads them).
 fn render_brush_sources(
-    stack: &mut ImportedStack,
+    jobs: &mut [ReplayJob],
     lib: Option<&GraphLibrary>,
     graphs: &texturecraft_compose::GraphStore,
     baked: &texturecraft_compose::BakedMaps,
     images: &ProjectImages,
     size: (u32, u32),
 ) {
-    let keys = crate::replay::source::text_keys(&stack.jobs);
+    let keys = crate::replay::source::text_keys(jobs);
     if keys.is_empty() {
         return;
     }
@@ -1170,7 +1183,7 @@ fn render_brush_sources(
     // a brush's stamp is square, whatever the set
     let size = texturecraft_compose::graphs::RenderEnv::size_for(size, true);
     let env = texturecraft_compose::graphs::RenderEnv { baked, images: &images, size, signed: false };
-    crate::replay::source::render(&mut stack.jobs, &store, &env);
+    crate::replay::source::render(jobs, &store, &env);
 }
 
 /// Keeps the record of every replay job of `stack` that has one (taken before brush graphs render, so they keep their

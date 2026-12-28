@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Channel, GraphRef};
+use crate::{Channel, GraphRef, GraphValue};
 
 /// Version of the record layout written by this build: its tip and stencil images are kept once per project, apart
 /// from the records, which name them ([`StrokeRecord::images`]), and each step's brush size space follows the record
@@ -103,7 +103,7 @@ impl StrokeRecord {
     /// The graphs the record's steps paint, for keeping their texts with the record.
     pub fn graphs(&self) -> impl Iterator<Item = &GraphRef> {
         self.steps.iter().flat_map(|s| s.sources.iter().map(|(_, src, _)| src).chain(&s.mask_source)).filter_map(|s| match s {
-            StrokeSource::Graph(g) => Some(&**g),
+            StrokeSource::Graph(g) => Some(&g.graph),
             StrokeSource::NotKept(_) => None,
         })
     }
@@ -203,9 +203,82 @@ pub struct StrokeParticles {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StrokeSource {
     /// A graph, rendered before the strokes are laid. Its text is kept in the project like a layer's graph.
-    Graph(#[serde(with = "graph_text")] Box<GraphRef>),
+    Graph(#[serde(with = "graph_text")] Box<StrokeGraph>),
     /// A source the record does not keep (says which); the step cannot be laid again from the record.
     NotKept(String),
+}
+
+/// A graph a brush paints.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StrokeGraph {
+    pub graph: GraphRef,
+    /// The dabs of a stroke take turns with several renders of the graph; `None`: every dab lays the same one.
+    pub cycle: Option<StampCycle>,
+    /// The grey a mask is painted with; `None`: the graph paints a channel, which reads the output as a fill's does.
+    pub grey: Option<MaskGrey>,
+}
+
+/// What a graph's colour is worth in a mask a brush paints it into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MaskGrey {
+    /// The mean of its red, green and blue as the graph gives them.
+    Mean,
+    /// Their mean in linear light.
+    LightMean,
+}
+
+impl MaskGrey {
+    /// What a document of format `version` paints with a graph's output, `colour`: a material's colour. Measured: a colour
+    /// is laid as it is in documents of formats 56 and 67 and in linear light in one of format 81. Between them, from
+    /// format 76 at the latest (68 not yet), documents say how the colours of their sources are managed.
+    pub fn for_document_format(version: u32, colour: bool) -> MaskGrey {
+        if colour && version >= 76 { MaskGrey::LightMean } else { MaskGrey::Mean }
+    }
+}
+
+/// How a graph's renders change from dab to dab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StampCycle {
+    /// The renders the dabs go through, over and over.
+    pub count: u32,
+    /// Render `i` has `i` as the graph's `stampIndex` and the count as its `stampCycleCount`.
+    pub numbered: bool,
+    /// Render `i` has `i` as the graph's random seed.
+    pub seeded: bool,
+    /// A stroke starts at a render drawn from its seed (else at the first).
+    pub drawn_start: bool,
+}
+
+impl StampCycle {
+    /// A graph's parameter for a stamp's place in its cycle.
+    pub const INDEX: &str = "stampIndex";
+    /// A graph's parameter for the length of the cycle.
+    pub const COUNT: &str = "stampCycleCount";
+}
+
+impl From<GraphRef> for StrokeGraph {
+    fn from(graph: GraphRef) -> StrokeGraph {
+        StrokeGraph { graph, cycle: None, grey: None }
+    }
+}
+
+impl StrokeGraph {
+    /// The graphs to render for the dabs, in the order the dabs take them.
+    pub fn stamps(&self) -> Vec<GraphRef> {
+        let Some(cycle) = self.cycle else { return vec![self.graph.clone()] };
+        let stamp = |i: u32| {
+            let mut stamp = self.graph.clone();
+            if cycle.numbered {
+                stamp.params.insert(StampCycle::INDEX.to_string(), GraphValue::Int(i as i32));
+                stamp.params.insert(StampCycle::COUNT.to_string(), GraphValue::Int(cycle.count as i32));
+            }
+            if cycle.seeded {
+                stamp.seed = i;
+            }
+            stamp
+        };
+        (0..cycle.count.max(1)).map(stamp).collect()
+    }
 }
 
 /// What a brush's size is measured in.
@@ -433,16 +506,32 @@ mod shared_values {
 /// A graph reference kept as its JSON text inside a record, so that reading one is bounded the way `project.json` is
 /// (nested graphs cannot exhaust the stack).
 mod graph_text {
-    use super::GraphRef;
-    use serde::{Deserialize, Deserializer, Serializer};
+    use super::StrokeGraph;
+    use serde::{Deserialize, Deserializer, Serializer, de, ser};
 
-    pub fn serialize<S: Serializer>(g: &GraphRef, s: S) -> Result<S::Ok, S::Error> {
-        let text = serde_json::to_string(g).map_err(serde::ser::Error::custom)?;
-        s.serialize_str(&text)
+    /// The keys beside the graph's own, each only where it says something.
+    const CYCLE: &str = "stamp_cycle";
+    const GREY: &str = "mask_grey";
+
+    pub fn serialize<S: Serializer>(g: &StrokeGraph, s: S) -> Result<S::Ok, S::Error> {
+        let mut text = serde_json::to_value(&g.graph).map_err(ser::Error::custom)?;
+        if let Some(fields) = text.as_object_mut() {
+            if let Some(cycle) = &g.cycle {
+                fields.insert(CYCLE.to_string(), serde_json::to_value(cycle).map_err(ser::Error::custom)?);
+            }
+            if let Some(grey) = &g.grey {
+                fields.insert(GREY.to_string(), serde_json::to_value(grey).map_err(ser::Error::custom)?);
+            }
+        }
+        s.serialize_str(&text.to_string())
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Box<GraphRef>, D::Error> {
-        let text = String::deserialize(d)?;
-        serde_json::from_str(&text).map(Box::new).map_err(serde::de::Error::custom)
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Box<StrokeGraph>, D::Error> {
+        let mut text: serde_json::Value = serde_json::from_str(&String::deserialize(d)?).map_err(de::Error::custom)?;
+        let mut take = |key: &str| text.as_object_mut().and_then(|fields| fields.remove(key));
+        let cycle = take(CYCLE).map(serde_json::from_value).transpose().map_err(de::Error::custom)?;
+        let grey = take(GREY).map(serde_json::from_value).transpose().map_err(de::Error::custom)?;
+        let graph = serde_json::from_value(text).map_err(de::Error::custom)?;
+        Ok(Box::new(StrokeGraph { graph, cycle, grey }))
     }
 }

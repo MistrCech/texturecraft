@@ -626,6 +626,7 @@ mod tests {
     fn with<R>(lib: Option<&GraphLibrary>, f: impl FnOnce(&SetInput, &Anchors) -> R) -> R {
         let (ch, images, options) = (channels(), ProjectImages::none(), ImportOptions::default());
         let input = SetInput {
+            format_version: 81,
             channels: &ch,
             images: &images,
             mesh_maps: &[],
@@ -722,6 +723,7 @@ mod tests {
         let p = procedural("stitcher");
         let (ch, images, options) = (channels(), ProjectImages::none(), ImportOptions::default());
         let input = SetInput {
+            format_version: 81,
             channels: &ch,
             images: &images,
             mesh_maps: &[],

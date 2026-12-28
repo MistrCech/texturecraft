@@ -1154,6 +1154,11 @@ impl GraphStore {
         self.cook_at(g, env, given, 0)
     }
 
+    /// Drops the cook `key` ([`GraphStore::cook`]) from the cache: only who holds it keeps it.
+    pub fn forget(&self, key: &str) {
+        self.cooks.cooks.remove(&key.to_owned());
+    }
+
     fn cook_at(&self, g: &GraphRef, env: &RenderEnv, given: &[(u32, Tex)], depth: usize) -> Result<(String, Arc<Cooked>), String> {
         let accelerator = self.accelerator();
         let base = self.reference_key(g, env, given).ok_or_else(|| format!("graphs nested deeper than {MAX_GRAPH_NESTING}"))?;

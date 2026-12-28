@@ -24,9 +24,10 @@ use std::sync::{Arc, Mutex, Weak};
 use rayon::prelude::*;
 
 use texturecraft_compose::ImageRes;
+use texturecraft_core::strokes::StampCycle;
 use texturecraft_import_reader::blockers::{Blocker, BlockerKey, BlockerKind};
 use texturecraft_import_reader::format_names::LEGACY_ALPHA_SUFFIX;
-use texturecraft_import_reader::model::{Procedural, ProjectSource, STROKE_WIRE_RANDOM_START, STROKE_WIRE_SEED, Tweak, TweakValue};
+use texturecraft_import_reader::model::{Procedural, ProceduralSource, ProjectSource, STROKE_WIRE_RANDOM_START, STROKE_WIRE_SEED, Tweak, TweakValue};
 
 use super::brush::refused;
 use super::{ReplayTip, StencilImage};
@@ -45,10 +46,6 @@ pub const STENCIL_SIDE: u32 = 1024;
 pub const MAX_STENCIL_SIDE: u32 = 4096;
 /// Most stamps of a dynamic alpha's cycle rendered.
 pub const MAX_CYCLE: u32 = 256;
-/// A dynamic alpha's inputs (file data: the input names of the alpha graphs): the stamp a dab lays, and how many the
-/// cycle has.
-const STAMP_INDEX: &str = "stampIndex";
-const STAMP_COUNT: &str = "stampCycleCount";
 /// The graph input taking the random seed (file data).
 const SEED: &str = "$randomseed";
 /// The older round shape: the share of the radius where its smoothstep starts (measured).
@@ -150,33 +147,17 @@ pub fn cycle(alpha: &[ProjectSource], images: &ProjectImages, graphs: Option<&Gr
         // one tip, the same for every stamp
         return (Vec::new(), false);
     }
-    let int = |id: &str| {
-        q.tweaks.iter().find(|t| t.identifier == id).map(|t| match &t.value {
-            TweakValue::Int(n) => *n,
-            TweakValue::Floats(f) => f.first().copied().filter(|v| v.is_finite()).unwrap_or(0.0) as i32,
-            _ => 0,
-        })
-    };
-    let indexed = int(STAMP_INDEX).is_some();
-    let seeded = p.stroke_wires & STROKE_WIRE_SEED != 0;
-    if !indexed && !seeded {
-        return (Vec::new(), false);
-    }
-    let count = match p.stamp_cycle {
-        0 => int(STAMP_COUNT).unwrap_or(1),
-        n => n.min(MAX_CYCLE) as i32,
-    }
-    .clamp(1, MAX_CYCLE as i32);
+    let Some(StampCycle { count, numbered, seeded, drawn_start }) = stamp_cycle(p) else { return (Vec::new(), false) };
     let mut stamps = Vec::with_capacity(count as usize);
-    for i in 0..count {
+    for i in 0..count as i32 {
         let mut stamp = q.clone();
         let mut set = |id: &str, v: i32| match stamp.tweaks.iter_mut().find(|t| t.identifier == id) {
             Some(t) => t.value = TweakValue::Int(v),
             None => stamp.tweaks.push(Tweak { identifier: id.to_string(), value: TweakValue::Int(v) }),
         };
-        if indexed {
-            set(STAMP_INDEX, i);
-            set(STAMP_COUNT, count);
+        if numbered {
+            set(StampCycle::INDEX, i);
+            set(StampCycle::COUNT, count as i32);
         }
         if seeded {
             set(SEED, i);
@@ -188,7 +169,41 @@ pub fn cycle(alpha: &[ProjectSource], images: &ProjectImages, graphs: Option<&Gr
     let rendered: Option<Vec<_>> = stamps.par_iter().map(|stamp| crate::graph_uses::render_grey(lib, stamp, TIP_SIDE, images)).collect();
     let Some(rendered) = rendered else { return (Vec::new(), false) };
     let out = rendered.into_iter().map(|values| ReplayTip::Image { width: TIP_SIDE, height: TIP_SIDE, values }).collect();
-    (out, p.stroke_wires & STROKE_WIRE_RANDOM_START != 0)
+    (out, drawn_start)
+}
+
+/// The cycle of stamps the strokes give graph source `p`, a brush's alpha or what it paints ([`cycle`]).
+pub fn stamp_cycle(p: &ProceduralSource) -> Option<StampCycle> {
+    let q = p.procedural.as_ref()?;
+    let int = |id: &str| {
+        q.tweaks.iter().find(|t| t.identifier == id).map(|t| match &t.value {
+            TweakValue::Int(n) => *n,
+            TweakValue::Floats(f) => f.first().copied().filter(|v| v.is_finite()).unwrap_or(0.0) as i32,
+            _ => 0,
+        })
+    };
+    let numbered = int(StampCycle::INDEX).is_some();
+    let seeded = p.stroke_wires & STROKE_WIRE_SEED != 0;
+    if !numbered && !seeded {
+        return None;
+    }
+    let count = match p.stamp_cycle {
+        0 => int(StampCycle::COUNT).unwrap_or(1),
+        n => n.min(MAX_CYCLE) as i32,
+    }
+    .clamp(1, MAX_CYCLE as i32);
+    Some(StampCycle { count: count as u32, numbered, seeded, drawn_start: p.stroke_wires & STROKE_WIRE_RANDOM_START != 0 })
+}
+
+/// Most stamps rendered of what a brush paints when only their seeds differ.
+const MAX_SEEDED_STAMPS: u32 = 4;
+
+/// The cycle of stamps of graph source `p`, a material a brush paints: [`stamp_cycle`], but where only the seeds differ no more
+/// than [`MAX_SEEDED_STAMPS`]. Which seed a dab of the original has is not known, so more stamps only cost time: a character's
+/// fur (33 settings of one brush of 16 stamps) came as close to the stored result with 4 as with 16 (its colour's error 3.92
+/// and 3.94 levels, 4.91 with 1) and its import took nine minutes with 16, under one without a cycle.
+pub fn material_cycle(p: &ProceduralSource) -> Option<StampCycle> {
+    stamp_cycle(p).map(|cycle| if cycle.numbered { cycle } else { StampCycle { count: cycle.count.min(MAX_SEEDED_STAMPS), ..cycle } })
 }
 
 /// The note for a dynamic alpha whose stamps could not be rendered (`cycled` of them were): every dab lays the first.

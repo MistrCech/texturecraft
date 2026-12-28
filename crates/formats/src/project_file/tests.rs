@@ -1428,7 +1428,10 @@ fn sample_record(seed: u32) -> texturecraft_core::StrokeRecord {
     let step = StrokeStep {
         mode: StrokeMode::Paint,
         values: vec![(Channel::BaseColor, [1.0, 0.5, 0.0], 1.0)],
-        sources: vec![(Channel::Roughness, StrokeSource::Graph(Box::new(graph)), 0.5), (Channel::Metallic, StrokeSource::NotKept("an image".into()), 1.0)],
+        sources: vec![
+            (Channel::Roughness, StrokeSource::Graph(Box::new(graph.into())), 0.5),
+            (Channel::Metallic, StrokeSource::NotKept("an image".into()), 1.0),
+        ],
         mask_value: 0.0,
         mask_source: None,
         opacity: 0.75,
@@ -1683,12 +1686,17 @@ fn graphs_painted_by_stroke_records_keep_their_texts() {
     let key = texturecraft_core::text_key(&text);
     let mut record = sample_record(1);
     if let texturecraft_core::strokes::StrokeSource::Graph(g) = &mut record.steps[0].sources[0].1 {
-        g.key = key.clone();
+        g.graph.key = key.clone();
+        g.cycle = Some(texturecraft_core::strokes::StampCycle { count: 4, numbered: true, seeded: false, drawn_start: true });
+        g.grey = Some(texturecraft_core::strokes::MaskGrey::LightMean);
     }
+    let sources = record.steps[0].sources.clone();
     s.pf.strokes.insert(s.paint, record.into());
     s.pf.graphs.texts.insert(key.clone(), Arc::from(text.as_str()));
     let back = load_project_bytes(&save_project_bytes(&s.pf).unwrap()).unwrap();
     assert_eq!(back.graphs.texts.get(&key).map(|t| t.to_string()), Some(text));
+    // and how their renders change from dab to dab
+    assert_eq!(back.strokes.get(&s.paint).and_then(StoredStrokes::record).unwrap().steps[0].sources, sources);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -147,7 +147,10 @@ length in the mesh's space (`paint::path::SpaceCurve`), and ribbon brushes lay t
 (`paint::ribbon`); particle brushes lay the dabs of a small simulation per stroke (`paint::particles::simulate`,
 the receiver's numbers read by `import::replay::particles`). Brushes painting an image or a compiled graph paint it per texel (the graph a fill of it runs,
 rendered before the replay with the import's cooks; `paint::commit::commit_layer_texels`), read along paths and ribbons
-at each texel's place on the band. Replayed strokes become approximated pixels, not locked; strokes
+at each texel's place on the band. A graph with a coverage output of its own is a stamp: each dab lays it in its square
+over the dabs before, only as far as it covers there, and dabs take turns with its renders where the file numbers or
+seeds them (`core::strokes::StrokeGraph`); a colour painted into a mask is laid as the mean of its red, green and blue,
+a material's in linear light where the document has colour management. Replayed strokes become approximated pixels, not locked; strokes
 the brush cannot replay yet (smudge or projection along path strokes, graph tips the project does not hold, an eraser above other content effects) stay
 placeholders locked with a `brush:<what>` or `brush-alpha:<graph>` key, and with replay switched off with
 `strokes:<tool>`. The

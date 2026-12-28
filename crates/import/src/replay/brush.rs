@@ -36,6 +36,7 @@
 
 use std::sync::Arc;
 
+use texturecraft_core::strokes::{MaskGrey, StrokeGraph};
 use texturecraft_core::{Channel, GraphRef};
 use texturecraft_import_reader::blockers::{Blocker, BlockerKey, BlockerKind};
 use texturecraft_import_reader::model::{
@@ -83,6 +84,8 @@ pub trait SourceGraphs {
     fn content(&self, source: &ProceduralSource, channels: &[Channel]) -> Result<Vec<(Channel, GraphRef)>, Blocker>;
     /// The graph of `source`'s grey output, as a mask's generator runs it; or why it cannot run.
     fn mask(&self, source: &ProceduralSource) -> Result<GraphRef, Blocker>;
+    /// The format of the project's document.
+    fn format_version(&self) -> u32;
 }
 
 /// What a step paints into.
@@ -468,7 +471,9 @@ fn values(
             }
             // a brush (not an eraser or smudge) painting a graph lays its grey output
             Some(ProjectSource::Procedural(p)) if effect.tool == PaintTool::Brush => {
-                let source = ReplaySource::Graph(Box::new(library(p)?.mask(p)?));
+                let library = library(p)?;
+                let grey = MaskGrey::for_document_format(library.format_version(), paints_colour(p, channels));
+                let source = ReplaySource::Graph(Box::new(StrokeGraph { graph: library.mask(p)?, cycle: tip::material_cycle(p), grey: Some(grey) }));
                 Ok(Values { mask_source: Some(source), ..Values::of(PaintMode::Paint, Vec::new(), 1.0) })
             }
             Some(other) => Err(paints_source(other)),
@@ -515,14 +520,24 @@ fn values(
             }
             for (p, cs) in by_graph {
                 // a channel the graph has no output for is not painted
-                for (c, g) in library(p)?.content(p, &cs)? {
-                    out.sources.push((c, ReplaySource::Graph(Box::new(g)), 1.0));
+                for (c, graph) in library(p)?.content(p, &cs)? {
+                    out.sources.push((c, ReplaySource::Graph(Box::new(StrokeGraph { graph, cycle: tip::material_cycle(p), grey: None })), 1.0));
                 }
             }
             out.sources.sort_by_key(|(c, ..)| *c);
             Ok(out)
         }
     }
+}
+
+/// Whether the output of `p` a mask is painted with is a material's colour, by its name or by the channel it is wired
+/// to (a zipper's base colour wired to nothing is measured to be one; [`MaskGrey::for_document_format`]).
+fn paints_colour(p: &ProceduralSource, channels: &SetChannels) -> bool {
+    let output = p.procedural.as_ref().and_then(|q| q.outputs.get(q.mono_output as usize));
+    output.is_some_and(|o| {
+        let wired = |c: Channel| c.kind() == texturecraft_core::ChannelKind::Color && o.channels.contains(channels.project_channel(c));
+        o.identifier.eq_ignore_ascii_case("basecolor") || channels.all().any(wired)
+    })
 }
 
 /// The declared channels an effect works on: those its `channelTypes` lists (all for an empty list).
