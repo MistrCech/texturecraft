@@ -3,7 +3,7 @@
 //! TextureCraft holds such a set as an atlas of its tiles ([`texturecraft_core::TextureSet::uv_tiles`]): the import lays
 //! out the tiles the file lists ([`set_tiles`]) with their own resolutions, and assembles each channel's stored result
 //! from the tiles' cache folders. The cache keeps one folder per tile under the set's folder, named by a hash of the
-//! tile's indices: tile 1001's name is known ([`FIRST_TILE_FOLDER`]); the others are matched to tiles by what their
+//! tile's indices ([`tile_folder`]); a folder of any other name is matched to a tile by what its
 //! stored result covers ([`match_folders`]). A set that paints tile 1001 alone is a classic set (that tile is UV 0..1).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,9 +77,21 @@ pub fn atlas_note(set: &TextureSet, folders: &[FolderMatch]) -> String {
     note
 }
 
-/// The cache folder of UV tile 1001 (tile indices [0, 0]): `boost::hash_combine(0, 0)`, the folder every set has, classic
-/// or per tile. The other tiles' folders hash their indices some other way (not worked out yet).
+/// The cache folder of UV tile 1001 (tile indices [0, 0]), the folder every set has, classic or per tile: its
+/// [`tile_folder`].
 pub const FIRST_TILE_FOLDER: &str = "3864292196";
+
+/// The cache folder of UV tile `udim`: the tile's row hashed into its column with Boost's 64-bit `hash_combine` (found on
+/// files holding tiles 1001 and 1002).
+pub fn tile_folder(udim: u32) -> String {
+    const MULTIPLIER: u64 = 0xc6a4_a793_5bd1_e995;
+    const ADDEND: u64 = 0xe654_6b64;
+    let index = udim.saturating_sub(1001);
+    let (column, row) = (u64::from(index % 10), u64::from(index / 10));
+    let mut k = row.wrapping_mul(MULTIPLIER);
+    k ^= k >> 47;
+    ((column ^ k.wrapping_mul(MULTIPLIER)).wrapping_mul(MULTIPLIER)).wrapping_add(ADDEND).to_string()
+}
 
 /// The entries of the one cache tile folder used, and the number of tile folders left out: tile 1001's folder, the one
 /// a texture over UV 0..1 shows; without it the folder with the most entries (the first by name on a tie).
@@ -150,21 +162,23 @@ pub struct FolderMatch {
     pub folder: String,
     /// The tile it holds (`None`: left out).
     pub udim: Option<u32>,
-    /// Its coverage match with that tile (or with its best tile when left out); `None` for tile 1001's folder, known by
-    /// name, and for a folder whose coverage could not be read.
+    /// Its coverage match with that tile (or with its best tile when left out); `None` for a folder known by its name
+    /// and for one whose coverage could not be read.
     pub score: Option<f32>,
 }
 
-/// Which UV tile of `masks` (the mesh's coverage of each tile, see [`tile_masks`]) each cache folder holds: tile 1001's
-/// folder by its name, the others by how well their stored result's coverage (`coverage`, at [`MATCH_SIDE`] square)
+/// Which UV tile of `masks` (the mesh's coverage of each tile, see [`tile_masks`]) each cache folder holds: by its name
+/// ([`tile_folder`]), one of another name by how well their stored result's coverage (`coverage`, at [`MATCH_SIDE`] square)
 /// matches each tile's, best pairs first; a folder matching no free tile by [`MIN_MATCH`] is left out.
 pub fn match_folders(folders: &[String], masks: &BTreeMap<u32, Vec<bool>>, coverage: impl Fn(&str) -> Option<Vec<bool>>) -> Vec<FolderMatch> {
     let mut out: Vec<FolderMatch> = folders.iter().map(|f| FolderMatch { folder: f.clone(), udim: None, score: None }).collect();
     let mut free: BTreeSet<u32> = masks.keys().copied().collect();
-    if let Some(first) = out.iter_mut().find(|f| f.folder == FIRST_TILE_FOLDER)
-        && free.remove(&1001)
-    {
-        first.udim = Some(1001);
+    for udim in masks.keys() {
+        let name = tile_folder(*udim);
+        if let Some(named) = out.iter_mut().find(|f| f.folder == name) {
+            free.remove(udim);
+            named.udim = Some(*udim);
+        }
     }
     let mut pairs = Vec::new();
     for (i, f) in out.iter_mut().enumerate().filter(|(_, f)| f.udim.is_none()) {
@@ -346,11 +360,14 @@ mod tests {
         // a third tile the mesh does not reach: a folder covering everything matches 1002, not it
         let mut three = masks.clone();
         three.insert(1003, vec![false; (MATCH_SIDE * MATCH_SIDE) as usize]);
-        let folders = ["14313749770897085689".to_string(), FIRST_TILE_FOLDER.to_string(), "7".to_string()];
+        assert_eq!([1001, 1002].map(tile_folder), [FIRST_TILE_FOLDER, "14313749770897085689"]);
+        let named = match_folders(&[tile_folder(1002), "7".to_string()], &masks, |_| None);
+        assert_eq!(named.iter().map(|m| (m.udim, m.score)).collect::<Vec<_>>(), [(Some(1002), None), (None, None)], "by its name alone");
+        let folders = ["5".to_string(), FIRST_TILE_FOLDER.to_string(), "7".to_string()];
         let full = vec![true; (MATCH_SIDE * MATCH_SIDE) as usize];
         let matched = match_folders(&folders, &three, |f| (f != "7").then(|| full.clone()));
         let got: Vec<_> = matched.iter().map(|m| (m.folder.as_str(), m.udim, m.score)).collect();
-        assert_eq!(got, [("14313749770897085689", Some(1002), Some(1.0)), (FIRST_TILE_FOLDER, Some(1001), None), ("7", None, None)]);
+        assert_eq!(got, [("5", Some(1002), Some(1.0)), (FIRST_TILE_FOLDER, Some(1001), None), ("7", None, None)]);
         // a folder covering what no free tile covers is left out with its best match
         let half: Vec<bool> = (0..MATCH_SIDE * MATCH_SIDE).map(|i| i % 4 == 0).collect();
         let left = match_folders(&folders[..1], &masks, |_| Some(half.clone()));

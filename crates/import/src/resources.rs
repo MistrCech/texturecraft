@@ -9,9 +9,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
 use texturecraft_compose::{ImageRes, ImageStore};
+use texturecraft_core::udim_at;
 use texturecraft_import_reader::decode::image::ImageResource;
 use texturecraft_import_reader::decode::pixels::{RowOrder, SourceFormat};
 use texturecraft_import_reader::decode::texture_cache::{CacheHeader, CacheTexture};
+use texturecraft_import_reader::decode::tile_images::{self, TileImageRef, is_tile_list};
 use texturecraft_import_reader::model::MeshMapRef;
 use texturecraft_import_reader::project::{CacheEntryRef, ProjectFile, paths};
 
@@ -120,6 +122,17 @@ pub fn resource_dataset(project: &ProjectFile, id: &str) -> Result<String, PartE
         .find(|d| d.path.starts_with(&prefix))
         .map(|d| d.path.to_string())
         .ok_or_else(|| PartError::Missing(format!("resource {id}")))
+}
+
+/// The images of resource `/resources/<id>` by UV tile (UDIM number; tiles outside the UDIM range left out) when it holds
+/// one per tile; `None` for a plain image.
+pub fn tile_images(project: &ProjectFile, id: &str) -> Result<Option<Vec<(u32, String)>>, PartError> {
+    let data = project.read(&resource_dataset(project, id)?)?;
+    if !is_tile_list(&data) {
+        return Ok(None);
+    }
+    let by_tile = |t: TileImageRef| Some((udim_at(t.indices.map(|i| i as f32 + 0.5))?, t.resource));
+    Ok(Some(tile_images::parse(&data)?.into_iter().filter_map(by_tile).collect()))
 }
 
 /// Reads and decodes the image resource `/resources/<id>`.

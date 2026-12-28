@@ -1731,7 +1731,7 @@ dependencies = [
 [[package]]
 name = "craft-material-graph"
 version = "0.1.0"
-source = "git+https://github.com/MistrCech/craft-libs?rev=afe9fd85656666b7e1d10c9006b46586c3548e3c#afe9fd85656666b7e1d10c9006b46586c3548e3c"
+source = "git+https://github.com/MistrCech/craft-libs?rev=e8220d610439d9e311e0b217b122e784a51a3374#e8220d610439d9e311e0b217b122e784a51a3374"
 dependencies = [
  "libm",
  "rayon",
@@ -1740,7 +1740,7 @@ dependencies = [
 [[package]]
 name = "craft-material-graph-wgpu"
 version = "0.1.0"
-source = "git+https://github.com/MistrCech/craft-libs?rev=afe9fd85656666b7e1d10c9006b46586c3548e3c#afe9fd85656666b7e1d10c9006b46586c3548e3c"
+source = "git+https://github.com/MistrCech/craft-libs?rev=e8220d610439d9e311e0b217b122e784a51a3374#e8220d610439d9e311e0b217b122e784a51a3374"
 dependencies = [
  "bytemuck",
  "craft-material-graph",
@@ -2017,7 +2017,7 @@ dependencies = [
 [[package]]
 name = "craft-spp-reader"
 version = "0.1.0"
-source = "git+https://github.com/MistrCech/craft-libs?rev=afe9fd85656666b7e1d10c9006b46586c3548e3c#afe9fd85656666b7e1d10c9006b46586c3548e3c"
+source = "git+https://github.com/MistrCech/craft-libs?rev=e8220d610439d9e311e0b217b122e784a51a3374#e8220d610439d9e311e0b217b122e784a51a3374"
 dependencies = [
  "adler2",
  "crc32fast",

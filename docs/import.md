@@ -159,8 +159,9 @@ eighth, are reported). TextureCraft's user channels are grey (one value, 0 where
 channel of the file becomes grey by the rule every grey channel of the import follows: a uniform value takes the mean of
 its three stored components, an image (a fill or a replayed brush image) its luminance. The declared format keeps its depth in the grey
 format (an RGB16 channel becomes L16). A set with a user channel composites on the CPU, since user channels have no
-viewport slot. A set the original paints per UV tile imports as one texture over UV 0..1 with a
-note in the report: where the file keeps each tile's pixels has not been seen yet.
+viewport slot. A set the original paints per UV tile imports as an
+atlas of its tiles: each tile's stored result is found by its cache folder's name (a hash of the tile's indices), and a
+baked map of such a set, which the file stores as a list of one image per tile, is laid out the same way.
 
 The import runs as an `engine::import_cmds::ImportTask` reporting to an `ImportProgress`: a fraction, the step (reading
 the file; per texture set converting, replaying strokes, and cooking graphs; saving; and preparing the view) and a

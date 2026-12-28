@@ -674,8 +674,8 @@ fn preview_tiles(image: &Rgba, channel: Channel, default: [f32; 3], side: u32) -
     tiles
 }
 
-/// Why a per-tile set's baked maps are missing: the original keeps one per tile, read as UV 0..1 only.
-const TILE_MAPS_LEFT_OUT: &str = "a per-tile set's baked maps are not imported yet (one per UV tile in the original)";
+/// What a stack whose set paints per UV tile misses when a baked map of the set could not be read.
+const TILE_MAPS_LEFT_OUT: &str = "a baked map of the per-tile set is missing";
 
 /// Builds one texture set into `project` and `out`.
 fn build_set(
@@ -771,25 +771,34 @@ fn build_set(
     let mut tile_maps_left_out = false;
     for b in baked::sources(ctx.file, &name, &record.baked).into_iter().filter(|_| !only) {
         ctx.hooks.check()?;
-        if tiles.is_some() {
-            report.add(item(&format!("baked map \"{}\"", b.name)), Fidelity::Approximated, TILE_MAPS_LEFT_OUT);
-            tile_maps_left_out = true;
-            continue;
-        }
         let Some(kind) = b.kind else {
             report.add(item(&format!("baked map \"{}\"", b.name)), Fidelity::Approximated, format!("usage {:?} has no counterpart; not imported", b.usage));
             continue;
         };
-        match baked::read(ctx.file, &b, kind, set_size, ctx.syscoord) {
-            Ok((values, missing)) => {
-                let fidelity = if missing > 0 { Fidelity::Approximated } else { Fidelity::Exact };
-                let note = if missing > 0 { format!("stored data {missing} bytes short (zeros)") } else { String::new() };
-                report.add(item(&format!("baked map \"{}\"", b.name)), fidelity, note);
+        let read = match layout {
+            Layout::Atlas(l) => baked::read_tiles(ctx.file, &b, kind, l, ctx.syscoord),
+            Layout::Single(..) => baked::read(ctx.file, &b, kind, set_size, ctx.syscoord).map(|(values, missing)| (values, missing, Vec::new())),
+        };
+        match read {
+            Ok((values, missing, without)) => {
+                let mut notes = Vec::new();
+                if missing > 0 {
+                    notes.push(format!("stored data {missing} bytes short (zeros)"));
+                }
+                if !without.is_empty() {
+                    let tiles: Vec<String> = without.iter().map(u32::to_string).collect();
+                    notes.push(format!("no image for UV tile {} (white)", tiles.join(", ")));
+                }
+                let fidelity = if notes.is_empty() { Fidelity::Exact } else { Fidelity::Approximated };
+                report.add(item(&format!("baked map \"{}\"", b.name)), fidelity, notes.join("; "));
                 // held as 16-bit steps where it is exact, before the next map is read
                 maps.insert(kind, texturecraft_compose::Texels::new(values));
                 set.baked.insert(kind);
             }
-            Err(e) => report.add(item(&format!("baked map \"{}\"", b.name)), Fidelity::Approximated, format!("unreadable: {e}")),
+            Err(e) => {
+                tile_maps_left_out |= tiles.is_some();
+                report.add(item(&format!("baked map \"{}\"", b.name)), Fidelity::Approximated, format!("unreadable: {e}"));
+            }
         }
     }
     let baked = baked::maps(size.0, maps);
