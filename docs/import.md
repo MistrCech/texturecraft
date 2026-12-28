@@ -161,7 +161,9 @@ its three stored components, an image (a fill or a replayed brush image) its lum
 format (an RGB16 channel becomes L16). A set with a user channel composites on the CPU, since user channels have no
 viewport slot. A set the original paints per UV tile imports as an
 atlas of its tiles: each tile's stored result is found by its cache folder's name (a hash of the tile's indices), and a
-baked map of such a set, which the file stores as a list of one image per tile, is laid out the same way.
+baked map of such a set, which the file stores as a list of one image per tile, is laid out the same way. As the original
+computes each tile as a texture of its own, a graph laid on such a set is rendered at a tile's size and shows whole on
+every tile; one reading the baked maps or the stack is rendered for each tile alone.
 
 The import runs as an `engine::import_cmds::ImportTask` reporting to an `ImportProgress`: a fraction, the step (reading
 the file; per texture set converting, replaying strokes, and cooking graphs; saving; and preparing the view) and a

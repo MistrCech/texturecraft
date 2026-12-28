@@ -787,8 +787,8 @@ impl GpuLink {
         let cache = session.caches.get(ts).filter(|cache| !cache.covered_tiles.is_empty()).ok_or("The texture set has no covered tiles.")?;
         let empty = Default::default();
         let baked = session.doc.baked.get(&ts).unwrap_or(&empty);
-        let tiled = project.texture_set(ts).is_ok_and(|set| set.tile_grid().is_some());
-        let graphs = CompositeGraphs::new(&session.doc.graphs, baked, &session.images, cache.size, tiled).saved_snapshot();
+        let grid = project.texture_set(ts).ok().and_then(texturecraft_engine::core::TextureSet::tile_grid);
+        let graphs = CompositeGraphs::new(&session.doc.graphs, baked, &session.images, cache.size, grid).saved_snapshot();
         let mut program = CompositeProgram::try_compile_with_graphs(project, &session.doc.pixels, ts, None, None, Some(graphs))?;
         program.set_surface_inputs(&session.mesh, cache.gbuf(), Some(baked))?;
         program.set_tile_images(&session.images);

@@ -26,7 +26,8 @@ fn a_4k_texture_set_renders_its_graphs_at_4k() {
     assert_eq!(RenderEnv::size_for((4096, 4096), false), [4096, 4096]);
     assert_eq!(RenderEnv::size_for((8192, 4096), false), [4096, 2048]);
     assert_eq!(RenderEnv::size_for((8192, 8192), false), [4096, 4096]);
-    // each UV tile shows the whole render, whatever the atlas' shape
+    assert_eq!(RenderEnv::size_for((1024, 1024), true), [1024, 1024]);
+    // a brush's stamp is square, whatever the set's shape
     assert_eq!(RenderEnv::size_for((2048, 1024), true), [2048, 2048]);
 }
 

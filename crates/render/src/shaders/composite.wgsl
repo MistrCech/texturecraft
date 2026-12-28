@@ -454,12 +454,9 @@ fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface, raw: bool, cont
             // P8: the mesh's own UV on a UV tile atlas, so projections repeat per tile
             at = udim_value_uv(source, uv);
             alpha = content && imported;
-            if content && graph && source.procedural.w == 0u {
-                // A 1:1 graph cook already spans the working atlas.
+            if graph && source.procedural.w == 0u && source.procedural.z != 0u {
+                // The cook holds the whole atlas (cook_spans_atlas in Rust)
                 at = uv;
-                if any(source.projection != vec4(1.0, 0.0, 1.0, 1.0)) || any(source.uv.xy != vec2(0.0)) {
-                    at = udim_mesh_uv(uv);
-                }
             }
         } else {
             let decal = decal_fill_point(source, uv, surface);

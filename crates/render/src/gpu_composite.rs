@@ -94,11 +94,12 @@ pub struct CompositeGraphs<'a> {
 }
 
 impl<'a> CompositeGraphs<'a> {
-    /// The cooks of a set of `size` texels (`tiled`: an atlas of UV tiles).
-    pub fn new(store: &'a GraphStore, baked: &'a BakedMaps, images: &'a ImageStore, size: (u32, u32), tiled: bool) -> Self {
+    /// The cooks of a set of `size` texels (`grid`: the atlas of its UV tiles).
+    pub fn new(store: &'a GraphStore, baked: &'a BakedMaps, images: &'a ImageStore, size: (u32, u32), grid: Option<texturecraft_core::TileGrid>) -> Self {
+        let tile = grid.map_or(size, |grid| (size.0 / grid.cols.max(1), size.1 / grid.rows.max(1)));
         Self {
             store,
-            env: RenderEnv { baked, images, size: RenderEnv::size_for(size, tiled), signed: false },
+            env: RenderEnv { baked, images, size: RenderEnv::size_for(tile, grid.is_some()), signed: false },
             prepared_stack: true,
             disk_reads: true,
             saved_snapshot: false,
@@ -902,6 +903,7 @@ fn graph_operation(
     let mut op = Operation { ids: [0, IMAGE_SOURCE_OPCODE, binding, kind], ..Operation::zeroed() };
     op.procedural[1] = alpha_slot;
     op.ext[0] = u32::from(prefilter);
+    op.procedural[2] = u32::from(texturecraft_compose::eval::cook_spans_atlas(graph, projection, tiles));
     let unsupported = "An imported graph uses a projection that uses CPU compositing.";
     if dynamic {
         // A graph that reads the stack lies on the texture as the stack does

@@ -442,9 +442,9 @@ pub struct RenderEnv<'a> {
 }
 
 impl RenderEnv<'_> {
-    /// The render size for a texture set of `size`: the set's own (halved until it fits the limit), as the reference app
-    /// renders a graph in the shape of its set, so a noise as fine as a texel stays that fine both ways; square, of the
-    /// longer side, for a set of several UV tiles (`tiled`), whose tiles each show the whole render.
+    /// The render size for a texture set of `size` (a UV-tiled one: a tile's): the set's own (halved until it fits the
+    /// limit), as the reference app renders a graph in the shape of its set, so a noise as fine as a texel stays that fine
+    /// both ways; square, of the longer side, where the render is laid on UV tiles (`tiled`), each showing the whole of it.
     pub fn size_for(size: (u32, u32), tiled: bool) -> [usize; 2] {
         let (w, h) = (size.0.max(1) as usize, size.1.max(1) as usize);
         let longer = w.max(h);
