@@ -45,7 +45,7 @@ fn files(result: &Value) -> Vec<String> {
 
 #[test]
 fn writes_a_material_that_names_the_exported_textures() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     let dir = temp("ball");
 
     let result = export(&mut session, &dir, OPENPBR, true);
@@ -73,7 +73,7 @@ fn writes_a_material_that_names_the_exported_textures() {
 
 #[test]
 fn off_by_default() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     let dir = temp("off");
     assert!(!files(&export(&mut session, &dir, OPENPBR, false)).iter().any(|f| f.ends_with(".mtlx")));
 
@@ -85,7 +85,7 @@ fn off_by_default() {
 fn warns_when_a_template_with_openpbr_names_has_no_channels_to_write() {
     use texturecraft_engine::formats::{Dest, ExportPreset, FileFormat, MapSpec, SourceRef};
 
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     for set in &mut session.doc.project.texture_sets {
         set.channels.clear();
     }
@@ -119,7 +119,7 @@ fn names(result: &Value) -> Vec<String> {
 
 #[test]
 fn any_template_gets_the_openpbr_maps_beside_its_own_files() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     let plain = temp("plain");
     let own = names(&export(&mut session, &plain, DEFAULT, false));
     let dir = temp("default-template");
@@ -153,7 +153,7 @@ fn any_template_gets_the_openpbr_maps_beside_its_own_files() {
 
 #[test]
 fn the_openpbr_template_writes_no_second_set_of_maps() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     let without = temp("openpbr-without");
     let plain = names(&export(&mut session, &without, OPENPBR, false));
 
@@ -169,7 +169,7 @@ fn the_openpbr_template_writes_no_second_set_of_maps() {
 
 #[test]
 fn per_map_overrides_of_the_template_do_not_reach_the_openpbr_maps() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     let dir = temp("override");
 
     // Use overrides that would affect different maps if applied to the OpenPBR template
@@ -190,7 +190,7 @@ fn per_map_overrides_of_the_template_do_not_reach_the_openpbr_maps() {
 
 #[test]
 fn a_file_type_a_material_cannot_use_falls_back_to_png() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     for (format, bit_depth, ext) in [("psd", 16, "psd"), ("pgm", 8, "pgm"), ("jng", 8, "jng"), ("tiff", 16, "tif")] {
         let dir = temp(format);
 
@@ -219,7 +219,7 @@ fn a_file_type_a_material_cannot_use_falls_back_to_png() {
 
 #[test]
 fn materialx_png_fallback_preserves_the_selected_maps_size() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     let dir = temp("map-size-fallback");
     let options = json!({
         "dir": dir.display().to_string(), "preset": OPENPBR, "ts": 0, "size": 128, "materialX": true,
@@ -240,7 +240,7 @@ fn materialx_png_fallback_preserves_the_selected_maps_size() {
 
 #[test]
 fn the_openpbr_maps_follow_the_size_and_colour_space_of_the_export() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     let dir = temp("size");
 
     let result = execute(
@@ -270,7 +270,7 @@ fn the_openpbr_maps_follow_the_size_and_colour_space_of_the_export() {
 fn a_file_of_the_template_is_never_replaced_by_an_openpbr_map() {
     use texturecraft_engine::formats::{Dest, ExportPreset, FileFormat, MapSpec, SourceRef};
 
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     execute(&mut session, "textureSet.rename", &json!({"ts": 0, "name": "a"})).unwrap();
 
     // Set 1's file from the template has the name set 0's OpenPBR base colour would get
@@ -332,7 +332,7 @@ fn warned(result: &Value, text: &str) -> bool {
 
 #[test]
 fn an_openpbr_map_never_replaces_a_file_an_earlier_command_of_the_export_wrote() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
 
     // Set 0's own file is named like the base colour map set 1 gets from the OpenPBR template
     execute(&mut session, "textureSet.rename", &json!({"ts": 0, "name": "a_base_color"})).unwrap();
@@ -354,7 +354,7 @@ fn an_openpbr_map_never_replaces_a_file_an_earlier_command_of_the_export_wrote()
 
 #[test]
 fn a_file_of_the_template_never_replaces_an_openpbr_map_an_earlier_command_wrote() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
 
     // Set 0's OpenPBR base colour has the name set 1's own file gets from the template
     execute(&mut session, "textureSet.rename", &json!({"ts": 0, "name": "a"})).unwrap();
@@ -377,7 +377,7 @@ fn a_file_of_the_template_never_replaces_an_openpbr_map_an_earlier_command_wrote
 
 #[test]
 fn a_material_is_not_written_over_a_file_an_earlier_command_wrote() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     execute(&mut session, "textureSet.rename", &json!({"ts": 0, "name": "a"})).unwrap();
     let dir = temp("mtlx-name");
 
@@ -392,7 +392,7 @@ fn a_material_is_not_written_over_a_file_an_earlier_command_wrote() {
 
 #[test]
 fn reserved_names_must_be_a_list_of_names() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     let dir = temp("bad-reserved");
 
     for bad in [json!("a.png"), json!([1])] {
@@ -405,7 +405,7 @@ fn reserved_names_must_be_a_list_of_names() {
 
 #[test]
 fn float_colour_maps_are_tagged_linear() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     let dir = temp("exr");
 
     let result =
@@ -419,7 +419,7 @@ fn float_colour_maps_are_tagged_linear() {
 
 #[test]
 fn colour_maps_are_tagged_with_the_export_colour_space() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     for (space, tag, warns) in [("ACEScg", "acescg", false), ("ACES2065-1", "lin_ap0_scene", true), ("sRGB", "srgb_texture", false)] {
         let dir = temp(tag);
 
@@ -440,7 +440,7 @@ fn colour_maps_are_tagged_with_the_export_colour_space() {
 
 #[test]
 fn materialx_uses_rgb_fallbacks_beside_selected_pgm_colour_maps() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     for (space, tag) in [(None, "srgb_texture"), (Some("ACEScg"), "acescg"), (Some("ACES2065-1"), "lin_ap0_scene")] {
         let directory = temp(tag);
 
@@ -466,7 +466,7 @@ fn explicit_srgb_float_tiff_tags_match_gray_and_rgb_samples() {
     use texturecraft_engine::formats::{Dest, ExportPreset, FileFormat, MapSpec, SourceRef};
     use texturecraft_engine::{core::Channel, texel::linear_to_srgb};
 
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     execute(&mut session, "layer.add.fill", &json!({})).unwrap();
     execute(&mut session, "layer.fill.set", &json!({"channel": "baseColor", "color": [0.25, 0.5, 0.75]})).unwrap();
     let source = |component| SourceRef::Channel { channel: Channel::BaseColor, component };
@@ -510,7 +510,7 @@ fn explicit_srgb_float_tiff_tags_match_gray_and_rgb_samples() {
 
 #[test]
 fn sets_with_the_same_file_name_warn_instead_of_overwriting() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     assert!(session.set_count() >= 2);
     execute(&mut session, "textureSet.rename", &json!({"ts": 0, "name": "a b"})).unwrap();
     execute(&mut session, "textureSet.rename", &json!({"ts": 1, "name": "A_B"})).unwrap();
@@ -525,7 +525,7 @@ fn sets_with_the_same_file_name_warn_instead_of_overwriting() {
 
 #[test]
 fn a_material_never_points_at_a_texture_kept_for_another_set() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
 
     execute(&mut session, "textureSet.rename", &json!({"ts": 0, "name": "body"})).unwrap();
     execute(&mut session, "textureSet.rename", &json!({"ts": 1, "name": "trim"})).unwrap();
@@ -554,7 +554,7 @@ fn a_material_never_points_at_a_texture_kept_for_another_set() {
 
 #[test]
 fn udim_sets_use_the_udim_token() {
-    let mut session = Session::new_project("t", primitives::udim_plane(), "builtin:udim_plane", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::udim_plane().unwrap(), "builtin:udim_plane", None, 128).unwrap();
     let dir = temp("udim");
 
     let result = export(&mut session, &dir, OPENPBR, true);
@@ -569,7 +569,7 @@ fn udim_sets_use_the_udim_token() {
 
 #[test]
 fn the_udim_placeholder_replaces_the_tile_number_not_a_look_alike_in_the_name() {
-    let mut session = Session::new_project("t", primitives::udim_plane(), "builtin:udim_plane", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::udim_plane().unwrap(), "builtin:udim_plane", None, 128).unwrap();
     execute(&mut session, "textureSet.rename", &json!({"ts": 0, "name": "cloth.1001.body"})).unwrap();
     let dir = temp("lookalike");
 
@@ -590,7 +590,7 @@ fn the_udim_placeholder_replaces_the_tile_number_not_a_look_alike_in_the_name() 
 
 #[test]
 fn the_directx_warning_comes_once_and_only_with_a_normal_map() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     let dir = temp("dx");
 
     let result = execute(
@@ -623,7 +623,7 @@ fn green_at_centre(path: &str) -> u8 {
 
 #[test]
 fn the_materials_normal_map_is_opengl_whatever_the_export_asks_for() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
 
     // Use a tilted normal so the green values separate by convention
     let image = session.import_resource_bytes("n.png", normal_png([128, 64, 255])).unwrap();
@@ -647,7 +647,7 @@ fn the_materials_normal_map_is_opengl_whatever_the_export_asks_for() {
 
 #[test]
 fn the_bit_depth_of_the_export_applies_to_the_openpbr_maps_unless_the_file_type_fell_back() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     for (extra, expected) in [(json!({}), image::ColorType::Rgb16), (json!({"format": "psd"}), image::ColorType::Rgb8)] {
         let dir = temp("depth");
         let mut params = json!({"dir": dir.display().to_string(), "preset": DEFAULT, "ts": 0, "bitDepth": 16, "materialX": true});
@@ -662,7 +662,7 @@ fn the_bit_depth_of_the_export_applies_to_the_openpbr_maps_unless_the_file_type_
 
 #[test]
 fn a_set_whose_openpbr_maps_were_all_skipped_gets_no_material_and_a_warning() {
-    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     assert!(session.set_count() >= 2);
     execute(&mut session, "textureSet.rename", &json!({"ts": 0, "name": "a b"})).unwrap();
     execute(&mut session, "textureSet.rename", &json!({"ts": 1, "name": "A_B"})).unwrap();
@@ -678,7 +678,7 @@ fn a_set_whose_openpbr_maps_were_all_skipped_gets_no_material_and_a_warning() {
 
 #[test]
 fn openpbr_template_preserves_directx_export_and_references_an_opengl_normal() {
-    let mut session = Session::new_project("material", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("material", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     let image = session.import_resource_bytes("normal.png", normal_png([128, 64, 255])).unwrap();
     execute(&mut session, "textureSet.meshMap.set", &json!({"map": "normal", "image": image})).unwrap();
     let directory = temp("openpbr-directx");
@@ -698,7 +698,7 @@ fn openpbr_template_preserves_directx_export_and_references_an_opengl_normal() {
 fn an_openpbr_filename_does_not_turn_a_data_map_into_base_color() {
     use texturecraft_engine::formats::{Dest, ExportPreset, FileFormat, MapSpec, SourceRef};
 
-    let mut session = Session::new_project("material", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let mut session = Session::new_project("material", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
     let template = ExportPreset {
         name: "roughness with a custom filename".into(),
         maps: vec![MapSpec {
@@ -724,7 +724,7 @@ fn an_openpbr_filename_does_not_turn_a_data_map_into_base_color() {
 
 #[test]
 fn a_material_udim_pattern_never_captures_a_tile_written_by_another_command() {
-    let mut session = Session::new_project("material", primitives::udim_plane(), "builtin:udim_plane", None, 128).unwrap();
+    let mut session = Session::new_project("material", primitives::udim_plane().unwrap(), "builtin:udim_plane", None, 128).unwrap();
     let directory = temp("udim-collision");
     let plain = export(&mut session, &directory, OPENPBR, true);
     let material = files(&plain).into_iter().find(|path| path.ends_with(".mtlx")).unwrap();

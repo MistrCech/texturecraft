@@ -128,9 +128,11 @@ pub const MIN_MATCH: f32 = 0.5;
 /// UDIM number.
 pub fn tile_masks(mesh: &Mesh, slot: usize, grid: &TileGrid) -> BTreeMap<u32, Vec<bool>> {
     let mut atlas = mesh.clone();
-    atlas.map_material_uvs_with(slot, |_, uv| Vec2::from(grid.to_atlas(uv.to_array())));
+    if atlas.map_material_uvs_with(slot, |_, uv| Vec2::from(grid.to_atlas(uv.to_array()))).is_err() {
+        return BTreeMap::new();
+    }
     let n = MATCH_SIDE;
-    let Ok(gbuf) = UvGBuffer::try_new(&atlas, slot, n * grid.cols, n * grid.rows) else { return BTreeMap::new() };
+    let Ok(gbuf) = UvGBuffer::new(&atlas, slot, n * grid.cols, n * grid.rows) else { return BTreeMap::new() };
     let mut masks = BTreeMap::new();
     for by in 0..grid.rows {
         for bx in 0..grid.cols {
@@ -337,7 +339,7 @@ mod tests {
 
     #[test]
     fn per_tile_sets_lay_out_their_listed_tiles_with_their_own_sizes() {
-        let mesh = texturecraft_geom::primitives::udim_plane();
+        let mesh = texturecraft_geom::primitives::udim_plane().unwrap();
         let reached = mesh_tiles(&mesh, 0);
         assert_eq!(reached.iter().copied().collect::<Vec<_>>(), [1001, 1002]);
         assert_eq!(set_tiles(&set(false, &[([1, 0], None, true)]), &reached), None, "a classic set");
@@ -352,7 +354,7 @@ mod tests {
 
     #[test]
     fn cache_folders_go_to_the_tiles_their_coverage_matches() {
-        let mesh = texturecraft_geom::primitives::udim_plane();
+        let mesh = texturecraft_geom::primitives::udim_plane().unwrap();
         let grid = TileGrid::of(&[1001, 1002]).unwrap();
         let masks = tile_masks(&mesh, 0, &grid);
         assert_eq!(masks.keys().copied().collect::<Vec<_>>(), [1001, 1002]);

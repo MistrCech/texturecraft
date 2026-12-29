@@ -21,6 +21,9 @@ pub struct PickCtx<'a> {
     pub camera: &'a OrbitCamera,
     /// Viewport size in pixels.
     pub viewport: Vec2,
+    /// The near clip plane's distance from the eye in place of the one the camera's scene radius gives: a recorded
+    /// perspective camera's (picking sees what lies beyond it). `None`: the camera's own.
+    pub near: Option<f32>,
 }
 
 /// A point on the mesh under the cursor.
@@ -43,7 +46,15 @@ pub fn pick(ctx: &PickCtx, screen: Vec2) -> Option<SurfaceHit> {
 fn pen_ray(ctx: &PickCtx, screen: Vec2) -> Ray {
     let vp = ctx.viewport.max(Vec2::ONE);
     let ndc = Vec2::new(screen.x / vp.x * 2.0 - 1.0, 1.0 - screen.y / vp.y * 2.0);
-    ctx.camera.ray(ndc, vp.x / vp.y)
+    let mut ray = ctx.camera.ray(ndc, vp.x / vp.y);
+    if let Some(near) = ctx.near.filter(|near| near.is_finite() && *near > 0.0) {
+        let forward = ctx.camera.forward();
+        let (along, depth) = (ray.dir.dot(forward), (ray.origin - ctx.camera.eye()).dot(forward));
+        if along > 0.0 {
+            ray.origin += ray.dir * ((near - depth) / along);
+        }
+    }
+    ray
 }
 
 /// Pick the nearest triangle accepted by `filter` at a viewport pixel.
@@ -579,9 +590,22 @@ mod tests {
     /// After a hidden surface point, a distant screen sample resamples from where that point
     /// projects, not from the viewport origin (which would paint across the model)
     #[test]
+    fn a_set_near_plane_starts_the_rays_there() {
+        let mesh = primitives::plane(1.0, 1);
+        let (bvh, camera) = (Bvh::new(&mesh), OrbitCamera { distance: 0.5, scene_radius: 2.0, ..OrbitCamera::default() });
+        let from_eye = |near| {
+            let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(400.0), near };
+            pen_ray(&ctx, Vec2::splat(200.0)).origin.distance(camera.eye())
+        };
+        assert!((from_eye(None) - 0.02).abs() < 1e-5, "0.01 of the scene radius: {}", from_eye(None));
+        assert!((from_eye(Some(0.001)) - 0.001).abs() < 1e-5, "{}", from_eye(Some(0.001)));
+        assert!((from_eye(Some(f32::NAN)) - 0.02).abs() < 1e-5, "no plane is the scene radius's");
+    }
+
+    #[test]
     fn a_screen_sample_after_a_hidden_point_resamples_from_where_it_projects() {
         let (mesh, bvh, camera) = ctx_parts();
-        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0) };
+        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0), near: None };
         let mut stroke = Stroke::new(&BrushSettings { size: 0.01, ..BrushSettings::default() }, &mesh);
         assert!(!stroke.add_surface(&context, far_side_hit(&mesh, &bvh, &camera), 1.0).is_empty());
 
@@ -597,7 +621,7 @@ mod tests {
     #[test]
     fn the_lazy_mouse_follows_a_hidden_run() {
         let (mesh, bvh, camera) = ctx_parts();
-        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0) };
+        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0), near: None };
         let mut stroke = Stroke::new(&BrushSettings { size: 0.01, lazy: 100.0, ..BrushSettings::default() }, &mesh);
         assert!(!stroke.add(&context, Vec2::new(300.0, 200.0), 1.0).is_empty(), "the first visible sample paints");
 
@@ -616,7 +640,7 @@ mod tests {
     fn a_screen_sample_after_a_point_behind_the_camera_starts_a_new_run() {
         let (mesh, bvh, mut camera) = ctx_parts();
         camera.distance = 0.7;
-        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(400.0) };
+        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(400.0), near: None };
         let mut stroke = Stroke::new(&BrushSettings { lazy: 100.0, ..BrushSettings::default() }, &mesh);
         let behind = nearest_surface_filtered(&mesh, &bvh, Vec3::Z, 0.1, &|_| true).unwrap();
         assert!(to_screen(&context, behind.pos).is_none());
@@ -632,7 +656,7 @@ mod tests {
     #[test]
     fn hidden_stamps_between_distant_points_stay_on_the_surface() {
         let (mesh, bvh, camera) = ctx_parts();
-        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0) };
+        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0), near: None };
         let mut stroke = Stroke::new(&BrushSettings { size: 0.003, ..BrushSettings::default() }, &mesh);
         let on_sphere = |point: Vec3| nearest_surface_filtered(&mesh, &bvh, point.normalize(), 0.1, &|_| true).unwrap();
         let start = on_sphere(Vec3::new(0.3, 0.0, -1.0));
@@ -651,7 +675,7 @@ mod tests {
         let mesh = primitives::plane(2.0, 1);
         let bvh = Bvh::new(&mesh);
         let camera = OrbitCamera::default();
-        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(400.0) };
+        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(400.0), near: None };
         let settings = BrushSettings { size: 0.0005, spacing: 0.01, ..BrushSettings::default() };
         let mut stroke = Stroke::new(&settings, &mesh);
         let hit = |x| nearest_surface_filtered(&mesh, &bvh, Vec3::new(x, 0.0, 0.0), 0.01, &|_| true).unwrap();
@@ -673,7 +697,7 @@ mod tests {
     #[test]
     fn a_lift_resets_the_lazy_mouse() {
         let (mesh, bvh, camera) = ctx_parts();
-        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0) };
+        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0), near: None };
         let mut stroke = Stroke::new(&BrushSettings { lazy: 100.0, ..BrushSettings::default() }, &mesh);
         stroke.add_surface(&context, far_side_hit(&mesh, &bvh, &camera), 1.0);
         stroke.lift();
@@ -688,7 +712,7 @@ mod tests {
     #[test]
     fn a_levelled_stamp_looks_straight_up_on_the_view() {
         let (mesh, bvh, camera) = ctx_parts();
-        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0) };
+        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0), near: None };
         let right = camera.forward().cross(Vec3::Y).normalize();
         let up = right.cross(camera.forward());
         let settings = BrushSettings { size: 0.01, ..BrushSettings::default() };
@@ -705,7 +729,7 @@ mod tests {
     #[test]
     fn a_hidden_camera_aligned_stamp_faces_its_surface() {
         let (mesh, bvh, camera) = ctx_parts();
-        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0) };
+        let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0), near: None };
         let mut stroke = Stroke::new(&BrushSettings { alignment: Alignment::Camera, ..BrushSettings::default() }, &mesh);
         let hit = far_side_hit(&mesh, &bvh, &camera);
         let stamps = stroke.add_surface(&context, hit, 1.0);
@@ -747,7 +771,7 @@ mod tests {
     #[test]
     fn spacing_controls_stamp_count() {
         let (m, b, c) = ctx_parts();
-        let ctx = PickCtx { mesh: &m, bvh: &b, camera: &c, viewport: Vec2::new(400.0, 400.0) };
+        let ctx = PickCtx { mesh: &m, bvh: &b, camera: &c, viewport: Vec2::new(400.0, 400.0), near: None };
         let count = |spacing: f32| {
             let mut s = Stroke::new(&BrushSettings { spacing, ..BrushSettings::default() }, &m);
             let mut n = 0;
@@ -765,7 +789,7 @@ mod tests {
     #[test]
     fn misses_produce_nothing_and_stamps_lie_on_the_surface() {
         let (m, b, c) = ctx_parts();
-        let ctx = PickCtx { mesh: &m, bvh: &b, camera: &c, viewport: Vec2::new(400.0, 400.0) };
+        let ctx = PickCtx { mesh: &m, bvh: &b, camera: &c, viewport: Vec2::new(400.0, 400.0), near: None };
         let mut s = Stroke::new(&BrushSettings::default(), &m);
         assert!(s.add(&ctx, Vec2::new(2.0, 2.0), 1.0).is_empty());
         let st = s.add(&ctx, Vec2::new(200.0, 200.0), 1.0);
@@ -777,7 +801,7 @@ mod tests {
     #[test]
     fn symmetry_mirrors_stamps() {
         let (m, b, c) = ctx_parts();
-        let ctx = PickCtx { mesh: &m, bvh: &b, camera: &c, viewport: Vec2::new(400.0, 400.0) };
+        let ctx = PickCtx { mesh: &m, bvh: &b, camera: &c, viewport: Vec2::new(400.0, 400.0), near: None };
         let mut st = BrushSettings::default();
         st.symmetry.x = true;
         let mut s = Stroke::new(&st, &m);
@@ -794,7 +818,7 @@ mod tests {
     #[test]
     fn symmetry_mirrors_about_the_moved_plane() {
         let (mesh, bvh, camera) = ctx_parts();
-        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0) };
+        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0), near: None };
         let mut settings = BrushSettings::default();
         settings.symmetry.x = true;
         settings.symmetry.offset = [0.25, 0.0, 0.0];
@@ -811,7 +835,7 @@ mod tests {
     #[test]
     fn default_symmetry_copies_match_the_mesh_centered_formula_bit_for_bit() {
         let (mesh, bvh, camera) = ctx_parts();
-        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0) };
+        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0), near: None };
         let mut settings = BrushSettings::default();
         settings.symmetry = crate::brush::Symmetry { x: true, y: true, radial: 3, axis: 1, ..settings.symmetry };
         let mut stroke = Stroke::new(&settings, &mesh);
@@ -836,7 +860,7 @@ mod tests {
     #[test]
     fn a_zero_angle_span_paints_no_radial_copies() {
         let (mesh, bvh, camera) = ctx_parts();
-        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0) };
+        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::new(400.0, 400.0), near: None };
         let mut settings = BrushSettings::default();
         settings.symmetry.radial = 6;
         settings.symmetry.angle_span = 0.0;
@@ -849,7 +873,7 @@ mod tests {
     #[test]
     fn radial_symmetry_spreads_copies_around_the_axis() {
         let (m, b, c) = ctx_parts();
-        let ctx = PickCtx { mesh: &m, bvh: &b, camera: &c, viewport: Vec2::new(400.0, 400.0) };
+        let ctx = PickCtx { mesh: &m, bvh: &b, camera: &c, viewport: Vec2::new(400.0, 400.0), near: None };
         let mut st = BrushSettings::default();
         st.symmetry.radial = 4;
         let mut s = Stroke::new(&st, &m);
@@ -872,7 +896,7 @@ mod tests {
     #[test]
     fn pen_pressure_lowers_the_flow_only_when_asked() {
         let (m, b, c) = ctx_parts();
-        let ctx = PickCtx { mesh: &m, bvh: &b, camera: &c, viewport: Vec2::new(400.0, 400.0) };
+        let ctx = PickCtx { mesh: &m, bvh: &b, camera: &c, viewport: Vec2::new(400.0, 400.0), near: None };
         let flow = |min_flow: f32, pressure: f32| {
             let mut s = Stroke::new(&BrushSettings { min_flow, flow: 0.8, ..BrushSettings::default() }, &m);
             s.add(&ctx, Vec2::new(200.0, 200.0), pressure)[0].flow
@@ -886,7 +910,7 @@ mod tests {
     #[test]
     fn seeded_jitter_repeats_per_seed_and_leaves_the_default_alone() {
         let (m, b, c) = ctx_parts();
-        let ctx = PickCtx { mesh: &m, bvh: &b, camera: &c, viewport: Vec2::new(400.0, 400.0) };
+        let ctx = PickCtx { mesh: &m, bvh: &b, camera: &c, viewport: Vec2::new(400.0, 400.0), near: None };
         let settings = BrushSettings { jitter_size: 0.5, jitter_angle: 0.3, jitter_flow: 0.4, jitter_position: 0.5, spacing: 0.2, ..BrushSettings::default() };
         let run = |seed: Option<u32>| {
             let mut s = Stroke::new(&settings, &m);

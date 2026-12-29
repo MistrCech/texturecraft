@@ -260,13 +260,13 @@ fn a_3d_view_strokes_size_on_the_texture_is_taken_at_the_density_where_it_starts
     // the wall on the texture's middle half, and a part out of the view ten times its size on a corner of a fifth: the
     // set's average density is nine times coarser than the wall's
     let mut mesh = wall();
-    mesh.map_material_uvs(0, |uv| uv * 0.5 + Vec2::splat(0.25));
+    mesh.map_material_uvs(0, |uv| uv * 0.5 + Vec2::splat(0.25)).unwrap();
     let mut far = wall();
     for p in &mut far.positions {
         *p = *p * 10.0 + Vec3::new(100.0, 0.0, 0.0);
     }
-    far.map_material_uvs(0, |uv| uv * 0.2);
-    mesh.append(&far);
+    far.map_material_uvs(0, |uv| uv * 0.2).unwrap();
+    mesh.append(&far).unwrap();
     mesh.submeshes.iter_mut().for_each(|s| s.material = 0);
     mesh.materials.truncate(1);
     let mut job = mask_job(vec![stroke(camera(Vec3::Y), &[[-0.1, 0.0], [0.1, 0.0]])]);
@@ -283,13 +283,13 @@ fn a_3d_view_strokes_size_on_the_texture_is_taken_at_the_density_where_it_starts
 fn a_2d_view_strokes_size_in_the_meshs_units_is_taken_at_the_density_under_each_dab() {
     // the wall on the texture's left half (32 texels a unit), one twice its size on the right half (16 texels a unit)
     let mut mesh = wall();
-    mesh.map_material_uvs(0, |uv| uv * 0.5);
+    mesh.map_material_uvs(0, |uv| uv * 0.5).unwrap();
     let mut large = wall();
     for p in &mut large.positions {
         *p = *p * 2.0 + Vec3::new(100.0, 0.0, 0.0);
     }
-    large.map_material_uvs(0, |uv| uv * 0.5 + Vec2::new(0.5, 0.0));
-    mesh.append(&large);
+    large.map_material_uvs(0, |uv| uv * 0.5 + Vec2::new(0.5, 0.0)).unwrap();
+    mesh.append(&large).unwrap();
     mesh.submeshes.iter_mut().for_each(|s| s.material = 0);
     mesh.materials.truncate(1);
     // one line across both: 0.2 units are 6.4 texels on the first and 3.2 on the second (4 at the set's average)
@@ -312,7 +312,7 @@ fn a_2d_view_dab_on_shared_uvs_is_sized_by_the_meshs_first_surface_there() {
         for p in &mut copy.positions {
             *p *= size;
         }
-        mesh.append(&copy);
+        mesh.append(&copy).unwrap();
     }
     mesh.submeshes.iter_mut().for_each(|s| s.material = 0);
     mesh.materials.truncate(1);
@@ -326,13 +326,13 @@ fn a_2d_view_dab_on_shared_uvs_is_sized_by_the_meshs_first_surface_there() {
 
 /// Two walls side by side on UV tiles 1001 and 1002, their UVs in `set`'s atlas as the session's tiled mesh has them.
 fn udim_wall(set: &TextureSet) -> Mesh {
-    let mut m = primitives::udim_plane();
+    let mut m = primitives::udim_plane().unwrap();
     for p in &mut m.positions {
         *p = Vec3::new(p.x, -p.z, 0.0);
     }
     m.normals.fill(Vec3::Z);
     let grid = set.tile_grid().expect("a UV-tiled set");
-    m.map_material_uvs_with(0, |c, uv| Vec2::from(set.to_atlas(&grid, c.to_array(), uv.to_array())));
+    m.map_material_uvs_with(0, |c, uv| Vec2::from(set.to_atlas(&grid, c.to_array(), uv.to_array()))).unwrap();
     m
 }
 
@@ -434,7 +434,7 @@ fn a_2d_view_dab_paints_past_the_islands_border() {
 fn a_2d_view_dab_off_the_islands_is_laid_where_it_reaches_one() {
     // the wall on the texture's upper half (rows 0..64); a line 3.8 texels below it, 6.4 texels wide
     let mut mesh = wall();
-    mesh.map_material_uvs(0, |uv| Vec2::new(uv.x, uv.y * 0.5));
+    mesh.map_material_uvs(0, |uv| Vec2::new(uv.x, uv.y * 0.5)).unwrap();
     let below = 67.8 / RES as f32;
     let mut job = mask_job(vec![stroke(StrokeSpace::Uv, &[[0.3, below], [0.7, below]])]);
     job.steps[0].brush.radius = 0.05;
@@ -1518,7 +1518,7 @@ fn picks_at_centre(set: &SetMesh) -> (SurfaceHit, SurfaceHit) {
     let StrokeSpace::Mesh { view, projection } = camera(Vec3::Y) else { panic!("a camera is a 3D view") };
     let view = ViewCamera::new(&view, &projection, set.center, set.radius).unwrap();
     let at = view.screen([0.0, 0.0]);
-    let unsealed = PickCtx { mesh: &set.mesh, bvh: &set.bvh, camera: &view.orbit, viewport: view.viewport };
+    let unsealed = PickCtx { mesh: &set.mesh, bvh: &set.bvh, camera: &view.orbit, viewport: view.viewport, near: view.near };
     (pick(&set.pick_ctx(&view), at).unwrap(), pick(&unsealed, at).unwrap())
 }
 

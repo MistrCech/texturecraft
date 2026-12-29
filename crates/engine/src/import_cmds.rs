@@ -212,7 +212,7 @@ impl ImportProgress {
         let (lo, hi) = preview.mesh.bounds();
         camera.frame(lo, hi);
         if let Some(saved) = &preview.camera {
-            crate::camera_cmds::apply(&mut camera, saved);
+            camera = crate::camera_cmds::applied(camera, saved).unwrap_or(camera);
         }
         let overview = crate::MaterialOverview::from_stored(&preview.composite);
         let spec_gloss = preview.composite.channels.contains_key(&texturecraft_core::Channel::Glossiness)

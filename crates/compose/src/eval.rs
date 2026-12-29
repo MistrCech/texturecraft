@@ -448,7 +448,7 @@ pub fn uv_surfaces(mesh: &Mesh, material: usize, (width, height): (u32, u32), ru
         SharedUvs::Native => SharedTexel::Last,
         SharedUvs::NearestToOrigin => SharedTexel::NearestToOrigin,
     };
-    UvGBuffer::try_new_shared(mesh, material, width, height, shared)
+    texturecraft_geom::build_shared_uv_gbuffer(mesh, material, width, height, shared)
 }
 
 /// Tiles that hold at least one covered texel.
@@ -1017,7 +1017,7 @@ fn gather(
                 weight += k;
             }
         }
-        (weight > MIN_READ_WEIGHT).then(|| sum / weight)
+        (weight > MIN_READ_WEIGHT).then_some(sum / weight)
     };
 
     // Bilinear sample at absolute texel position (fx, fy) into `acc` (components, then weight)
@@ -3448,7 +3448,7 @@ fn resampled_by_cells(values: &[f32], cover: &[f32], (region_x, region_y, width,
                     }
                 }
             }
-            sums.into_iter().map(|(sum, weight)| (weight > MIN_READ_WEIGHT).then(|| sum / weight))
+            sums.into_iter().map(|(sum, weight)| (weight > MIN_READ_WEIGHT).then_some(sum / weight))
         })
         .collect();
     let average = |column: isize, row: isize| -> Option<f32> {
@@ -8054,7 +8054,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let mesh = primitives::plane(2.0, 2);
-        let gbuf = UvGBuffer::new(&mesh, 0, 64, 64);
+        let gbuf = UvGBuffer::new(&mesh, 0, 64, 64).unwrap();
         let mut project = Project::new("t", "builtin:plane");
         project.texture_sets.push(TextureSet::new("Plane", 0, 64));
         Fixture { project, mesh, gbuf, pixels: PixelStore::default(), baked: BakedMaps::default() }
@@ -8154,8 +8154,8 @@ mod tests {
 
         // Keep the occluder out of the UV raster so both samples read the rear surface
         front.uvs.fill(Vec2::ZERO);
-        rear.append(&front);
-        fixture.gbuf = UvGBuffer::new(&rear, 0, 64, 64);
+        rear.append(&front).unwrap();
+        fixture.gbuf = UvGBuffer::new(&rear, 0, 64, 64).unwrap();
         fixture.mesh = rear;
 
         let id = fill_layer(&mut fixture.project, [1.0, 0.0, 0.0], 0.5);
@@ -8237,7 +8237,7 @@ mod tests {
         set.set_size(block_width, block_height);
         set.uv_tiles = vec![1001, 1011];
         let (width, height) = set.size();
-        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, width, height);
+        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, width, height).unwrap();
         fixture.baked.resolution = width;
         let heights: Vec<f32> =
             (0..width * height).map(|i| (i % width) as f32 / block_width as f32 + (i / width % block_height) as f32 / block_height as f32).collect();
@@ -8260,7 +8260,7 @@ mod tests {
         let set = &mut fixture.project.texture_sets[0];
         set.uv_tiles = vec![1001, 1002];
         set.tile_resolutions.insert(1002, 32);
-        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 64);
+        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 64).unwrap();
         fixture.baked.resolution = 128;
         let heights: Vec<_> = (0..128 * 64).map(|index| ((index % 64) + index / 128) as f32 / 64.0).collect();
         fixture.baked.maps.insert(BakedMap::Height, Arc::new(heights.into()));
@@ -8283,7 +8283,7 @@ mod tests {
         set.uv_tiles = vec![1001, 1002];
         set.resolution = 64;
         set.tile_resolutions.insert(1002, 32);
-        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 64);
+        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 64).unwrap();
         let block_scales = set.block_scales();
         let images = ImageStore::default();
         let inputs = Inputs {
@@ -8681,7 +8681,7 @@ mod tests {
         // a set two blocks wide
         let (w, h) = ((BLOCK + 1) * TILE, TILE);
         let mut f = fixture();
-        f.gbuf = UvGBuffer::new(&f.mesh, 0, w, h);
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, w, h).unwrap();
         fill_layer(&mut f.project, [0.25, 0.5, 0.75], 0.5);
         filter_layer(&mut f, BlendMode::Passthrough, EffectKind::Graph { graph: filter, projection: Projection::default() });
         let images = Default::default();
@@ -8752,7 +8752,7 @@ mod tests {
         // the plane's UVs squeezed into the left half: the right half of the texture is outside every island
         let mut f = fixture();
         f.mesh.uvs.iter_mut().for_each(|uv| uv.x *= 0.5);
-        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64);
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64).unwrap();
         let id = fill_layer(&mut f.project, [0.6; 3], 0.6);
         let mut filter = GraphRef::new(blur, "blur");
         filter.inputs.insert(0, GraphInput::Stack { channel: None });
@@ -8773,7 +8773,7 @@ mod tests {
         f.project.rules = CompositeRules::measured(HeightNormal::Native);
         // the plane's UVs squeezed into the left half: the right half of the texture is outside every island
         f.mesh.uvs.iter_mut().for_each(|uv| uv.x *= 0.5);
-        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64);
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64).unwrap();
         let id = fill_layer(&mut f.project, [1.0; 3], 1.0);
         let me = f.project.alloc_id();
         let mut filter = GraphRef::new(blur, "blur");
@@ -8808,7 +8808,7 @@ mod tests {
         f.project.rules = CompositeRules::measured(HeightNormal::Native);
         // the plane's UVs squeezed into the left half: the right half of the texture is outside every island
         f.mesh.uvs.iter_mut().for_each(|uv| uv.x *= 0.5);
-        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64);
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64).unwrap();
         let id = fill_layer(&mut f.project, [1.0; 3], 1.0);
         let mut island = GraphRef::new(pass, "pass");
         island.inputs.insert(0, GraphInput::UvMask);
@@ -8889,7 +8889,7 @@ mod tests {
         set.uv_tiles = vec![1001, 1002];
         set.tile_resolutions.insert(1002, 32);
         let (width, height) = set.size();
-        f.gbuf = UvGBuffer::new(&f.mesh, 0, width, height);
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, width, height).unwrap();
         let id = fill_layer(&mut f.project, [0.0; 3], 0.0);
         let effect = content_fx(&mut f, id, EffectKind::Graph { graph: filter, projection: Projection::default() });
         let images = ImageStore::default();
@@ -8935,7 +8935,7 @@ mod tests {
             set.uv_tiles = vec![1001, 1002];
             set.tile_resolutions.insert(1002, 32);
             let (width, height) = set.size();
-            f.gbuf = UvGBuffer::new(&f.mesh, 0, width, height);
+            f.gbuf = UvGBuffer::new(&f.mesh, 0, width, height).unwrap();
             let id = graph_fill(&mut f, Channel::Roughness, source.clone(), Projection::default());
             let images = ImageStore::default();
             let mut inp = inputs(&f, &images, None);
@@ -8974,7 +8974,7 @@ mod tests {
             materials: vec!["m".into()],
             ..Mesh::default()
         };
-        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64);
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64).unwrap();
         let on = |x: u32, y: u32| f.gbuf.tri[(y * 64 + x) as usize] != NO_TRI;
         let (inside, outside) = if on(4, 4) { ((4, 4), (60, 60)) } else { ((60, 60), (4, 4)) };
         assert!(on(inside.0, inside.1) && !on(outside.0, outside.1), "half the texels covered");
@@ -9024,7 +9024,7 @@ mod tests {
             materials: vec!["m".into()],
             ..Mesh::default()
         };
-        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64);
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, 64, 64).unwrap();
         let (x, y) = if f.gbuf.tri[4 * 64 + 4] != NO_TRI { (4u32, 4u32) } else { (60, 60) };
         let pos = f.gbuf.surface(&f.mesh, (y * 64 + x) as usize).expect("covered").pos;
 
@@ -9177,7 +9177,7 @@ mod tests {
         for resolution in [128, 512] {
             for record_anchors in [false, true] {
                 let mut fixture = fixture();
-                fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, resolution, resolution);
+                fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, resolution, resolution).unwrap();
                 fixture.project.texture_sets[0] = TextureSet::new("Plane", 0, resolution);
                 for color in [0.4, 0.2] {
                     let layer = fill_layer(&mut fixture.project, [color; 3], 0.5);
@@ -9538,7 +9538,7 @@ mod tests {
     #[test]
     fn mask_at_reads_the_same_values_as_the_mask_image() {
         let mut fixture = fixture();
-        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 128);
+        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 128).unwrap();
         fixture.project.texture_sets[0].resolution = 128;
         fixture.gbuf.tri[30 * 128 + 90] = NO_TRI;
         let layer = fill_layer(&mut fixture.project, [1.0; 3], 1.0);
@@ -9576,7 +9576,7 @@ mod tests {
     #[test]
     fn mask_image_resamples_a_non_square_atlas() {
         let mut fixture = fixture();
-        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 64);
+        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 64).unwrap();
         fixture.project.texture_sets[0].resolution = 128;
         let layer = fill_layer(&mut fixture.project, [1.0; 3], 1.0);
         let effect = fixture.project.alloc_id();
@@ -9641,7 +9641,7 @@ mod tests {
     #[test]
     fn mask_at_preserves_anchors_and_neighbourhood_filters_across_tiles() {
         let mut fixture = fixture();
-        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 128);
+        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 128).unwrap();
         fixture.project.texture_sets[0].resolution = 128;
         let lower = fill_layer(&mut fixture.project, [0.0; 3], 1.0);
         let LayerKind::Fill(fill) = &mut fixture.project.layer_mut(lower).unwrap().kind else { panic!("expected a fill layer") };
@@ -9680,7 +9680,7 @@ mod tests {
     #[test]
     fn a_mask_runs_every_neighbourhood_filter_in_order() {
         let mut fixture = fixture();
-        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 128);
+        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 128).unwrap();
         fixture.project.texture_sets[0].resolution = 128;
         let layer = fill_layer(&mut fixture.project, [1.0; 3], 1.0);
         let checker = Source::Procedural { pattern: Procedural::new(ProceduralKind::Checker), low: [0.0; 3], high: [1.0; 3], ramp: Vec::new() };
@@ -9791,7 +9791,7 @@ mod tests {
     /// A 256² set whose curvature map has a one-texel ridge in column `ridge_x` (flat elsewhere), and a white fill layer to mask.
     fn ridge_fixture(ridge_x: usize) -> (Fixture, LayerId) {
         let mut fixture = fixture();
-        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 256, 256);
+        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 256, 256).unwrap();
         fixture.project.texture_sets[0].resolution = 256;
         let ridge: Vec<f32> = (0..256 * 256).map(|texel| if texel % 256 == ridge_x { 1.0 } else { 0.5 }).collect();
         fixture.baked = BakedMaps { resolution: 256, maps: [(BakedMap::Curvature, Arc::new(ridge.into()))].into() };
@@ -10537,7 +10537,7 @@ soft {soft:?}"
         let row_of = |out: &Composite| (0..WIDTH).map(|x| out.value(Channel::Roughness, x, 20)[0]).collect::<Vec<f32>>();
         let composite = |filter: Option<&Filter>, tiles: &[(u32, u32)]| {
             let mut f = fixture();
-            f.gbuf = UvGBuffer::new(&f.mesh, 0, WIDTH, HEIGHT);
+            f.gbuf = UvGBuffer::new(&f.mesh, 0, WIDTH, HEIGHT).unwrap();
             f.project.texture_sets[0].resolution = WIDTH;
             checker_roughness(&mut f, filter.cloned());
             let images = ImageStore::default();
@@ -10573,7 +10573,7 @@ soft {soft:?}"
         let column_of = |out: &Composite| (HEIGHT - TILE..HEIGHT).map(|y| out.value(Channel::Roughness, 20, y)[0]).collect::<Vec<f32>>();
         let composite = |filter: &Filter, tiles: &[(u32, u32)]| {
             let mut f = fixture();
-            f.gbuf = UvGBuffer::new(&f.mesh, 0, WIDTH, HEIGHT);
+            f.gbuf = UvGBuffer::new(&f.mesh, 0, WIDTH, HEIGHT).unwrap();
             f.project.texture_sets[0].set_size(WIDTH, HEIGHT);
             checker_roughness(&mut f, Some(filter.clone()));
             let images = ImageStore::default();
@@ -11140,7 +11140,7 @@ soft {soft:?}"
     fn masks_reading_nothing_below_built_side_by_side_are_those_built_one_by_one() {
         let mut f = fixture();
         // Fields for one tile at the middle of many: each mask's reach (and the reader's above it) sizes its region
-        f.gbuf = UvGBuffer::new(&f.mesh, 0, 8 * TILE, 8 * TILE);
+        f.gbuf = UvGBuffer::new(&f.mesh, 0, 8 * TILE, 8 * TILE).unwrap();
         let filtered_checker = |f: &mut Fixture, filter: EffectKind| {
             let mut mask = Mask::new(MaskBackground::Black);
             let pattern = Procedural::new(ProceduralKind::Checker);
@@ -11455,7 +11455,7 @@ soft {soft:?}"
     #[test]
     fn mask_anchor_between_filters_keeps_the_filtered_value() {
         let mut fixture = fixture();
-        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 128);
+        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, 128, 128).unwrap();
         fixture.project.texture_sets[0].resolution = 128;
         let lower = fill_layer(&mut fixture.project, [0.0; 3], 1.0);
         let anchor = fixture.project.alloc_id();
@@ -11974,7 +11974,7 @@ soft {soft:?}"
             builds.set(builds.get() + 1);
             AnchorHeights::new(vec![0.0; (size.0 * size.1) as usize], size, fixture.project.texture_sets[0].block_scales())
         };
-        let half = UvGBuffer::new(&fixture.mesh, 0, 32, 32);
+        let half = UvGBuffer::new(&fixture.mesh, 0, 32, 32).unwrap();
         let inputs_at = |gbuf| Inputs { gbuf, ..inputs(&fixture, &images, None) };
 
         cache.get_or_build(&inputs_at(&fixture.gbuf), (anchor, 0), &stack, || build((64, 64)));
@@ -12352,8 +12352,8 @@ soft {soft:?}"
     /// faces picked by `expect` against the image at the coordinates it gives (None: the texel
     /// is not part of the check). Returns how many texels were checked.
     fn cube_decal_texels(d: texturecraft_core::Decal, expect: impl Fn(Vec3, Vec3) -> Option<Option<(f32, f32)>>) -> usize {
-        let mesh = primitives::cube(2.0);
-        let gbuf = UvGBuffer::new(&mesh, 0, 64, 64);
+        let mesh = primitives::cube(2.0).unwrap();
+        let gbuf = UvGBuffer::new(&mesh, 0, 64, 64).unwrap();
         let mut project = Project::new("t", "builtin:cube");
         project.texture_sets.push(TextureSet::new("Cube", 0, 64));
         let id = project.alloc_id();
@@ -12697,15 +12697,15 @@ soft {soft:?}"
             position.x += 3.0;
         }
 
-        left.map_material_uvs_with(0, |centroid, uv| Vec2::from(set.to_atlas(&grid, centroid.to_array(), uv.to_array())));
-        right.map_material_uvs_with(0, |centroid, uv| Vec2::from(set.to_atlas(&grid, second(centroid).to_array(), second(uv).to_array())));
-        left.append(&right);
+        left.map_material_uvs_with(0, |centroid, uv| Vec2::from(set.to_atlas(&grid, centroid.to_array(), uv.to_array()))).unwrap();
+        right.map_material_uvs_with(0, |centroid, uv| Vec2::from(set.to_atlas(&grid, second(centroid).to_array(), second(uv).to_array()))).unwrap();
+        left.append(&right).unwrap();
         for submesh in &mut left.submeshes {
             submesh.material = 0;
         }
 
         fixture.mesh = left;
-        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, atlas_size.0, atlas_size.1);
+        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, atlas_size.0, atlas_size.1).unwrap();
 
         assert!(fixture.gbuf.covered((31 * atlas_size.0 + 95) as usize));
 

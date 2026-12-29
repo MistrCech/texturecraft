@@ -68,7 +68,7 @@ mod tests {
         let mesh =
             Mesh::from_parts(vec![Vec3::ZERO, Vec3::X, Vec3::Y], None, vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)], vec![0, 1, 2], "m")
                 .unwrap();
-        let gbuf = UvGBuffer::new(&mesh, 0, 8, 8);
+        let gbuf = UvGBuffer::new(&mesh, 0, 8, 8).unwrap();
         let mut mask = IslandMask::from_gbuf(&gbuf);
         assert_eq!((mask.width, mask.height), (8, 8));
         assert!(mask.contains(0, 0) && !mask.contains(7, 7));

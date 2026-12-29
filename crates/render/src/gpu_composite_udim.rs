@@ -271,8 +271,8 @@ mod tests {
                 position.x += 1.5 * index as f32;
             }
             let corner = Vec2::from(corner);
-            part.map_material_uvs_with(0, |centroid, uv| Vec2::from(set.to_atlas(&grid, (centroid + corner).to_array(), (uv + corner).to_array())));
-            mesh.append(&part);
+            part.map_material_uvs_with(0, |centroid, uv| Vec2::from(set.to_atlas(&grid, (centroid + corner).to_array(), (uv + corner).to_array()))).unwrap();
+            mesh.append(&part).unwrap();
         }
         for submesh in &mut mesh.submeshes {
             submesh.material = 0;
@@ -998,7 +998,7 @@ mod tests {
         values: BTreeMap<Channel, [f32; 3]>,
     ) -> (Vec<u8>, Vec<u8>) {
         let size = (SIDE, SIDE);
-        let gbuf = Arc::new(UvGBuffer::new(mesh, 0, SIDE, SIDE));
+        let gbuf = Arc::new(UvGBuffer::new(mesh, 0, SIDE, SIDE).unwrap());
         let (baked, images) = (BakedMaps::default(), ImageStore::default());
         let mut stroke_alpha = TileImage::new(SIDE, SIDE, 1);
         let mut dense_alpha = vec![0u16; (SIDE * SIDE) as usize];
@@ -1131,7 +1131,7 @@ mod tests {
         let channels = [Channel::BaseColor, Channel::Roughness];
         let blur = [(Filter::Blur { radius: 8.0, wrap: false }, 1.0, BlendMode::Normal)];
         let (project, mesh, original, owner, _) = painted_of((side / 2, [256, 128, 256, 64]), &channels, &blur);
-        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, side, side));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, side, side).unwrap());
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((side, side), 0)], 1);
 
         let draw = |gpu: &mut Headless, pixels: &PixelStore, tiles: &[(u32, u32)]| {
@@ -1236,7 +1236,7 @@ mod tests {
         set.tile_resolutions.clear();
         set.resolution = SIDE;
 
-        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, SIDE, SIDE));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, SIDE, SIDE).unwrap());
         let (baked, images) = (BakedMaps::default(), ImageStore::default());
         let compile = |pixels: &PixelStore| {
             let mut program = CompositeProgram::try_compile_region(&project, pixels, 0, None).unwrap();
@@ -1379,7 +1379,7 @@ mod tests {
                 set.resolution = 2 * BENCH_BLOCK;
             }
             let side = 2 * BENCH_BLOCK;
-            let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, side, side));
+            let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, side, side).unwrap());
             gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((side, side), 0)], 1);
             let mut program = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
             program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
@@ -1426,6 +1426,7 @@ mod tests {
         let Some(mut gpu) = headless() else { return };
         let channels = [Channel::BaseColor];
         let (mut project, mesh) = atlas(true, &channels);
+        project.rules.blend = texturecraft_core::BlendRules::Measured;
         let fill = Fill { sources: BTreeMap::from([(Channel::BaseColor, Source::Uniform([0.2, 0.4, 0.6]))]), ..Default::default() };
         let base = project.alloc_id();
         project.insert_layer(0, Layer::new(base, "Base", LayerKind::Fill(fill), &channels), None, false).unwrap();
@@ -1447,7 +1448,7 @@ mod tests {
 
         let set = &project.texture_sets[0];
         let (width, height) = set.size();
-        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, width, height));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, width, height).unwrap());
         let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
         let inputs = Inputs {
             project: &project,
@@ -1534,7 +1535,7 @@ mod tests {
 
             let set = &project.texture_sets[0];
             let (width, height) = set.size();
-            let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, width, height));
+            let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, width, height).unwrap());
             let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
             let inputs = Inputs {
                 project: &project,

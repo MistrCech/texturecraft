@@ -715,7 +715,7 @@ fn scale_row(app: &TextureCraftApp, ui: &mut Ui, scale: [f32; 3], salt: FillKey,
     let mut values = with_axis(scale, axis, value);
     if linked && let Some(&before) = scale.get(axis) {
         // From a scale of about zero no factor reaches the new value: all three take it instead
-        let factor = (before.abs() > MIN_LINKED_SCALE_BASE).then(|| value / before);
+        let factor = (before.abs() > MIN_LINKED_SCALE_BASE).then_some(value / before);
         values = scale.iter().map(|old| factor.map_or(value, |factor| old * factor)).collect();
     }
     Some((values, merge))

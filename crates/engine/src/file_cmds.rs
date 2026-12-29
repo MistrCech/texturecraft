@@ -1622,7 +1622,7 @@ mod tests {
         });
         std::fs::write(&file, serde_json::to_vec(&gltf).unwrap()).unwrap();
         let path = file.display().to_string();
-        let mut s = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
 
         crate::execute(&mut s, "file.new", &json!({"mesh": path, "resolution": 128})).unwrap();
         assert_eq!(s.doc.project.cameras.len(), 1, "the file's camera comes along by default");
@@ -1653,7 +1653,7 @@ f 1/1 2/2 3/3
         };
         std::fs::write(&file, obj(0.0)).unwrap();
         let path = file.display().to_string();
-        let mut s = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         crate::execute(&mut s, "file.new", &json!({"mesh": path, "resolution": 128})).unwrap();
         let low = |s: &Session| s.mesh.positions.iter().map(|p| p.z.abs()).fold(0.0_f32, f32::max);
         assert_eq!(low(&s), 0.0);
@@ -1687,7 +1687,7 @@ f 1/1 2/2 3/3
 
     #[test]
     fn rejected_obj_export_preserves_existing_files_and_publishes_nothing() {
-        let mut s = Session::new_project("t", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        let mut s = Session::new_project("t", primitives::cube(1.0).unwrap(), "builtin:cube", None, 128).unwrap();
         let dir = std::env::temp_dir().join(format!("tc_rejected_obj_export_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cube.obj");
@@ -1720,7 +1720,7 @@ f 1/1 2/2 3/3
 
     #[test]
     fn export_mesh_writes_obj_by_default_and_textured_glb() {
-        let mut s = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         let dir = std::env::temp_dir().join(format!("tc_export_mesh_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let base = dir.join("ball").display().to_string();
@@ -1760,7 +1760,7 @@ f 1/1 2/2 3/3
 
     #[test]
     fn mesh_export_can_recompute_normals_without_changing_the_project() {
-        let mut s = Session::new_project("t", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        let mut s = Session::new_project("t", primitives::cube(1.0).unwrap(), "builtin:cube", None, 128).unwrap();
         std::sync::Arc::make_mut(&mut s.source).normals.fill(texturecraft_geom::glam::Vec3::Y);
         std::sync::Arc::make_mut(&mut s.mesh).normals.fill(texturecraft_geom::glam::Vec3::Y);
         let mut expected = s.source_mesh();
@@ -1828,7 +1828,7 @@ f 1/1 2/2 3/3
     fn mesh_export_rejects_non_boolean_recompute_normals() {
         use texturecraft_geom::glam::Vec3;
 
-        let mut session = Session::new_project("t", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        let mut session = Session::new_project("t", primitives::cube(1.0).unwrap(), "builtin:cube", None, 128).unwrap();
         std::sync::Arc::make_mut(&mut session.mesh).normals.fill(Vec3::Y);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("cube.glb");
@@ -1848,7 +1848,7 @@ f 1/1 2/2 3/3
 
     #[test]
     fn rejected_glb_export_preserves_existing_files_and_publishes_nothing() {
-        let mut s = Session::new_project("t", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        let mut s = Session::new_project("t", primitives::cube(1.0).unwrap(), "builtin:cube", None, 128).unwrap();
         let dir = std::env::temp_dir().join(format!("tc_rejected_glb_export_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1869,7 +1869,7 @@ f 1/1 2/2 3/3
 
     #[test]
     fn export_mesh_publishes_nothing_when_final_target_is_a_directory() {
-        let mut s = Session::new_project("t", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        let mut s = Session::new_project("t", primitives::cube(1.0).unwrap(), "builtin:cube", None, 128).unwrap();
         let dir = std::env::temp_dir().join(format!("tc_atomic_obj_export_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("blocked.obj")).unwrap();
@@ -1887,7 +1887,7 @@ f 1/1 2/2 3/3
     /// A mesh without materials exports its one implicit material, maps included.
     #[test]
     fn obj_export_declares_the_implicit_material() {
-        let mut mesh = primitives::cube(1.0);
+        let mut mesh = primitives::cube(1.0).unwrap();
         mesh.materials.clear();
         mesh.submeshes.clear();
         let mut s = Session::new_project("t", mesh, "builtin:cube", None, 128).unwrap();
@@ -1900,7 +1900,7 @@ f 1/1 2/2 3/3
 
     #[test]
     fn export_mesh_writes_usd_with_textures() {
-        let mut s = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         let dir = std::env::temp_dir().join(format!("tc_export_usd_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let usdz = crate::execute(&mut s, "file.exportMesh", &json!({ "path": dir.join("ball.usdz").display().to_string() })).unwrap();
@@ -1955,7 +1955,7 @@ f 1/1 2/2 3/3
         std::fs::write(&a, obj(1.0)).unwrap();
         std::fs::write(&b, obj(2.0)).unwrap();
         let width = |s: &Session| s.mesh.positions.iter().map(|p| p.x).fold(0.0_f32, f32::max);
-        let mut s = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         crate::execute(&mut s, "file.new", &json!({"mesh": a.display().to_string(), "resolution": 128})).unwrap();
         let a_abs = s.remembered_mesh_path().map(str::to_string).unwrap();
         // A failed change (unreadable file) keeps A.
@@ -2227,7 +2227,7 @@ mod index_tests {
 
     #[test]
     fn export_rejects_an_index_that_would_wrap_to_the_first_set() {
-        let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut session = Session::new_project("t", primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         let wrapped_index = u64::from(u32::MAX) + 1;
 
         assert!(crate::execute(&mut session, "export.plan", &json!({ "ts": wrapped_index })).is_err());

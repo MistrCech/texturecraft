@@ -721,11 +721,15 @@ fn build_set(
     };
     // the mesh as the set's texture lays it out: a per-tile set's UVs in its atlas
     let atlas_mesh = match layout {
-        Layout::Atlas(l) => l.tile_grid().map(|grid| {
-            let mut m = ctx.mesh.clone();
-            m.map_material_uvs_with(ctx.source.slot, |c, uv| texturecraft_geom::glam::Vec2::from(l.to_atlas(&grid, c.to_array(), uv.to_array())));
-            m
-        }),
+        Layout::Atlas(l) => l
+            .tile_grid()
+            .map(|grid| {
+                let mut m = ctx.mesh.clone();
+                m.map_material_uvs_with(ctx.source.slot, |c, uv| texturecraft_geom::glam::Vec2::from(l.to_atlas(&grid, c.to_array(), uv.to_array())))
+                    .map(|_| m)
+                    .map_err(|e| ImportError::Invalid(format!("texture set \"{name}\": cannot lay its UV tiles out in the atlas: {e}")))
+            })
+            .transpose()?,
         Layout::Single(..) => None,
     };
     let set_mesh = atlas_mesh.as_ref().unwrap_or(ctx.mesh);

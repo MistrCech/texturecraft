@@ -204,8 +204,11 @@ fn surface_at(pixel: vec2<u32>) -> Surface {
     let unit = select(normal / max(length(normal), 1e-6), vec3(0.0, 1.0, 0.0), dot(normal, normal) <= 1e-12);
     let ta = surface_tangent(hit.x * 3u);
     let tangent = ta.xyz * w + surface_tangent(hit.x * 3u + 1u).xyz * weight.x + surface_tangent(hit.x * 3u + 2u).xyz * weight.y;
-    let length_squared = dot(tangent, tangent);
-    let direction = select(any_orthonormal(unit), tangent * inverseSqrt(length_squared), length_squared > 0.0 && length_squared < 3.4e38);
+    // Its part perpendicular to the normal, as the mesh library's surfaces give it on the CPU
+    let across = cross(unit, cross(tangent, unit));
+    let length_squared = dot(across, across);
+    let usable = length_squared > 1e-12 * dot(tangent, tangent) && length_squared < 3.4e38;
+    let direction = select(any_orthonormal(unit), across * inverseSqrt(length_squared), usable);
     return Surface(position, unit, true, vec4(direction, select(1.0, -1.0, ta.w < 0.0)), hit.x);
 }
 

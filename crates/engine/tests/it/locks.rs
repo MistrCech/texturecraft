@@ -225,7 +225,8 @@ fn geometry_masks_by_uv_tile_through_layer_set() {
     assert_eq!(s.doc.project.layer(LayerId(fill)).unwrap().geometry_mask, Some(GeometryMask::UvTiles(vec![1002])));
     s.update();
     let hit = s.pick(Vec2::new(200.0, 200.0), s.viewport).unwrap();
-    let (x, y) = ((hit.uv.x * 256.0) as u32, (hit.uv.y * 256.0) as u32);
+    // the middle of the view is the sphere's seam: its u may be exactly 1
+    let (x, y) = (((hit.uv.x * 256.0) as u32).min(255), ((hit.uv.y * 256.0) as u32).min(255));
     assert!(s.caches[0].composite.value(Channel::BaseColor, x, y)[1] > 0.1, "tile 1002 is not in this set: the fill does not show");
     execute(&mut s, "layer.set", &json!({"layer": fill, "geometryMask": {"uvTiles": [1001]}})).unwrap();
     s.update();

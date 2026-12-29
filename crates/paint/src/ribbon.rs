@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn a_band_lays_the_shape_along_the_curve() {
         let m = sheet();
-        let g = UvGBuffer::new(&m, 0, 128, 128);
+        let g = UvGBuffer::new(&m, 0, 128, 128).unwrap();
         let at = |x: f32| Vec3::new(x, 0.0, 0.0);
         let curve = SpaceCurve::new(&[SpacePiece { points: [at(-0.5), at(-1.0 / 6.0), at(1.0 / 6.0), at(0.5)], normals: [Vec3::Z; 2], size: [1.0; 2] }], None);
         let wide = Ribbon { width: 0.25, copy: 0.25, tiling: RibbonTiling::Whole, depth: 0.2 };
@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn band_texels_carry_their_place_on_the_band() {
         let m = sheet();
-        let g = UvGBuffer::new(&m, 0, 128, 128);
+        let g = UvGBuffer::new(&m, 0, 128, 128).unwrap();
         let at = |x: f32| Vec3::new(x, 0.0, 0.0);
         let curve = SpaceCurve::new(&[SpacePiece { points: [at(-0.5), at(-1.0 / 6.0), at(1.0 / 6.0), at(0.5)], normals: [Vec3::Z; 2], size: [1.0; 2] }], None);
         let wide = Ribbon { width: 0.25, copy: 0.25, tiling: RibbonTiling::Whole, depth: 0.2 };

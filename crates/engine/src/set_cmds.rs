@@ -309,7 +309,7 @@ impl ResizeTask {
         progress.done.store(RESAMPLED_BASIS_POINTS, std::sync::atomic::Ordering::Relaxed);
         let resampled = Instant::now();
         let set = doc.project.texture_set(ts)?;
-        let new_mesh = (!crate::session::same_uv_layout(&old, set)).then(|| crate::session::tiled_mesh(&source, &doc.project));
+        let new_mesh = (!crate::session::same_uv_layout(&old, set)).then(|| crate::session::tiled_mesh(&source, &doc.project)).transpose()?;
         let display_mesh = new_mesh.as_ref().unwrap_or(&mesh);
         let mut cache = SetCache::new(display_mesh, set, doc.project.rules)?;
         let cache_built = Instant::now();
@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn channels_add_and_remove_together_in_one_undo_step_on_every_set() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         let has = |s: &Session, ts: usize, c: Channel| s.doc.project.texture_sets[ts].has_channel(c);
         assert!(has(&s, 1, Channel::Height) && !has(&s, 1, Channel::User3));
         let edit = json!({"add": ["emissive", "User3"], "remove": ["height"], "allSets": true});
@@ -735,7 +735,7 @@ mod tests {
 
     #[test]
     fn channels_applied_to_every_set_keep_the_channels_a_layer_switched_off() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         crate::execute(&mut s, "layer.add.fill", &json!({})).unwrap();
         let layer = s.selected_layer().unwrap();
 
@@ -772,7 +772,7 @@ mod tests {
 
     #[test]
     fn malformed_size_and_setting_values_are_refused_and_change_nothing() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         crate::execute(&mut s, "textureSet.resolution", &json!({"ts": 0, "resolution": 256, "height": 128})).unwrap();
         let before = s.doc.project.texture_sets[0].clone();
 
@@ -788,7 +788,7 @@ mod tests {
 
     #[test]
     fn a_sets_size_formats_and_settings_survive_save_and_reopen() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         crate::execute(&mut s, "textureSet.resolution", &json!({"ts": 1, "resolution": 256, "height": 128})).unwrap();
         crate::execute(&mut s, "textureSet.channel.format", &json!({"ts": 1, "channel": "roughness", "format": "L8"})).unwrap();
         crate::execute(&mut s, "textureSet.channels", &json!({"ts": 1, "add": ["user7", "coatTangent"]})).unwrap();
@@ -811,7 +811,7 @@ mod tests {
 
     #[test]
     fn rename_reset_restores_the_mesh_material_name() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         let original = crate::execute(&mut s, "textureSet.inspect", &json!({"ts": 1})).unwrap()["name"].clone();
         crate::execute(&mut s, "textureSet.rename", &json!({"ts": 1, "name": "Renamed"})).unwrap();
         let inspect = crate::execute(&mut s, "textureSet.inspect", &json!({"ts": 1})).unwrap();
@@ -823,7 +823,7 @@ mod tests {
 
     #[test]
     fn a_too_long_name_is_refused_for_its_length_not_as_missing() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         let long = "n".repeat(MAX_NAME_CHARS + 1);
         let error = crate::execute(&mut s, "textureSet.rename", &json!({"ts": 1, "name": long})).unwrap_err().to_string();
         assert!(error.contains("at most") && !error.contains("required"), "{error}");
@@ -833,7 +833,7 @@ mod tests {
     #[test]
     fn visibility_shows_hides_inverts_and_solos() {
         // The material ball has two texture sets.
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         let mut run = |p: Value| crate::execute(&mut s, "textureSet.visibility", &p).map(|r| r["visible"].clone());
         assert_eq!(run(json!({"mode": "hideAll"})).unwrap(), json!([false, false]));
         assert_eq!(run(json!({"mode": "solo", "ts": 1})).unwrap(), json!([false, true]));
@@ -869,7 +869,7 @@ mod tests {
 
     #[test]
     fn normal_mixing_replace_keeps_height_out_of_the_normal_and_undoes() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         let mixing = |s: &Session| crate::inspect::texture_set(s, 0)["normalMixing"].clone();
         assert_eq!(mixing(&s), json!("combine"));
 
@@ -884,7 +884,7 @@ mod tests {
 
     #[test]
     fn height_to_normal_method_is_set_by_command_and_undoes() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         let method = |s: &Session, ts: usize| crate::inspect::texture_set(s, ts)["heightToNormal"].clone();
         assert_eq!(method(&s, 0), json!("smooth"));
 
@@ -899,7 +899,7 @@ mod tests {
     #[test]
     fn uv_padding_rebuilds_the_viewport_padding_and_undoes() {
         // The ball's second set has texels just past its seams at this size
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 512).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 512).unwrap();
         let mode = |s: &Session| crate::inspect::texture_set(s, 1)["uvPadding"].clone();
         let crosses_seams = |s: &Session| !s.caches[1].dilation.maps().crossed.is_empty();
         assert_eq!((mode(&s), crosses_seams(&s)), (json!("2d"), false), "new sets pad from island edges");
@@ -916,7 +916,7 @@ mod tests {
 
     #[test]
     fn channel_format_changes_what_the_viewport_holds_and_undoes() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         let format = |s: &Session| {
             let channels = crate::inspect::texture_set(s, 0)["channels"].clone();
             channels.as_array().and_then(|list| list.iter().find(|entry| entry["channel"] == "roughness")).map(|entry| entry["format"].clone())
@@ -952,7 +952,7 @@ mod tests {
 
     #[test]
     fn channels_added_after_a_format_is_set_keep_16_bits() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         let format = |s: &Session, id: &str| {
             let channels = crate::inspect::texture_set(s, 0)["channels"].clone();
             channels.as_array().and_then(|list| list.iter().find(|entry| entry["channel"] == id)).map(|entry| entry["format"].clone())
@@ -968,7 +968,7 @@ mod tests {
 
     #[test]
     fn ao_mixing_resends_the_set_to_the_viewport_and_undoes() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         s.update();
         let _ = (s.take_uploads(0), s.take_uploads(1));
 
@@ -985,7 +985,7 @@ mod tests {
 
     #[test]
     fn channels_our_shader_ignores_are_added_marked_and_exported() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball().unwrap(), "builtin:material_ball", None, 128).unwrap();
         for channel in ["user3", "Displacement", "coat tangent"] {
             crate::execute(&mut s, "textureSet.channel.add", &json!({"ts": 0, "channel": channel})).unwrap();
         }

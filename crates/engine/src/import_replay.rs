@@ -158,8 +158,9 @@ fn replay_jobs(
     stop: &(dyn Fn() -> bool + Sync),
     done: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Vec<Result<ReplayedPixels, String>> {
-    let Some(set) = SetMesh::new(scene) else {
-        return jobs.iter().map(|_| Err("the texture set has no triangles to paint".to_string())).collect();
+    let set = match SetMesh::new(scene) {
+        Ok(set) => set,
+        Err(why) => return jobs.iter().map(|_| Err(why.clone())).collect(),
     };
     jobs.par_iter()
         .map(|job| {
@@ -267,7 +268,8 @@ struct SetMesh {
 }
 
 impl SetMesh {
-    fn new(scene: &ReplayScene) -> Option<SetMesh> {
+    fn new(scene: &ReplayScene) -> Result<SetMesh, String> {
+        const NO_TRIANGLES: &str = "the texture set has no triangles to paint";
         let source = scene.mesh;
         let mut mesh = Mesh { positions: source.positions.clone(), normals: source.normals.clone(), uvs: source.uvs.clone(), ..Mesh::default() };
         mesh.tangents = source.tangents.clone();
@@ -275,15 +277,15 @@ impl SetMesh {
         for s in source.submeshes.iter().filter(|s| s.material == scene.material) {
             let range = s.start as usize..(s.start as usize).saturating_add(s.count as usize);
             let Some(indices) = source.indices.get(range) else { continue };
-            let start = u32::try_from(mesh.indices.len()).ok()?;
+            let start = u32::try_from(mesh.indices.len()).map_err(|_| NO_TRIANGLES)?;
             mesh.indices.extend_from_slice(indices);
             mesh.submeshes.push(SubMesh { name: s.name.clone(), material: s.material, start, count: s.count });
         }
         if mesh.indices.is_empty() {
-            return None;
+            return Err(NO_TRIANGLES.to_string());
         }
         let (width, height) = (scene.size.0.max(1), scene.size.1.max(1));
-        let gbuf = UvGBuffer::new(&mesh, scene.material, width, height);
+        let gbuf = UvGBuffer::new(&mesh, scene.material, width, height).map_err(|e| format!("the texture set's UV layout cannot be rasterised: {e}"))?;
         let bvh = Bvh::new(&mesh);
         let (mut world, mut uv) = (0.0f64, 0.0f64);
         for t in mesh.triangles_of(scene.material) {
@@ -302,7 +304,7 @@ impl SetMesh {
             let bvh = Bvh::new(&m);
             (m, bvh)
         });
-        Some(SetMesh {
+        Ok(SetMesh {
             gbuf,
             bvh,
             pick,
@@ -322,7 +324,7 @@ impl SetMesh {
     /// What the pen picks on through `camera`: the set sealed along its seams.
     fn pick_ctx<'a>(&'a self, camera: &'a ViewCamera) -> PickCtx<'a> {
         let (mesh, bvh) = self.pick.as_ref().map_or((&self.mesh, &self.bvh), |(m, b)| (m, b));
-        PickCtx { mesh, bvh, camera: &camera.orbit, viewport: camera.viewport }
+        PickCtx { mesh, bvh, camera: &camera.orbit, viewport: camera.viewport, near: camera.near }
     }
 
     fn size(&self) -> (u32, u32) {
@@ -1452,6 +1454,8 @@ const ORTHO_BACK: f32 = 3.0;
 /// A recorded 3D-view camera as an orbit camera with the place of its points on the orbit camera's view.
 struct ViewCamera {
     orbit: OrbitCamera,
+    /// Where the recorded camera starts to see ([`PickCtx::near`]).
+    near: Option<f32>,
     viewport: Vec2,
     aspect: f32,
     /// The recorded camera's roll from the orbit camera's up (sine, cosine).
@@ -1513,13 +1517,13 @@ impl ViewCamera {
             ortho,
             free: false,
             orient: OrbitCamera::orientation_from_angles(yaw, pitch),
-            near: if ortho { None } else { recorded_near(&p) },
         };
+        let near = if ortho { None } else { recorded_near(&p) };
         let f0 = orbit.forward();
         let right0 = f0.cross(Vec3::Y).try_normalize().unwrap_or(Vec3::X);
         let up0 = right0.cross(f0);
         let roll = (-up.dot(right0), up.dot(up0));
-        Some(ViewCamera { orbit, viewport: Vec2::new(VIEWPORT_HEIGHT * aspect, VIEWPORT_HEIGHT), aspect, roll, shift })
+        Some(ViewCamera { orbit, near, viewport: Vec2::new(VIEWPORT_HEIGHT * aspect, VIEWPORT_HEIGHT), aspect, roll, shift })
     }
 
     /// Where the view's rays come from; `None` for one without perspective.
