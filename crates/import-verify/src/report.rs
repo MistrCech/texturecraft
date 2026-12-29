@@ -100,6 +100,9 @@ pub struct VerifyReport {
     pub source: String,
     pub sets: Vec<SetReport>,
     pub totals: GradeCounts,
+    /// Texture sets with no comparison, including missing counterparts.
+    #[serde(rename = "skippedSets")]
+    pub skipped_sets: Vec<String>,
     /// Texels left out next to island borders.
     pub border: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -127,13 +130,16 @@ impl VerifyReport {
                 (Some(Grade::Off), false) => self.totals.off += 1,
             }
         }
+        if !set.channels.iter().any(|channel| channel.grade.is_some()) {
+            self.skipped_sets.push(set.name.clone());
+        }
         self.sets.push(set);
     }
 
-    /// Every counted channel of every set passes (and at least one was compared).
+    /// Every requested set was compared and at least one counted channel passed, with no failing grades.
     pub fn passes(&self) -> bool {
         let t = &self.totals;
-        t.near == 0 && t.off == 0 && t.exact + t.passes > 0
+        self.skipped_sets.is_empty() && t.near == 0 && t.off == 0 && t.exact + t.passes > 0
     }
 }
 
@@ -176,6 +182,9 @@ impl fmt::Display for VerifyReport {
             "channels: {} exact, {} passes, {} near, {} off; {} safety net only, {} not compared",
             t.exact, t.passes, t.near, t.off, t.safety_net_only, t.not_compared
         )?;
+        if !self.skipped_sets.is_empty() {
+            writeln!(f, "incomplete comparison, skipped sets: {}", self.skipped_sets.join(", "))?;
+        }
         for n in &self.notes {
             writeln!(f, "note: {n}")?;
         }

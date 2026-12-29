@@ -477,7 +477,14 @@ fn verify(a: &VerifyArgs, prefs: &DesktopPrefs, out: &mut dyn Write) -> Result<(
         }
         print(out, &reply);
     }
-    if passes { Ok(()) } else { Err(CliError::Message("below the pass bar (or nothing compared)".into())) }
+
+    if passes {
+        Ok(())
+    } else if reply.get("skippedSets").and_then(Value::as_array).is_some_and(|sets| !sets.is_empty()) {
+        Err(CliError::Message("incomplete comparison, one or more texture sets were skipped".into()))
+    } else {
+        Err(CliError::Message("below the pass bar (or nothing compared)".into()))
+    }
 }
 
 fn render(args: &RenderArgs, prefs: &DesktopPrefs, err: &mut dyn Write) -> Result<(), CliError> {

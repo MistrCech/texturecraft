@@ -301,8 +301,8 @@ project will need. What we found, for whoever picks it up:
   folder, `StackKey` would have to include the rules, and the gate in `below.rs` that turns the cache off for them
   would go. The bit-exact cached-vs-full test (`compose/tests/cache_and_instances.rs`, `check_cached`) should then run
   under both rule sets.
-- **Anchors, effect layers and filters reading the stack turn the cache off by themselves**, in native projects
-  too (`below.rs`, the checks next to the rules gate). A large imported project has many of them. The cache could
+- **Anchors and filters reading the stack also turn the cache off in native projects**. Only the measured rules
+  let a Passthrough paint or fill layer filter the stack below it (`below.rs`, the checks next to the rules gate). A large import can have many such layers. The cache could
   stay on unless such a layer actually reads the edited layer.
 - **Filters reading the stack run as whole-set fields** (`compose/src/field_cache.rs`, `compose::graphs`); painting
   bypasses the field cache, and the mask view and the Levels histogram recompute them on the UI thread.

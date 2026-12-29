@@ -435,7 +435,7 @@ fn values(
                 match effect.colors.iter().find(|s| s.channels().contains(pc)) {
                     None => {}
                     Some(ProjectSource::Uniform(u)) => {
-                        let v = if c.components() == 3 { u.color } else { [u.color[0]; 3] };
+                        let v = crate::channels::uniform_value(c, u.color);
                         let opacity = if u.opacity.is_finite() { u.opacity.clamp(0.0, 1.0) } else { 1.0 };
                         out.values.push((c, v.map(|x| if x.is_finite() { x } else { 0.0 }), opacity));
                     }

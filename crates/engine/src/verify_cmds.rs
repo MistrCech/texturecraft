@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Verify against the original...",
         [],
         None,
-        "{path?: the project file the open project was imported from (native only) | bytes?: that file as base64 (any target), name?: file name for the report (with bytes), set?: only the texture set of this name, border?: texels left out next to island borders (0-16; default 0)} → {source, border, sets: [{name, size, storedSize?, texels, grade, channels: [{channel, metrics: {mean, max, within1, within2, psnr, texels, samples, fit}, grade, outlier, safetyNetOnly, note}], notes}], totals: {exact, passes, near, off, safetyNetOnly, notCompared}, passes, text (the same as a table)}. Compares the open project's composite (its \"Original result\" layers hidden) with the results stored in the file, per set and channel, on the mesh's texels; differences in 8-bit steps of the stored encoding. Grades: exact (mean <= 0.5, >= 99 % within 1 step), passes (mean <= 0.5, >= 95 %), near (mean <= 2), off. Normal is a safety net only. Reads the file; changes nothing",
+        "{path?: the project file the open project was imported from (native only) | bytes?: that file as base64 (any target), name?: file name for the report (with bytes), set?: only the texture set of this name, border?: texels left out next to island borders (0-16; default 0)} → {source, border, sets: [{name, size, storedSize?, texels, grade, channels: [{channel, metrics: {mean, max, within1, within2, psnr, texels, samples, fit}, grade, outlier, safetyNetOnly, note}], notes}], totals: {exact, passes, near, off, safetyNetOnly, notCompared}, skippedSets: [names of sets without a comparison], passes (false if any set was skipped), text (the same as a table)}. Compares the open project's composite (its \"Original result\" layers hidden) with the results stored in the file, per set and channel, on the mesh's texels; differences in 8-bit steps of the stored encoding. Grades: exact (mean <= 0.5, >= 99 % within 1 step), passes (mean <= 0.5, >= 95 %), near (mean <= 2), off. Normal is a safety net only. Reads the file; changes nothing",
         always,
         verify
     )]
@@ -102,16 +102,21 @@ impl Session {
                 continue;
             }
             let Some(stored) = results.set_mut(&set.name) else {
+                report.skipped_sets.push(set.name.clone());
                 report.notes.push(format!("texture set \"{}\": no stored result of that name in the file; not compared", set.name));
                 continue;
             };
             match self.verify_set(&project, ts, stored, border) {
                 Some(r) => report.push(r),
-                None => report.notes.push(format!("texture set \"{}\": not ready to composite; not compared", set.name)),
+                None => {
+                    report.skipped_sets.push(set.name.clone());
+                    report.notes.push(format!("texture set \"{}\": not ready to composite; not compared", set.name));
+                }
             }
         }
         for s in &results.sets {
             if !project.texture_sets.iter().any(|t| t.name == s.name) && only.is_none() {
+                report.skipped_sets.push(s.name.clone());
                 report.notes.push(format!("stored result of \"{}\": no texture set of that name in the project", s.name));
             }
         }
@@ -249,6 +254,28 @@ mod tests {
         let r = s.verify_against(stored(&set, 0.3, 128), "t", 0, None);
         assert_eq!(r.sets[0].grade, Some(Grade::Exact), "{r}");
         assert!(s.doc.project.layers[&top].visible, "the session's project is not changed");
+    }
+
+    #[test]
+    fn one_exact_set_cannot_hide_a_skipped_set() {
+        let mut s = session();
+        fill(&mut s, "rough", 0.3);
+        let set = s.doc.project.texture_sets[0].name.clone();
+        let mut other = s.doc.project.texture_sets[0].clone();
+        other.name = "Other".into();
+        s.doc.project.texture_sets.push(other);
+
+        let mut results = stored(&set, 0.3, 128);
+        let missing = s.verify_against(stored(&set, 0.3, 128), "t", 0, None);
+        results.sets.extend(stored("Other", 0.3, 128).sets);
+        let unready = s.verify_against(results, "t", 0, None);
+
+        for report in [missing, unready] {
+            assert_eq!(report.totals.exact, 1);
+            assert!(!report.passes(), "{report}");
+            assert_eq!(serde_json::to_value(&report).unwrap()["skippedSets"], json!(["Other"]));
+        }
+        assert!(s.verify_against(stored(&set, 0.3, 128), "t", 0, Some(&set)).passes());
     }
 
     #[test]

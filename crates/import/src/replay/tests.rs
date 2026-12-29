@@ -93,6 +93,16 @@ fn of(e: &PaintEffect, target: StepTarget) -> Result<ReplayStep, texturecraft_im
 }
 
 #[test]
+fn replay_averages_a_non_grey_uniform_on_roughness() {
+    let mut brush = effect(PaintTool::Brush);
+    brush.colors = vec![uniform(128, [0.0, 0.5, 1.0], 0.75)];
+
+    let step = of(&brush, StepTarget::Content).unwrap();
+
+    assert_eq!(step.values, vec![(Channel::Roughness, [0.5; 3], 0.75)]);
+}
+
+#[test]
 fn the_brush_maps_with_the_measured_rules() {
     let s = of(&effect(PaintTool::Brush), StepTarget::Content).unwrap();
     let b = &s.brush;
