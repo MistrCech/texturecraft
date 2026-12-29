@@ -360,16 +360,20 @@ impl BelowCache {
         }
     }
 
-    /// Cache the stack around `hot` from now on (a different layer empties the cache).
+    /// Cache the stack around `hot` from now on (a different layer invalidates the bands).
     pub fn set_hot(&mut self, hot: Option<LayerId>) {
         if self.hot != hot {
             self.hot = hot;
-            self.clear();
+            self.clear_bands();
         }
     }
 
     pub fn clear(&mut self) {
         self.fields.clear();
+        self.clear_bands();
+    }
+
+    fn clear_bands(&mut self) {
         let tiles = std::mem::take(&mut self.tiles);
 
         // The bands' bytes stay counted in the ledger until they are freed
@@ -514,19 +518,15 @@ impl BelowCache {
         }
         let set = project.texture_set(inp.ts).ok()?;
 
-        // Stack readers, effect layers and lighting or validation effects read the stack below them
-        let reads_below = |layer: &Layer| {
-            layer.reads_stack()
-                || Channel::ALL.iter().any(|channel| crate::eval::starts_from_below(layer, *channel))
-                || layer.content_effects.iter().any(|effect| effect.visible && lights_material(&effect.kind))
-        };
+        // Stack readers and lighting or validation effects read the stack below them
+        let reads_below = |layer: &Layer| layer.reads_stack() || layer.content_effects.iter().any(|effect| effect.visible && lights_material(&effect.kind));
         if project
             .render_tree(&set.stack)
             .iter()
             .any(|id| project.layers.get(id).is_some_and(reads_below) || project.content_layer(*id).is_some_and(reads_below))
         {
             if self.key.is_some() {
-                self.clear();
+                self.clear_bands();
             }
 
             return None;
@@ -567,7 +567,7 @@ impl BelowCache {
         let key = StackKey::of_tree(project, inp.pixels, inp.baked, inp.images, inp.ts, roots, &cached_tree)?;
         self.levels = levels.len();
         if self.key.as_ref() != Some(&key) {
-            self.clear();
+            self.clear_bands();
             self.key = Some(key);
         }
 

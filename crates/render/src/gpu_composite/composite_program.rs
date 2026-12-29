@@ -926,7 +926,7 @@ impl CompositeProgram {
                 } else {
                     (None, None)
                 };
-                let passthrough = blend.mode == BlendMode::Passthrough && layer.content_effects.iter().any(|effect| effect.visible);
+                let passthrough = measured_blend && blend.mode == BlendMode::Passthrough && layer.content_effects.iter().any(|effect| effect.visible);
                 if passthrough
                     && layer.content_effects.iter().any(|effect| {
                         effect.visible && effect.acts_on(channel) && matches!(&effect.kind, EffectKind::Filter(filter) if filter.is_neighbourhood())

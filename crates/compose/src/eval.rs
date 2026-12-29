@@ -892,7 +892,8 @@ pub fn painted_tile_margin(project: &Project, ts: usize, target: PaintTarget) ->
             return (!stack_reads_neighbours(project, ts)).then_some(0);
         }
         // A passthrough layer's filter acts on the stack below it, painted pixels included
-        if owner != layer.id
+        if project.rules.blend.is_measured()
+            && owner != layer.id
             && layer.channels.values().any(|blend| blend.mode == BlendMode::Passthrough)
             && neighbourhood(&layer.content_effects, NEIGHBOUR_PROBE_RESOLUTION).is_some()
         {
@@ -1862,13 +1863,13 @@ pub(crate) fn reads_stack(p: &Project, id: LayerId) -> bool {
     p.layers.get(&id).is_some_and(Layer::reads_stack) || p.content_layer(id).is_some_and(Layer::reads_stack)
 }
 
-/// Whether `l` is an effect layer on `channel`: a paint or fill layer (not a folder) with visible content effects that
+/// Whether the measured blend rules make `l` an effect layer on `channel`: a paint or fill layer (not a folder) with visible content effects that
 /// blends the channel with `Passthrough`. Its content starts from the stack below it instead of from nothing (its own
 /// paint or fill laid over that), its effects work on that, and the result takes the stack's place by the layer's
 /// strength: a filter on such a layer filters what is below it. Without content effects the result is the same as a
 /// normal blend.
-pub(crate) fn starts_from_below(l: &Layer, channel: Channel) -> bool {
-    !l.is_group() && l.content_effects.iter().any(|e| e.visible) && l.blend(channel).is_some_and(|b| b.mode == BlendMode::Passthrough)
+fn starts_from_below(rules: BlendRules, l: &Layer, channel: Channel) -> bool {
+    rules.is_measured() && !l.is_group() && l.content_effects.iter().any(|e| e.visible) && l.blend(channel).is_some_and(|b| b.mode == BlendMode::Passthrough)
 }
 
 /// The mask layer `id` draws with: its own, or an instance source's.
@@ -2046,7 +2047,7 @@ fn reads_stack_below(inp: &Inputs, id: LayerId, job: Job) -> bool {
     let content = inp.project.content_layer(id);
     let effect_layer = match job {
         Job::Mask(_) => false,
-        Job::Content(_) => content.is_some_and(|layer| Channel::ALL.iter().any(|channel| starts_from_below(layer, *channel))),
+        Job::Content(_) => content.is_some_and(|layer| Channel::ALL.iter().any(|channel| starts_from_below(inp.project.rules.blend, layer, *channel))),
     };
     let lit = content.is_some_and(|layer| layer.content_effects.iter().any(|effect| effect.visible && lights_material(&effect.kind)));
     effect_layer || lit || reads_stack(inp.project, id)
@@ -2244,7 +2245,7 @@ fn filter_region(
         channel == Some(Channel::BaseColor) && effects.iter().filter(|effect| effect.visible).take(index).any(|effect| lights_material(&effect.kind));
 
     // An effect layer's content starts from the stack below it (see [`starts_from_below`])
-    let from_below = matches!(job, Job::Content(channel) if inputs.project.content_layer(id).is_some_and(|layer| starts_from_below(layer, channel)));
+    let from_below = matches!(job, Job::Content(channel) if inputs.project.content_layer(id).is_some_and(|layer| starts_from_below(inputs.project.rules.blend, layer, channel)));
 
     // Evaluate the stack up to the filter, tile by tile (content premultiplied by coverage), and its image input
     let (region_right, region_bottom) = (region_x + width, region_y + height);
@@ -2563,7 +2564,7 @@ fn stack_region(
     };
 
     // An effect layer starts from the whole stack below it; anchor readers record what they read there
-    let from_below = matches!(job, Job::Content(channel) if inputs.project.content_layer(id).is_some_and(|layer| starts_from_below(layer, channel)));
+    let from_below = matches!(job, Job::Content(channel) if inputs.project.content_layer(id).is_some_and(|layer| starts_from_below(inputs.project.rules.blend, layer, channel)));
     let plans_below = from_below || !asked.is_empty();
     let below_channels = below_channels(inputs.project, inputs.ts, channels, job, asked);
 
@@ -2726,7 +2727,7 @@ fn stack_batch(
             .collect()
     };
     let own = stages(channel);
-    let from_below = starts_from_below(layer, channel);
+    let from_below = starts_from_below(inputs.project.rules.blend, layer, channel);
     let built = |channel| {
         let key = FieldKey::content(id, channel, place.offset);
         below.contains_key(&key) || below.contains_key(&key.in_instance(place.instance))
@@ -2736,7 +2737,12 @@ fn stack_batch(
     let after = order.into_iter().skip_while(|other| *other != channel).skip(1);
     batch.extend(
         after
-            .filter(|other| layer.channels.contains_key(other) && !built(*other) && starts_from_below(layer, *other) == from_below && stages(*other) == own)
+            .filter(|other| {
+                layer.channels.contains_key(other)
+                    && !built(*other)
+                    && starts_from_below(inputs.project.rules.blend, layer, *other) == from_below
+                    && stages(*other) == own
+            })
             .take(room),
     );
     batch
@@ -2764,7 +2770,8 @@ fn stack_regions(
     (region_x, region_y, width, height): (u32, u32, u32, u32),
 ) -> Vec<StackRegion> {
     let draw = (id, place.instance);
-    let from_below = inputs.project.content_layer(id).is_some_and(|layer| batch.iter().any(|channel| starts_from_below(layer, *channel)));
+    let from_below =
+        inputs.project.content_layer(id).is_some_and(|layer| batch.iter().any(|channel| starts_from_below(inputs.project.rules.blend, layer, *channel)));
     let mut wanted: Vec<Channel> = Vec::new();
     for channel in batch {
         for read in below_channels(inputs.project, inputs.ts, channels, Job::Content(*channel), &[]) {
@@ -4501,7 +4508,7 @@ fn plan_content<'a>(
                 effects,
                 start,
                 graph,
-                from_below: starts_from_below(layer, *c),
+                from_below: starts_from_below(inp.project.rules.blend, layer, *c),
                 rules: inp.project.rules.blend,
                 unit: stores_unit(inp, *c),
             })
@@ -8464,6 +8471,17 @@ mod tests {
     }
 
     #[test]
+    fn native_passthrough_filters_only_the_layers_own_content() {
+        let mut f = fixture();
+        fill_layer(&mut f.project, [1.0, 0.0, 0.0], 0.2);
+        let before = run(&f, None);
+
+        filter_layer(&mut f, BlendMode::Passthrough, EffectKind::Filter(Filter::Invert));
+
+        assert_eq!(run(&f, None), before);
+    }
+
+    #[test]
     fn effect_layers_filter_the_stack_below_them() {
         use crate::graphs::tests::INVERT;
         let lin = |v: [f32; 3]| v.map(texturecraft_texel::srgb_to_linear);
@@ -8475,6 +8493,7 @@ mod tests {
 
         // a normal paint layer filters its own (empty) content: nothing shows
         let mut f = fixture();
+        f.project.rules.blend = BlendRules::Measured;
         fill_layer(&mut f.project, lin([0.25, 0.5, 0.75]), 0.5);
         let id = filter_layer(&mut f, BlendMode::Normal, graph.clone());
         let out = run_with(&f, &graphs);
@@ -8505,6 +8524,7 @@ mod tests {
 
         // a per-texel filter on an effect layer works on the stack below too
         let mut f = fixture();
+        f.project.rules.blend = BlendRules::Measured;
         fill_layer(&mut f.project, [1.0, 0.0, 0.0], 0.2);
         filter_layer(&mut f, BlendMode::Passthrough, EffectKind::Filter(Filter::Invert));
         let out = run(&f, None);
@@ -8539,6 +8559,7 @@ mod tests {
         let mut filter = GraphRef::new(blur, "blur");
         filter.inputs.insert(0, GraphInput::Stack { channel: None });
         let mut f = fixture();
+        f.project.rules.blend = BlendRules::Measured;
         let below = fill_layer(&mut f.project, [0.25, 0.5, 0.75], 0.5);
         // a paint layer below the fill's colour: half of it painted, so the blur has an edge to work on
         let paint = f.project.alloc_id();
@@ -8561,7 +8582,8 @@ mod tests {
         assert_eq!(cache.fields.len(), 1, "the whole-set field is kept");
         assert_eq!(cache.fields.reused(), 0);
 
-        // composited again (as the next frame would): taken from the cache
+        // Changing the active layer discards the bands but keeps the keyed graph field
+        cache.set_hot(Some(paint));
         assert_eq!(run_cached(&f, &graphs, &mut cache), first);
         assert_eq!(cache.fields.reused(), 1);
 
@@ -8621,6 +8643,7 @@ mod tests {
         let mut filter = GraphRef::new(blur, "blur");
         filter.inputs.insert(0, GraphInput::Stack { channel: None });
         let mut f = fixture();
+        f.project.rules.blend = BlendRules::Measured;
         let paint = f.project.alloc_id();
         let l = Layer::new(paint, "Paint", LayerKind::Paint, &[Channel::BaseColor]);
         let paint = f.project.insert_layer(0, l, None, false).unwrap();
@@ -9060,6 +9083,7 @@ mod tests {
     #[test]
     fn effect_layers_in_a_folder_start_from_the_folder_stack() {
         let mut f = fixture();
+        f.project.rules.blend = BlendRules::Measured;
         fill_layer(&mut f.project, [1.0, 0.0, 0.0], 0.2);
         let gid = f.project.alloc_id();
         let g = Layer::new(
@@ -10158,8 +10182,7 @@ soft {soft:?}"
             let fx = f.project.insert_layer(0, l, Some(gid), true).unwrap();
             content_fx(&mut f, fx, EffectKind::Filter(filter.clone()));
             let [native, measured] = both_rules(&mut f);
-            let want = if matches!(filter, Filter::Invert) { 0.4 } else { 0.6 };
-            assert!(near(native.0, want), "TextureCraft's own: the folder passes the filtered stack: {native:?}");
+            assert!(near(native.0, 0.6), "an empty native paint layer filters no pixels: {native:?}");
             assert!(near(measured.0, 0.6), "measured: the folder starts from nothing, the filter adds nothing: {measured:?}");
 
             // with a fill below it inside the folder the filter works on that fill
@@ -10885,6 +10908,7 @@ soft {soft:?}"
         use Channel::{BaseColor, Metallic, Roughness};
         let invert = graphs.add_text(crate::graphs::tests::INVERT);
         let mut f = fixture();
+        f.project.rules.blend = BlendRules::Measured;
 
         // Below: a fill under a checker mask, with an anchor point the stack below records
         let low = fill_layer(&mut f.project, [0.2, 0.4, 0.6], 0.7);

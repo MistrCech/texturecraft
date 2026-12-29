@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Verify against the original...",
         [],
         None,
-        "{path?: the project file the open project was imported from (native only) | bytes?: that file as base64 (any target), name?: file name for the report (with bytes), set?: only the texture set of this name, border?: texels left out next to island borders (0-16; default 0)} → {source, border, sets: [{name, size, storedSize?, texels, grade, notCompared?: why the whole set was not compared, channels: [{channel, metrics: {mean, max, within1, within2, psnr, texels, samples, fit}, grade, outlier, safetyNetOnly, note}], notes}], totals: {exact, passes, near, off, safetyNetOnly, notCompared, setsNotCompared}, passes, result: passes|fails|incomplete, text (the same as a table)}. Compares the open project's composite (its \"Original result\" layers hidden) with the results stored in the file, per set and channel, on the mesh's texels; differences in 8-bit steps of the stored encoding. Grades: exact (mean <= 0.5, >= 99 % within 1 step), passes (mean <= 0.5, >= 95 %), near (mean <= 2), off. Normal is a safety net only. A set of the project without a stored result, a stored result without a set (unless `set` is given) or a set not ready to composite is listed as not compared and makes the result incomplete: `passes` is true only when every set was compared and passes. Reads the file; changes nothing",
+        "{path?: the project file the open project was imported from (native only) | bytes?: that file as base64 (any target), name?: file name for the report (with bytes), set?: only the texture set of this name, border?: texels left out next to island borders (0-16; default 0)} → {source, border, sets: [{name, size, storedSize?, texels, grade, notCompared?: why the whole set was not compared, channels: [{channel, metrics: {mean, max, within1, within2, psnr, texels, samples, fit}, grade, outlier, safetyNetOnly, note}], notes}], totals: {exact, passes, near, off, safetyNetOnly, notCompared, setsNotCompared}, skippedSets: [names of the sets with no graded channel], passes, result: passes|fails|incomplete, text (the same as a table)}. Compares the open project's composite (its \"Original result\" layers hidden) with the results stored in the file, per set and channel, on the mesh's texels; differences in 8-bit steps of the stored encoding. Grades: exact (mean <= 0.5, >= 99 % within 1 step), passes (mean <= 0.5, >= 95 %), near (mean <= 2), off. Normal is a safety net only. A set of the project without a stored result, a stored result without a set (unless `set` is given) or a set not ready to composite is listed as not compared and makes the result incomplete: `passes` is true only when every set was compared and passes. Reads the file; changes nothing",
         always,
         verify
     )]
@@ -273,6 +273,28 @@ mod tests {
         // and a failing set stays failing with the other one missing
         let off = s.verify_against(stored(&first, 0.9, 128), "t", 0, None);
         assert_eq!((off.outcome(), off.totals.sets_not_compared), (Outcome::Fails, 1), "{off}");
+    }
+
+    #[test]
+    fn one_exact_set_cannot_hide_a_skipped_set() {
+        let mut s = session();
+        fill(&mut s, "rough", 0.3);
+        let set = s.doc.project.texture_sets[0].name.clone();
+        let mut other = s.doc.project.texture_sets[0].clone();
+        other.name = "Other".into();
+        s.doc.project.texture_sets.push(other);
+
+        let mut results = stored(&set, 0.3, 128);
+        let missing = s.verify_against(stored(&set, 0.3, 128), "t", 0, None);
+        results.sets.extend(stored("Other", 0.3, 128).sets);
+        let unready = s.verify_against(results, "t", 0, None);
+
+        for report in [missing, unready] {
+            assert_eq!(report.totals.exact, 1);
+            assert!(!report.passes(), "{report}");
+            assert_eq!(serde_json::to_value(&report).unwrap()["skippedSets"], json!(["Other"]));
+        }
+        assert!(s.verify_against(stored(&set, 0.3, 128), "t", 0, Some(&set)).passes());
     }
 
     #[test]

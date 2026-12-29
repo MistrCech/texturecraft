@@ -134,6 +134,9 @@ pub struct VerifyReport {
     pub source: String,
     pub sets: Vec<SetReport>,
     pub totals: GradeCounts,
+    /// Names of the sets with no graded channel, those not compared at all included.
+    #[serde(rename = "skippedSets")]
+    pub skipped_sets: Vec<String>,
     /// Texels left out next to island borders.
     pub border: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -164,6 +167,9 @@ impl VerifyReport {
                 (Some(Grade::Off), false) => self.totals.off += 1,
             }
         }
+        if !set.channels.iter().any(|channel| channel.grade.is_some()) {
+            self.skipped_sets.push(set.name.clone());
+        }
         self.sets.push(set);
     }
 
@@ -173,7 +179,7 @@ impl VerifyReport {
         let t = &self.totals;
         if t.near + t.off > 0 {
             Outcome::Fails
-        } else if t.sets_not_compared > 0 || t.exact + t.passes == 0 {
+        } else if !self.skipped_sets.is_empty() || t.exact + t.passes == 0 {
             Outcome::Incomplete
         } else {
             Outcome::Passes
@@ -229,8 +235,8 @@ impl fmt::Display for VerifyReport {
             "channels: {} exact, {} passes, {} near, {} off; {} safety net only, {} not compared",
             t.exact, t.passes, t.near, t.off, t.safety_net_only, t.not_compared
         )?;
-        if t.sets_not_compared > 0 {
-            writeln!(f, "texture sets not compared: {}", t.sets_not_compared)?;
+        if !self.skipped_sets.is_empty() {
+            writeln!(f, "texture sets not compared: {}", self.skipped_sets.join(", "))?;
         }
         for n in &self.notes {
             writeln!(f, "note: {n}")?;
@@ -310,7 +316,7 @@ mod tests {
         assert!(json["sets"][0].get("notCompared").is_none());
         assert_eq!(json["totals"]["setsNotCompared"], 1);
         let text = report.to_string();
-        assert!(text.contains("Head: not compared: no stored result") && text.contains("texture sets not compared: 1"), "{text}");
+        assert!(text.contains("Head: not compared: no stored result") && text.contains("texture sets not compared: Head"), "{text}");
         assert!(text.contains("result: incomplete"), "{text}");
         let mut legs = SetReport::new("Legs", [8, 8], 40);
         legs.push(ChannelReport::compared("roughness", metrics(3.0, 50.0, 90.0)));
