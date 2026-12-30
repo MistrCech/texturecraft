@@ -1131,7 +1131,7 @@ fn turned_normal([r, g, b]: [f32; 3], [right, up]: [[f32; 2]; 2]) -> [f32; 3] {
 fn axes_of(right: [f32; 2], up: [f32; 2]) -> Option<[[f32; 2]; 2]> {
     let unit = |x: f32, y: f32| {
         let length = x.hypot(y);
-        (length.is_finite() && length > 1e-12).then(|| [x / length, y / length])
+        (length.is_finite() && length > 1e-12).then_some([x / length, y / length])
     };
     Some([unit(right[0], up[0])?, unit(-right[1], -up[1])?])
 }
