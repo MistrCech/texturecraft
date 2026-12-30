@@ -25,7 +25,7 @@ use texturecraft_import_reader::blockers::Blocker;
 use texturecraft_import_reader::decompile::Decompiled;
 use texturecraft_import_reader::model::{ChannelMask, FilterEffect, Procedural, ProceduralSource, ProjectChannel, ProjectSource, ReferenceSource, TweakValue};
 
-use crate::graph_library::{GraphLibrary, LibraryGraph, baked_map_for, package_version, tweak_value};
+use crate::graph_library::{COLOUR_ALPHA, GraphLibrary, LibraryGraph, baked_map_for, coverage_output, package_version, tweak_value};
 use crate::layers::content::{is_dangling, levels};
 use crate::layers::{Anchors, SetInput};
 use crate::resources::{MeshMapAlias, mesh_map_alias};
@@ -138,7 +138,7 @@ impl Cook<'_, '_> {
                 r.inputs.insert(k, fed.clone());
                 continue;
             }
-            let source = p.inputs.iter().find(|i| i.identifiers.iter().any(|(id, _)| id == name)).and_then(|i| i.source.as_deref());
+            let (source, channel) = feeding(p, name);
             let fed = match source {
                 Some(ProjectSource::Uniform(u)) => Some(GraphInput::Constant(u.color.map(|v| if v.is_finite() { v } else { 0.0 }))),
                 Some(ProjectSource::Procedural(inner)) => match inner.procedural.as_ref() {
@@ -146,7 +146,7 @@ impl Cook<'_, '_> {
                         Some(ig) => {
                             let none = BTreeMap::new();
                             let mut nested = self.recipe(i, ig, Reads { anchors: false, stack: &none }, depth + 1);
-                            let o = mono_output(i, &ig.graph);
+                            let o = read_output(i, &ig.graph, channel);
                             nested.keep.extend(o.clone());
                             nested.output = o;
                             Some(GraphInput::Nested(Box::new(nested)))
@@ -273,9 +273,28 @@ fn output_for(p: &Procedural, d: &Decompiled, channel: ProjectChannel) -> Option
     no_wiring.then(|| mono_output(p, d)).flatten()
 }
 
+/// What feeds the image input `name` of `p`, and the channel the input reads from it.
+fn feeding<'p>(p: &'p Procedural, name: &str) -> (Option<&'p ProjectSource>, Option<ProjectChannel>) {
+    let fed = p.inputs.iter().find_map(|i| i.identifiers.iter().find(|(id, _)| id == name).map(|(_, channel)| (i, *channel)));
+    (fed.and_then(|(i, _)| i.source.as_deref()), fed.map(|(_, channel)| channel))
+}
+
+/// The output of `p` an image input reading `channel` takes: a whole material can feed the inputs of a graph, each its
+/// own channel. A graph wiring nothing to that channel gives its grey output.
+fn read_output(p: &Procedural, d: &Decompiled, channel: Option<ProjectChannel>) -> Option<String> {
+    channel.and_then(|c| output_for(p, d, c)).or_else(|| mono_output(p, d))
+}
+
 /// The output that is the coverage of a fill.
 fn alpha_output(p: &Procedural, d: &Decompiled) -> Option<String> {
     Some(p.alpha_output.clone()).filter(|a| !a.is_empty() && d.outputs.iter().any(|(o, _)| o == a))
+}
+
+/// The output that is the coverage of a fill in the channel reading `output`: that output's own alpha where the library
+/// added one, else [`alpha_output`].
+fn coverage_of(p: &Procedural, d: &Decompiled, output: &str) -> Option<String> {
+    let own = (p.alpha_output == COLOUR_ALPHA).then(|| coverage_output(output)).filter(|a| d.outputs.iter().any(|(o, _)| o == a));
+    own.or_else(|| alpha_output(p, d))
 }
 
 /// What running a decompiled graph is: approximated, as a reproduction rather than the reference app's own engine.
@@ -301,12 +320,12 @@ pub fn fill_sources(input: &SetInput, anchors: &Anchors, source: &ProceduralSour
         return Err(Box::new(placeholder(label, graph, cook.status)));
     }
     let wired: Vec<(Channel, String)> = channels.iter().filter_map(|c| Some((*c, output_for(p, &g.graph, input.channels.project_channel(*c))?))).collect();
-    base.alpha_output = alpha_output(p, &g.graph);
-    base.keep = wired.iter().map(|(_, o)| o.clone()).chain(base.alpha_output.clone()).collect();
+    base.keep = wired.iter().flat_map(|(_, o)| std::iter::once(o.clone()).chain(coverage_of(p, &g.graph, o))).collect();
     let sources = wired
         .into_iter()
         .map(|(c, o)| {
             let mut r = base.clone();
+            r.alpha_output = coverage_of(p, &g.graph, &o);
             r.output = Some(o);
             (c, Source::Graph(Box::new(r)))
         })
@@ -452,7 +471,7 @@ fn render_texels(
     use texturecraft_compose::{BakedMaps, GraphStore, ImageStore};
     let mut store = GraphStore::default();
     let mut bitmaps = ImageStore::default();
-    let r = grey_recipe(lib, p, images, &mut store, &mut bitmaps, 0)?;
+    let r = grey_recipe(lib, p, images, &mut store, &mut bitmaps, None, 0)?;
     let baked = BakedMaps::default();
     let env = RenderEnv { baked: &baked, images: &bitmaps, size: [side as usize; 2], signed: false };
     let render = || {
@@ -473,13 +492,14 @@ fn render_texels(
 pub const GREY_NESTING: usize = 4;
 
 /// The recipe of `p`'s grey output for [`render_grey`]: its graph's text added to `store`, bitmaps feeding it to
-/// `bitmaps` (under their URL).
+/// `bitmaps` (under their URL). `channel` is the one the graph it feeds reads from it, `None` at the top.
 fn grey_recipe(
     lib: &GraphLibrary,
     p: &Procedural,
     images: &crate::resources::ProjectImages,
     store: &mut texturecraft_compose::GraphStore,
     bitmaps: &mut texturecraft_compose::ImageStore,
+    channel: Option<ProjectChannel>,
     depth: usize,
 ) -> Option<GraphRef> {
     let g = lib.of(p)?;
@@ -497,13 +517,13 @@ fn grey_recipe(
         }
     }
     for (k, name) in g.graph.images.iter().enumerate() {
-        let source = p.inputs.iter().find(|i| i.identifiers.iter().any(|(id, _)| id == name)).and_then(|i| i.source.as_deref());
+        let (source, channel) = feeding(p, name);
         let fed = match source {
             Some(ProjectSource::Uniform(u)) => Some(GraphInput::Constant(u.color.map(|v| if v.is_finite() { v } else { 0.0 }))),
             Some(ProjectSource::Procedural(inner)) if depth < GREY_NESTING => inner
                 .procedural
                 .as_ref()
-                .and_then(|i| grey_recipe(lib, i, images, store, bitmaps, depth + 1))
+                .and_then(|i| grey_recipe(lib, i, images, store, bitmaps, channel, depth + 1))
                 .map(|nested| GraphInput::Nested(Box::new(nested))),
             Some(ProjectSource::Bitmap(b)) if !b.url.is_empty() => images.held(&b.url).ok().map(|image| {
                 bitmaps.insert(b.url.clone(), image);
@@ -516,7 +536,7 @@ fn grey_recipe(
             r.inputs.insert(k as u32, f);
         }
     }
-    r.output = mono_output(p, &g.graph);
+    r.output = read_output(p, &g.graph, channel);
     if depth > 0 {
         r.keep.extend(r.output.clone());
     }
@@ -699,6 +719,28 @@ mod tests {
         assert_eq!((n.name.as_str(), n.output.as_deref()), ("noise", Some("output")));
         assert_eq!(n.params.get("scale"), Some(&GraphValue::Float(4.0)));
         assert_eq!(r.output.as_deref(), Some("output"));
+    }
+
+    #[test]
+    fn a_material_feeding_several_inputs_gives_each_its_channel() {
+        let mut metal = procedural("metal");
+        metal.outputs = vec![output("basecolor", Channel::BaseColor), output("rough", Channel::Roughness)];
+        let fed = |id: &str, c: Channel| {
+            let mut i = input(id, ProjectSource::Procedural(source(metal.clone())));
+            i.identifiers[0].1 = ProjectChannel::from_bit(bit_of(c));
+            i
+        };
+        let mut p = procedural("bolt");
+        p.inputs = vec![fed("colour_in", Channel::BaseColor), fed("rough_in", Channel::Roughness), fed("height_in", Channel::Height)];
+        let bolt = graph("bolt", &["colour_in", "rough_in", "height_in"], &["output"]);
+        let lib = library(vec![("bolt", bolt), ("metal", graph("metal", &[], &["basecolor", "rough"]))]);
+        let g = with(Some(&lib), |i, a| mask_generator(i, a, &source(p), Projection::default()));
+        let EffectKind::Graph { graph: r, .. } = &g.effect else { panic!("a graph effect: {g:?}") };
+        let outputs = r.inputs.values().map(|i| match i {
+            GraphInput::Nested(n) => n.output.as_deref(),
+            other => panic!("nested: {other:?}"),
+        });
+        assert_eq!(outputs.collect::<Vec<_>>(), [Some("basecolor"), Some("rough"), Some("basecolor")], "no height output: the grey one");
     }
 
     #[test]

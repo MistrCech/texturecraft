@@ -30,26 +30,39 @@ pub(crate) fn package_version(p: &Procedural) -> Option<&str> {
 /// only its teeth; measured on one project, both its zipper graphs).
 pub const COLOUR_ALPHA: &str = "channels_Alpha";
 
+/// The output [`with_colour_alpha`] adds for the coverage of colour output `output`.
+pub fn coverage_output(output: &str) -> String {
+    format!("{output}_{COLOUR_ALPHA}")
+}
+
 /// `d` with a [`COLOUR_ALPHA`] output, when it has none and has a colour output: a grey node reading the alpha of its
-/// base colour (the colour output so named, else its first).
+/// base colour (the colour output so named, else its first). Every other colour output gets one of its own
+/// ([`coverage_output`]): the original lays each channel under the alpha of its own output, and grey outputs, which
+/// have none, under the base colour's. Measured on a decal of a bolt whose height, normal and occlusion reach into the
+/// groove around it and whose colour, roughness and metallic stop at the head.
 fn with_colour_alpha(mut d: Decompiled) -> Decompiled {
     use std::fmt::Write as _;
     if d.outputs.iter().any(|(o, _)| o == COLOUR_ALPHA) {
         return d;
     }
-    let colour = d.colour_outputs.iter().find(|o| o.eq_ignore_ascii_case("basecolor")).or(d.colour_outputs.first());
-    let Some(node) = colour.and_then(|c| d.outputs.iter().find(|(o, _)| o == c)).map(|(_, n)| *n) else { return d };
+    let node_of = |c: &String| d.outputs.iter().find(|(o, _)| o == c).map(|(_, n)| *n);
+    let base = d.colour_outputs.iter().find(|o| o.eq_ignore_ascii_case("basecolor")).or(d.colour_outputs.first());
+    let Some((base, node)) = base.and_then(|c| Some((c, node_of(c)?))) else { return d };
+    let own = d.colour_outputs.iter().filter(|c| *c != base).filter_map(|c| Some((coverage_output(c), node_of(c)?)));
+    let added: Vec<(String, usize)> = std::iter::once((COLOUR_ALPHA.to_string(), node)).chain(own).collect();
     let ids = d.text.lines().filter_map(|l| l.strip_prefix("node ")?.split_whitespace().next()?.parse::<usize>().ok());
-    let next = ids.max().map_or(1, |m| m + 1);
-    let mut text = String::with_capacity(d.text.len() + 96);
+    let first = ids.max().map_or(1, |m| m + 1);
+    let mut text = String::with_capacity(d.text.len() + 96 * added.len());
     text.push_str(&d.text);
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    let _ = writeln!(text, "node {next} grayscale_conversion in=@{node} r=0 g=0 b=0 a=1");
-    let _ = writeln!(text, "output {COLOUR_ALPHA} {next}");
+    for (id, (output, node)) in (first..).zip(added) {
+        let _ = writeln!(text, "node {id} grayscale_conversion in=@{node} r=0 g=0 b=0 a=1");
+        let _ = writeln!(text, "output {output} {id}");
+        d.outputs.push((output, id));
+    }
     d.text = text.into();
-    d.outputs.push((COLOUR_ALPHA.to_string(), next));
     d
 }
 
@@ -352,8 +365,11 @@ mod tests {
         d.outputs = vec![("diffuse".into(), 3), ("baseColor".into(), 5), ("height".into(), 3)];
         d.colour_outputs = vec!["diffuse".into(), "baseColor".into()];
         let d = with_colour_alpha(d);
-        assert_eq!(d.outputs.last(), Some(&(COLOUR_ALPHA.to_string(), 100_001)));
-        assert!(d.text.ends_with("output height 3\nnode 100001 grayscale_conversion in=@5 r=0 g=0 b=0 a=1\noutput channels_Alpha 100001\n"));
+        assert_eq!(d.outputs[3..], [(COLOUR_ALPHA.to_string(), 100_001), (coverage_output("diffuse"), 100_002)]);
+        assert!(d.text.ends_with(
+            "output height 3\nnode 100001 grayscale_conversion in=@5 r=0 g=0 b=0 a=1\noutput channels_Alpha 100001\n\
+             node 100002 grayscale_conversion in=@3 r=0 g=0 b=0 a=1\noutput diffuse_channels_Alpha 100002\n"
+        ));
         // one already there, or no colour output: unchanged
         let again = with_colour_alpha(d.clone());
         assert_eq!(again, d);

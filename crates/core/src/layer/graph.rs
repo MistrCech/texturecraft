@@ -148,7 +148,8 @@ pub struct GraphRef {
 }
 
 impl GraphRef {
-    /// A material fill may represent one graph instance by a source for each output channel.
+    /// A material fill may represent one graph instance by a source for each output channel, each with its own output
+    /// and coverage (`keep` lists them all).
     pub fn shares_parameters_with(&self, other: &Self) -> bool {
         self.key == other.key
             && self.name == other.name
@@ -156,7 +157,6 @@ impl GraphRef {
             && self.params == other.params
             && self.inputs == other.inputs
             && self.keep == other.keep
-            && self.alpha_output == other.alpha_output
             && self.seed == other.seed
             && self.unfiltered == other.unfiltered
     }
