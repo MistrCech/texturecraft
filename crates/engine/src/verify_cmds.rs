@@ -153,6 +153,14 @@ impl Session {
         };
         let mut ours = Composite::with_size(&channels, w, h);
         composite_tiles(&inputs, &mut ours, &all_tiles(w, h));
+        for (channel, why) in &stored.unreadable {
+            match have.contains(channel) {
+                true => out.push(ChannelReport::unreadable(channel.id(), why.clone())),
+                false => out.push(ChannelReport::not_compared(channel.id(), format!("the texture set has no {} channel", channel.label()))),
+            }
+        }
+        // a per-tile set's result: laid out tile by tile at the sizes the set gives its tiles
+        let tiles = stored.layout.clone().filter(|_| set.tile_grid().is_some());
         for sc in &mut stored.channels {
             let id = sc.channel.id();
             if !have.contains(&sc.channel) {
@@ -160,10 +168,20 @@ impl Session {
                 continue;
             }
             let (sw, sh) = sc.size();
+            // as the import resamples it for a set of a capped resolution
+            let laid = match &tiles {
+                Some(from) => sc.laid_out_as(from, set),
+                None => {
+                    sc.resampled(w, h);
+                    true
+                }
+            };
+            if !laid || sc.size() != (w, h) {
+                out.push(ChannelReport::not_compared(id, "the stored result's UV tiles are not laid out as the set's"));
+                continue;
+            }
             if (sw, sh) != (w, h) {
-                // as the import resamples it for a set of a capped resolution
                 out.stored_size = Some([sw, sh]);
-                sc.resampled(w, h);
             }
             let n = sc.channel.components();
             let mut tally = Tally::default();
@@ -216,7 +234,47 @@ mod tests {
     fn stored(name: &str, v: f32, size: u32) -> StoredResults {
         let image = CacheImage { bit: 0, image: Rgba::solid(size, size, [v, v, v, 1.0]), srgb: false, missing_bytes: 0 };
         let channel = StoredChannel { channel: Channel::Roughness, label: "Roughness".into(), image, default: [0.3; 3] };
-        StoredResults { sets: vec![StoredSet { name: name.into(), channels: vec![channel], notes: Vec::new() }], notes: Vec::new() }
+        let set = StoredSet { name: name.into(), channels: vec![channel], unreadable: Vec::new(), layout: None, notes: Vec::new() };
+        StoredResults { sets: vec![set], notes: Vec::new() }
+    }
+
+    #[test]
+    fn a_channel_whose_stored_result_cannot_be_read_whole_leaves_the_verification_incomplete() {
+        let mut s = session();
+        fill(&mut s, "rough", 0.3);
+        let set = s.doc.project.texture_sets[0].name.clone();
+        let mut results = stored(&set, 0.3, 128);
+        results.sets[0].unreadable.push((Channel::Roughness, "unreadable stored result of UV tile 1002 (short)".into()));
+        results.sets[0].unreadable.push((Channel::Emissive, "unreadable stored result".into()));
+        let r = s.verify_against(results, "t", 0, None);
+        let unread: Vec<(&str, bool, &str)> =
+            r.sets[0].channels.iter().filter(|c| c.grade.is_none()).map(|c| (c.channel.as_str(), c.unreadable, c.note.as_str())).collect();
+        assert_eq!(unread[0], ("roughness", true, "unreadable stored result of UV tile 1002 (short)"), "{r}");
+        assert!(!unread[1].1 && unread[1].2.contains("has no"), "a channel the set does not have: {r}");
+        assert_eq!((r.sets[0].grade, r.outcome(), r.passes()), (Some(Grade::Exact), Outcome::Incomplete, false), "{r}");
+    }
+
+    #[test]
+    fn a_per_tile_result_is_compared_tile_by_tile_at_the_sets_tile_sizes() {
+        use texturecraft_import::uv_tiles;
+        // a plane over two UV tiles, each of 256 in the set; stored with the second tile at 128, half of its block
+        let mut mesh = texturecraft_geom::primitives::plane(1.0, 2);
+        for uv in &mut mesh.uvs {
+            uv.x *= 2.0;
+        }
+        let mut s = Session::new_project("t", mesh, "builtin:test", None, 256).unwrap();
+        fill(&mut s, "rough", 0.3);
+        let (name, to) = (s.doc.project.texture_sets[0].name.clone(), s.doc.project.texture_sets[0].clone());
+        let from = uv_tiles::layout(0, 256, Some(256), 8192, vec![1001, 1002], [(1002, 128)].into());
+        assert_eq!((to.uv_tiles.clone(), to.size(), from.size(), from.tile_resolution(1002)), (vec![1001, 1002], (512, 256), (512, 256), 128));
+        let tile = |side: u32| CacheImage { bit: 0, image: Rgba::solid(side, side, [0.3, 0.3, 0.3, 1.0]), srgb: false, missing_bytes: 0 };
+        let image = uv_tiles::atlas_image(&from, [(1001, tile(256)), (1002, tile(128))].into_iter()).unwrap();
+        let channel = StoredChannel { channel: Channel::Roughness, label: "Roughness".into(), image, default: [0.9; 3] };
+        let set = StoredSet { name, channels: vec![channel], unreadable: Vec::new(), layout: Some(from), notes: Vec::new() };
+        let r = s.verify_against(StoredResults { sets: vec![set], notes: Vec::new() }, "t", 0, None);
+        // compared as one image, the second tile's result would cover a fourth of its square, the default the rest
+        assert_eq!((r.sets[0].stored_size, r.sets[0].grade), (None, Some(Grade::Exact)), "{r}");
+        assert!(r.sets[0].texels > 100_000, "both tiles are compared: {r}");
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use texturecraft_core::{Channel, MAX_RESOLUTION, MIN_RESOLUTION};
+use texturecraft_core::{Channel, MAX_RESOLUTION, MIN_RESOLUTION, TextureSet};
 use texturecraft_import_reader::decode::assbin::{AssbinGeometry, AssbinScene};
 use texturecraft_import_reader::project::{ProjectFile, paths};
 use texturecraft_texel::linear_to_srgb;
@@ -34,7 +34,13 @@ pub struct StoredSet {
     /// The set's name, as the import names the texture set.
     pub name: String,
     pub channels: Vec<StoredChannel>,
-    /// Channels left out (no TextureCraft channel, unreadable).
+    /// Channels whose stored result could not be read whole, each with why (a per-tile set's: the UV tiles that could
+    /// not): they are not among `channels`, and nothing they hold is compared.
+    pub unreadable: Vec<(Channel, String)>,
+    /// How a per-tile set's channels are laid out (the atlas of its UV tiles at the sizes the file records); `None` for
+    /// a set painted once over UV 0..1.
+    pub layout: Option<TextureSet>,
+    /// Channels left out (no TextureCraft channel).
     pub notes: Vec<String>,
 }
 
@@ -87,7 +93,7 @@ pub fn read(file: &ProjectFile) -> Result<StoredResults, ImportError> {
             continue;
         };
         let shader_model = source.record.scene_uid.filter(|_| source.in_document).and_then(|uid| model.as_ref()?.texture_set(uid)).and_then(|s| s.shader_model);
-        let mut set = StoredSet { name, channels: Vec::new(), notes: Vec::new() };
+        let mut set = StoredSet { name, channels: Vec::new(), unreadable: Vec::new(), layout: None, notes: Vec::new() };
         let project_set = source.record.scene_uid.filter(|_| source.in_document).and_then(|uid| model.as_ref()?.texture_set(uid));
         if let Some(per_tile) = project_set.filter(|s| s.uses_uv_tiles) {
             if mesh.is_none() {
@@ -106,18 +112,24 @@ pub fn read(file: &ProjectFile) -> Result<StoredResults, ImportError> {
                 let layout = uv_tiles::layout(source.slot, resolution, recorded, MAX_RESOLUTION, tiles, own);
                 let (by_bit, folders) = uv_tiles::tile_entries(file, m, source.slot, &layout, entries.iter().filter(|e| &e.set == folder).collect());
                 set.notes.push(uv_tiles::atlas_note(&layout, &folders));
+                set.notes.extend(uv_tiles::reduced_note(&layout, resolution));
                 for (bit, tiles) in by_bit {
                     let label = channels::project_channel_name(bit);
                     let Some(channel) = channels::channel_for_bit(bit) else {
                         set.notes.push(format!("channel {label}: no matching channel in TextureCraft; not compared"));
                         continue;
                     };
-                    let read = tiles.iter().filter_map(|(udim, e)| Some((*udim, read_cache(file, e).ok()?)));
-                    match uv_tiles::atlas_image(&layout, read) {
-                        Some(image) => set.channels.push(StoredChannel { channel, label, image, default: uncovered_default(channel, shader_model) }),
-                        None => set.notes.push(format!("channel {label}: unreadable stored result; not compared")),
+                    // a channel short of a tile is not compared: its atlas is uncovered where the original stored a result
+                    match uv_tiles::read_atlas(file, &layout, &tiles) {
+                        (Some(image), unread) if unread.is_empty() => {
+                            set.channels.push(StoredChannel { channel, label, image, default: uncovered_default(channel, shader_model) });
+                        }
+                        (Some(_), unread) => set.unreadable.push((channel, format!("unreadable stored result of {}", uv_tiles::unread_note(&unread)))),
+                        (None, unread) if unread.is_empty() => set.unreadable.push((channel, "unreadable stored result".to_string())),
+                        (None, unread) => set.unreadable.push((channel, format!("unreadable stored result ({})", uv_tiles::unread_note(&unread)))),
                     }
                 }
+                set.layout = Some(layout);
                 out.sets.push(set);
                 continue;
             }
@@ -135,7 +147,7 @@ pub fn read(file: &ProjectFile) -> Result<StoredResults, ImportError> {
             };
             match read_cache(file, e) {
                 Ok(image) => set.channels.push(StoredChannel { channel, label, image, default: uncovered_default(channel, shader_model) }),
-                Err(err) => set.notes.push(format!("channel {label}: unreadable stored result ({err}); not compared")),
+                Err(err) => set.unreadable.push((channel, format!("unreadable stored result ({err})"))),
             }
         }
         out.sets.push(set);
@@ -153,6 +165,23 @@ impl StoredChannel {
     pub fn resampled(&mut self, width: u32, height: u32) {
         if self.size() != (width, height) {
             self.image.image = crate::import::resample_to(&self.image.image, width, height);
+        }
+    }
+
+    /// The stored result of a per-tile set, laid out as `from` ([`StoredSet::layout`]), laid out as the set `to`: each
+    /// UV tile's square at the size `to` gives that tile, where `to` has it ([`uv_tiles::relaid`]; the atlas resized
+    /// as a whole lays a tile of another share of its block wrongly). False, with the result as it was, when it cannot
+    /// be: it is not laid out as `from`, or `to` has no UV tiles.
+    pub fn laid_out_as(&mut self, from: &TextureSet, to: &TextureSet) -> bool {
+        if uv_tiles::same_layout(from, to) && self.size() == to.size() {
+            return true;
+        }
+        match uv_tiles::relaid(&self.image.image, from, to) {
+            Some(image) => {
+                self.image.image = image;
+                true
+            }
+            None => false,
         }
     }
 
@@ -209,6 +238,25 @@ mod tests {
         s.resampled(4, 2);
         assert_eq!(s.size(), (4, 2));
         assert!((s.final_look(3, 1)[0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_per_tile_result_follows_the_sets_tiles_not_the_atlas_size() {
+        // stored in blocks of 512 with tile 1002 at 128; the set capped to blocks of 256, the tile still 128
+        let from = uv_tiles::layout(0, 512, Some(512), 8192, vec![1001, 1002], [(1002, 128)].into());
+        let to = uv_tiles::layout(0, 256, Some(512), 256, vec![1001, 1002], [(1002, 128)].into());
+        let mut s = stored(false, [0.0; 4], Channel::Roughness);
+        s.image.image = Rgba::solid(1024, 512, [0.0; 4]);
+        for (x, y) in (0..128).flat_map(|y| (512..640).map(move |x| (x, y))) {
+            s.image.image.px[(y * 1024 + x) as usize] = [0.5, 0.5, 0.5, 1.0];
+        }
+        assert!(s.laid_out_as(&from, &to));
+        assert_eq!(s.size(), (512, 256));
+        assert!((s.final_look(383, 127)[0] - 0.5).abs() < 1e-6 && (s.final_look(256, 0)[0] - 0.5).abs() < 1e-6, "the tile's whole square");
+        assert_eq!(s.final_look(384, 0), uncovered_default(Channel::Roughness, None));
+        assert!(s.laid_out_as(&to, &to) && s.size() == (512, 256), "already laid out so");
+        assert!(!s.laid_out_as(&from, &to), "not laid out as the first layout any more");
+        assert!(!s.laid_out_as(&to, &TextureSet::new("", 0, 256)), "a set without UV tiles");
     }
 
     #[test]

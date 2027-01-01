@@ -24,6 +24,10 @@ pub struct ChannelReport {
     pub safety_net_only: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// The stored result could not be read whole (a UV tile's image among them): not compared, and the verification
+    /// is [`Outcome::Incomplete`], since nothing shows what the channel holds.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
 impl ChannelReport {
@@ -37,12 +41,26 @@ impl ChannelReport {
             note: safety.unwrap_or_default().to_string(),
             metrics: Some(metrics),
             channel,
+            unreadable: false,
         }
     }
 
     pub fn not_compared(channel: impl Into<String>, why: impl Into<String>) -> ChannelReport {
         let channel = channel.into();
-        ChannelReport { safety_net_only: safety_net_only(&channel).is_some(), channel, metrics: None, grade: None, outlier: false, note: why.into() }
+        ChannelReport {
+            safety_net_only: safety_net_only(&channel).is_some(),
+            channel,
+            metrics: None,
+            grade: None,
+            outlier: false,
+            note: why.into(),
+            unreadable: false,
+        }
+    }
+
+    /// A channel whose stored result could not be read whole, and why ([`ChannelReport::unreadable`]).
+    pub fn unreadable(channel: impl Into<String>, why: impl Into<String>) -> ChannelReport {
+        ChannelReport { unreadable: true, ..ChannelReport::not_compared(channel, why) }
     }
 
     /// Counts toward the set's grade: compared and not a safety net only.
@@ -173,13 +191,14 @@ impl VerifyReport {
         self.sets.push(set);
     }
 
-    /// Fails when a counted channel is below the pass bar; otherwise incomplete when a set was not compared or no
-    /// channel was counted; otherwise passes.
+    /// Fails when a counted channel is below the pass bar; otherwise incomplete when a set was not compared, a
+    /// channel's stored result could not be read whole, or no channel was counted; otherwise passes.
     pub fn outcome(&self) -> Outcome {
         let t = &self.totals;
+        let unreadable = self.sets.iter().any(|set| set.channels.iter().any(|channel| channel.unreadable));
         if t.near + t.off > 0 {
             Outcome::Fails
-        } else if !self.skipped_sets.is_empty() || t.exact + t.passes == 0 {
+        } else if !self.skipped_sets.is_empty() || unreadable || t.exact + t.passes == 0 {
             Outcome::Incomplete
         } else {
             Outcome::Passes
@@ -289,6 +308,26 @@ mod tests {
         assert_eq!(json["sets"][0]["channels"][0]["safetyNetOnly"], false);
         assert_eq!(json["totals"]["near"], 1);
         assert!(json["sets"][0]["channels"][0]["metrics"]["psnr"].is_null());
+    }
+
+    #[test]
+    fn a_channel_that_could_not_be_read_whole_makes_a_passing_report_incomplete() {
+        let mut report = VerifyReport::new("x", 0);
+        let mut set = SetReport::new("S", [4, 4], 16);
+        set.push(ChannelReport::compared("baseColor", metrics(0.1, 99.5, 3.0)));
+        set.push(ChannelReport::not_compared("emissive", "the texture set has no Emissive channel"));
+        report.push(set.clone());
+        assert_eq!(report.outcome(), Outcome::Passes, "a channel left out for another reason does not count");
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json["sets"][0]["channels"][1].get("unreadable").is_none());
+        set.push(ChannelReport::unreadable("roughness", "unreadable stored result of UV tile 1002 (short)"));
+        let mut report = VerifyReport::new("x", 0);
+        report.push(set);
+        assert_eq!((report.outcome(), report.passes(), report.totals.not_compared), (Outcome::Incomplete, false, 2));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["sets"][0]["channels"][2]["unreadable"], true);
+        let text = report.to_string();
+        assert!(text.contains("unreadable stored result of UV tile 1002 (short)") && text.contains("result: incomplete"), "{text}");
     }
 
     #[test]

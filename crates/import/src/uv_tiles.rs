@@ -204,23 +204,63 @@ pub fn match_folders(folders: &[String], masks: &BTreeMap<u32, Vec<bool>>, cover
     out
 }
 
+/// Most texels of a per-tile set's atlas as the import lays it out: a texture of 16384², sixteen tiles of 4096². The
+/// atlas is the bounding grid of the set's tiles, so two tiles far apart ask for far more than they hold (1001 and 2000
+/// span 10 × 100 blocks: 62 GiB a channel at 2048); [`layout`] lays such a set out smaller.
+pub const MAX_ATLAS_TEXELS: u64 = 1 << 28;
+
+/// The texels of `set`'s atlas; `None` for a set without UV tiles and past what the number holds.
+pub fn atlas_texels(set: &TextureSet) -> Option<u64> {
+    let grid = set.tile_grid()?;
+    let block = u64::from(set.block_resolution());
+    (u64::from(grid.cols) * block).checked_mul(u64::from(grid.rows) * block)
+}
+
+/// Whether `set`'s atlas is within [`MAX_ATLAS_TEXELS`]: what is laid out or read is checked before it is allocated.
+pub fn fits(set: &TextureSet) -> bool {
+    atlas_texels(set).is_some_and(|texels| texels <= MAX_ATLAS_TEXELS)
+}
+
 /// The atlas layout of a per-tile set: `tiles` on a set of `resolution` with their `own` sizes (see [`set_tiles`]). A
 /// tile's own size scales with the set when the set's `recorded` size was capped, within the resolution limits and
-/// `cap`.
+/// `cap`. A set whose atlas would pass [`MAX_ATLAS_TEXELS`] is laid out at half the resolution until it fits (the
+/// layout's `resolution` says which; at the least resolution every grid of tiles does): see [`reduced_note`].
 pub fn layout(slot: usize, resolution: u32, recorded: Option<u32>, cap: u32, tiles: Vec<u32>, own: BTreeMap<u32, u32>) -> TextureSet {
-    let mut layout = TextureSet::new(String::new(), slot, resolution);
-    layout.uv_tiles = tiles;
-    for (udim, side) in own {
-        let side = match recorded {
-            Some(r) if r != resolution => ((u64::from(side) * u64::from(resolution)) / u64::from(r.max(1))) as u32,
-            _ => side,
-        };
-        let side = side.clamp(MIN_RESOLUTION, cap.max(MIN_RESOLUTION));
-        if side != resolution {
-            layout.tile_resolutions.insert(udim, side);
+    let recorded = recorded.filter(|r| *r > 0).unwrap_or(resolution).max(1);
+    let (mut resolution, mut cap) = (resolution, cap.max(MIN_RESOLUTION));
+    loop {
+        let mut layout = TextureSet::new(String::new(), slot, resolution);
+        layout.uv_tiles = tiles.clone();
+        for (&udim, &side) in &own {
+            let side = ((u64::from(side) * u64::from(resolution)) / u64::from(recorded)).min(u64::from(cap)) as u32;
+            let side = side.clamp(MIN_RESOLUTION, cap);
+            if side != resolution {
+                layout.tile_resolutions.insert(udim, side);
+            }
+        }
+        if fits(&layout) {
+            return layout;
+        }
+        // the set first, then what its larger tiles may keep
+        if resolution > MIN_RESOLUTION {
+            resolution = (resolution / 2).max(MIN_RESOLUTION);
+        } else if cap > MIN_RESOLUTION {
+            cap = (cap / 2).max(MIN_RESOLUTION);
+        } else {
+            return layout;
         }
     }
-    layout
+}
+
+/// The report note of a per-tile set [`layout`] laid out smaller than its `resolution` to keep its atlas within
+/// [`MAX_ATLAS_TEXELS`]; `None` for one laid out as asked.
+pub fn reduced_note(layout: &TextureSet, resolution: u32) -> Option<String> {
+    let grid = layout.tile_grid().filter(|_| layout.resolution < resolution)?;
+    let (tiles, blocks) = (layout.uv_tiles.len(), grid.cols * grid.rows);
+    Some(format!(
+        "its {tiles} UV tiles span {} x {} blocks ({blocks}); laid out at {} instead of {resolution} to keep the atlas within {MAX_ATLAS_TEXELS} texels",
+        grid.cols, grid.rows, layout.resolution
+    ))
 }
 
 /// Each channel bit's cache entries by UV tile (UDIM number).
@@ -258,9 +298,9 @@ pub fn tile_entries<'a>(
 }
 
 /// A per-tile set's stored channel as its atlas: each tile's image at the tile's size in the corner of its block, the
-/// rest uncovered (`None` without tiles).
+/// rest uncovered (`None` without tiles, and for an atlas past [`MAX_ATLAS_TEXELS`]).
 pub fn atlas_image(set: &TextureSet, tiles: impl Iterator<Item = (u32, CacheImage)>) -> Option<CacheImage> {
-    let grid = set.tile_grid()?;
+    let grid = set.tile_grid().filter(|_| fits(set))?;
     let (w, h) = set.size();
     let block = set.block_resolution().max(1);
     let mut out: Option<CacheImage> = None;
@@ -270,15 +310,72 @@ pub fn atlas_image(set: &TextureSet, tiles: impl Iterator<Item = (u32, CacheImag
         let tile = crate::import::resized_cache_image(tile, (side, side));
         let atlas = out.get_or_insert_with(|| CacheImage { bit: tile.bit, image: Rgba::solid(w, h, [0.0; 4]), srgb: tile.srgb, missing_bytes: 0 });
         atlas.missing_bytes += tile.missing_bytes;
-        let (x0, y0) = ((bx * block) as usize, (by * block) as usize);
-        for (y, row) in tile.image.px.chunks_exact(side as usize).enumerate() {
-            let at = (y0 + y) * w as usize + x0;
-            if let Some(dst) = atlas.image.px.get_mut(at..at + row.len()) {
-                dst.copy_from_slice(row);
-            }
-        }
+        put(&mut atlas.image, &tile.image, (bx * block, by * block));
     }
     out
+}
+
+/// `tile` laid into `atlas` with its corner at texel `(x0, y0)`.
+fn put(atlas: &mut Rgba, tile: &Rgba, (x0, y0): (u32, u32)) {
+    let (width, x0, y0) = (atlas.width as usize, x0 as usize, y0 as usize);
+    for (y, row) in tile.px.chunks_exact(tile.width.max(1) as usize).enumerate() {
+        let at = (y0 + y) * width + x0;
+        if let Some(texels) = atlas.px.get_mut(at..at + row.len()) {
+            texels.copy_from_slice(row);
+        }
+    }
+}
+
+/// A per-tile set's stored channel read from `file` as its atlas ([`atlas_image`]) from its `entries` by UV tile, and
+/// the tiles whose image could not be read, each with why: the atlas is uncovered there, which is not what the
+/// original stored.
+pub fn read_atlas(file: &ProjectFile, set: &TextureSet, entries: &[(u32, &CacheEntryRef)]) -> (Option<CacheImage>, Vec<(u32, String)>) {
+    let mut unread = Vec::new();
+    let tiles = entries.iter().filter_map(|(udim, entry)| match read_cache(file, entry) {
+        Ok(image) => Some((*udim, image)),
+        Err(error) => {
+            unread.push((*udim, error.to_string()));
+            None
+        }
+    });
+    let image = atlas_image(set, tiles);
+    (image, unread)
+}
+
+/// The UV tiles [`read_atlas`] could not read, for a report: `UV tile 1002 (why), 1011 (why)`.
+pub fn unread_note(unread: &[(u32, String)]) -> String {
+    let tiles: Vec<String> = unread.iter().map(|(udim, why)| format!("{udim} ({why})")).collect();
+    format!("UV tile {}", tiles.join(", "))
+}
+
+/// Whether sets `a` and `b` lay their UV tiles out alike: the same tiles, in blocks of one size, each tile of one size.
+pub fn same_layout(a: &TextureSet, b: &TextureSet) -> bool {
+    let sides = |set: &TextureSet| set.uv_tiles.iter().map(|tile| (*tile, set.tile_resolution(*tile))).collect::<BTreeMap<u32, u32>>();
+    a.size() == b.size() && a.block_resolution() == b.block_resolution() && sides(a) == sides(b)
+}
+
+/// `atlas`, a channel laid out as per-tile set `from`, laid out as `to`: each UV tile's own square resampled to the
+/// size `to` gives that tile, in the corner of its block there (as the import lays a tile's image out for a set of
+/// `to`'s sizes). A whole atlas resized lays a tile wrongly where the two sets do not give it the same share of its
+/// block: a tile's own size stops at the resolution limits while its set's goes on. `None` when `atlas` is not laid
+/// out as `from`, for sets without UV tiles, and for an atlas past [`MAX_ATLAS_TEXELS`].
+pub fn relaid(atlas: &Rgba, from: &TextureSet, to: &TextureSet) -> Option<Rgba> {
+    let (grid, into) = (from.tile_grid()?, to.tile_grid()?);
+    if !fits(to) || (atlas.width, atlas.height) != from.size() {
+        return None;
+    }
+    let (w, h) = to.size();
+    let (block, to_block) = (from.block_resolution().max(1), to.block_resolution().max(1));
+    let mut out = Rgba::solid(w, h, [0.0; 4]);
+    for &udim in &from.uv_tiles {
+        let (Some((bx, by)), Some((tx, ty))) = (grid.block(udim), into.block(udim)) else { continue };
+        let (side, to_side) = (from.tile_resolution(udim).clamp(1, block), to.tile_resolution(udim).clamp(1, to_block));
+        let px = (0..side * side).map(|i| atlas.get(bx * block + i % side, by * block + i / side)).collect();
+        let tile = Rgba { width: side, height: side, px };
+        let tile = if side == to_side { tile } else { crate::import::resample_to(&tile, to_side, to_side) };
+        put(&mut out, &tile, (tx * to_block, ty * to_block));
+    }
+    Some(out)
 }
 
 /// The cache entries of a per-tile set grouped by tile folder.
@@ -314,6 +411,65 @@ mod tests {
             padding_mode: None,
             unhandled: Vec::new(),
         }
+    }
+
+    #[test]
+    fn tiles_far_apart_are_laid_out_within_the_atlas_limit() {
+        // 1001 and 2000: the bounding grid is 10 x 100 blocks, 62 GiB a channel at 2048
+        let far = layout(0, 2048, Some(2048), 8192, vec![1001, 2000], BTreeMap::new());
+        assert_eq!((far.resolution, far.size()), (512, (5120, 51200)));
+        assert!(atlas_texels(&far).unwrap() <= MAX_ATLAS_TEXELS && fits(&far));
+        assert!(reduced_note(&far, 2048).unwrap().contains("10 x 100 blocks (1000); laid out at 512 instead of 2048"));
+        // a tile's own size follows the set down, and a larger one gives way once the set is at the least resolution
+        let own = layout(0, 2048, Some(2048), 8192, vec![1001, 2000], [(2000, 8192)].into());
+        assert_eq!((own.resolution, own.tile_resolution(2000), own.block_resolution()), (128, 512, 512));
+        let large = layout(0, 128, Some(128), 8192, vec![1001, 2000], [(2000, 8192)].into());
+        assert_eq!((large.resolution, large.block_resolution()), (128, 512));
+        assert!(fits(&own) && fits(&large));
+        // tiles side by side are laid out as asked
+        let near = layout(0, 4096, Some(4096), 8192, vec![1001, 1002, 1003, 1004, 1005], [(1003, 1024)].into());
+        assert_eq!((near.resolution, near.tile_resolution(1003), near.size()), (4096, 1024, (20480, 4096)));
+        assert_eq!(reduced_note(&near, 4096), None);
+        // capped by the caller: the own size scales with the set
+        let capped = layout(0, 1024, Some(4096), 1024, vec![1001, 1002], [(1002, 2048)].into());
+        assert_eq!((capped.resolution, capped.tile_resolution(1002)), (1024, 512));
+        // nothing is allocated for a layout past the limit
+        let mut huge = TextureSet::new("", 0, 8192);
+        huge.uv_tiles = vec![1001, 2000];
+        assert!(!fits(&huge));
+        let tile = CacheImage { bit: 0, image: Rgba::solid(1, 1, [1.0; 4]), srgb: false, missing_bytes: 0 };
+        assert!(atlas_image(&huge, std::iter::once((1001, tile))).is_none());
+        assert!(relaid(&Rgba::solid(1, 1, [1.0; 4]), &far, &huge).is_none());
+    }
+
+    #[test]
+    fn an_atlas_is_laid_out_again_tile_by_tile() {
+        // stored: blocks of 512 with tile 1002 at 128 (a fourth of its block); the set: capped to blocks of 256, where the
+        // tile keeps 128 (the least resolution), half of its block
+        let from = layout(0, 512, Some(512), 8192, vec![1001, 1002], [(1002, 128)].into());
+        let to = layout(0, 256, Some(512), 256, vec![1001, 1002], [(1002, 128)].into());
+        assert_eq!((from.size(), from.tile_resolution(1002), to.size(), to.tile_resolution(1002)), ((1024, 512), 128, (512, 256), 128));
+        assert!(!same_layout(&from, &to) && same_layout(&from, &from.clone()));
+        let tile = |value: f32, side: u32| CacheImage { bit: 0, image: Rgba::solid(side, side, [value, value, value, 1.0]), srgb: false, missing_bytes: 0 };
+        let atlas = atlas_image(&from, [(1001, tile(0.25, 512)), (1002, tile(0.75, 128))].into_iter()).unwrap().image;
+        assert_eq!(
+            [atlas.get(511, 511), atlas.get(512, 0), atlas.get(639, 127), atlas.get(640, 0)],
+            [[0.25, 0.25, 0.25, 1.0], [0.75, 0.75, 0.75, 1.0], [0.75, 0.75, 0.75, 1.0], [0.0; 4]]
+        );
+        let laid = relaid(&atlas, &from, &to).unwrap();
+        assert_eq!((laid.width, laid.height), (512, 256));
+        assert_eq!([laid.get(0, 0), laid.get(255, 255)], [[0.25, 0.25, 0.25, 1.0]; 2]);
+        assert_eq!([laid.get(256, 0), laid.get(383, 127)], [[0.75, 0.75, 0.75, 1.0]; 2], "the tile's whole square, where the set has it");
+        assert_eq!([laid.get(384, 0), laid.get(256, 128)], [[0.0; 4]; 2]);
+        // the whole atlas resized lays it over a fourth of that square
+        let resized = crate::import::resample_to(&atlas, 512, 256);
+        assert_eq!(resized.get(383, 127), [0.0; 4]);
+        assert!(relaid(&Rgba::solid(4, 4, [0.0; 4]), &from, &to).is_none(), "not laid out as the first set");
+    }
+
+    #[test]
+    fn unread_tiles_are_named_with_why() {
+        assert_eq!(unread_note(&[(1002, "short".into()), (1011, "no entry".into())]), "UV tile 1002 (short), 1011 (no entry)");
     }
 
     #[test]

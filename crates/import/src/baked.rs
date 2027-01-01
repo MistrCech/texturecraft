@@ -93,9 +93,10 @@ pub fn read(
     Ok((dense(&read.image, kind, size, flip_green), read.missing_bytes))
 }
 
-/// A per-tile set's map laid out as the set's atlas (`layout`): the resource lists one image per UV tile, each read at its
-/// tile's size in the corner of its block as [`read`] reads one. White (what a graph reads where there is no map) on a
-/// tile without an image. Returns the values, how many bytes the stored blocks were short, and those tiles.
+/// A per-tile set's map laid out as the set's bake atlas (`layout`): the resource lists one image per UV tile, each
+/// read at its tile's size as [`read`] reads one and laid over its whole block ([`lay_out_tiles`]). White (what a graph
+/// reads where there is no map) on a tile without an image. Returns the values, how many bytes the stored blocks were
+/// short, and those tiles.
 pub fn read_tiles(
     project: &ProjectFile,
     source: &BakedSource,
@@ -111,14 +112,22 @@ pub fn read_tiles(
     })
 }
 
-/// The atlas of `layout` from what `read` gives for each of its tiles at its side in texels: the values (`comps` a texel)
-/// and the bytes they were short, `None` for a tile without an image. See [`read_tiles`].
+/// The bake atlas of `layout` from what `read` gives for each of its tiles at its side in texels: the values (`comps` a
+/// texel) and the bytes they were short, `None` for a tile without an image. See [`read_tiles`].
+///
+/// Every tile fills its block, as the compositor reads a set's bakes ([`texturecraft_compose::BakedMaps`]: it takes a
+/// texel of the working atlas, where a smaller tile has the corner of its block, to the bake's whole block). A tile
+/// smaller than the block has each of its texels repeated over the block's texels it covers, so the compositor's
+/// nearest read gives a texture of the tile's size the tile's own texels back, none of them mixed.
 fn lay_out_tiles(
     layout: &TextureSet,
     comps: usize,
     mut read: impl FnMut(u32, u32) -> Result<Option<(Vec<f32>, usize)>, String>,
 ) -> Result<(Vec<f32>, usize, Vec<u32>), String> {
     let grid = layout.tile_grid().ok_or("the set has no UV tiles")?;
+    if !crate::uv_tiles::fits(layout) {
+        return Err("the set's UV tiles span too large an atlas".to_string());
+    }
     let (width, block) = (layout.size().0 as usize, layout.block_resolution().max(1));
     let mut out = vec![1.0; width * layout.size().1 as usize * comps];
     let (mut short, mut without) = (0, Vec::new());
@@ -130,11 +139,18 @@ fn lay_out_tiles(
             continue;
         };
         short += missing;
-        let (left, top) = ((bx * block) as usize, (by * block) as usize);
-        for (y, row) in values.chunks_exact(side as usize * comps).enumerate() {
-            let at = ((top + y) * width + left) * comps;
-            if let Some(texels) = out.get_mut(at..at + row.len()) {
+        let (left, top, side, block) = ((bx * block) as usize, (by * block) as usize, side as usize, block as usize);
+        for y in 0..block {
+            let (from, at) = ((y * side / block) * side * comps, ((top + y) * width + left) * comps);
+            let (Some(texels), Some(row)) = (out.get_mut(at..at + block * comps), values.get(from..from + side * comps)) else { continue };
+            if side == block {
                 texels.copy_from_slice(row);
+                continue;
+            }
+            for (x, texel) in texels.chunks_exact_mut(comps).enumerate() {
+                if let Some(value) = row.get(x * side / block * comps..(x * side / block + 1) * comps) {
+                    texel.copy_from_slice(value);
+                }
             }
         }
     }
@@ -200,9 +216,25 @@ mod tests {
         let at = |x: usize, y: usize| [atlas[(y * 512 + x) * 2], atlas[(y * 512 + x) * 2 + 1]];
         // tile 1011 lies above 1001 and 1002 in UV space: they are the atlas's lower row
         assert_eq!([at(0, 256), at(255, 511)], [[0.0, 0.0], [0.0, 255.0]]);
-        assert_eq!([at(256, 256), at(383, 383)], [[0.01, 0.0], [0.01, 127.0]], "a smaller tile in its block's corner");
-        assert_eq!([at(384, 300), at(300, 384), at(10, 10)], [[1.0; 2]; 3], "white where there is no image");
+        assert_eq!(
+            [at(256, 256), at(257, 257), at(383, 383), at(511, 511)],
+            [[0.01, 0.0], [0.01, 0.0], [0.01, 63.0], [0.01, 127.0]],
+            "a smaller tile fills its block"
+        );
+        assert_eq!([at(300, 10), at(10, 10)], [[1.0; 2]; 2], "white where there is no image");
         assert!(lay_out_tiles(&layout, 1, |_, _| Ok(None)).is_err(), "no tile has an image");
+        // the compositor reads the smaller tile's own rows back, one for each of its working texels
+        let rows: Vec<f32> = atlas.as_chunks::<2>().0.iter().map(|texel| texel[1]).collect();
+        let maps = maps(512, [(BakedMap::AmbientOcclusion, rows.into())].into());
+        let scales = layout.block_scales();
+        for row in [0, 1, 77, 127] {
+            assert_eq!(maps.sample_working(BakedMap::AmbientOcclusion, 256 + row, 256 + row, (512, 512), &scales), Some([row as f32; 3]), "row {row}");
+        }
+        assert_eq!(maps.sample_working(BakedMap::AmbientOcclusion, 3, 256 + 200, (512, 512), &scales), Some([200.0; 3]));
+        // no atlas past the limit is allocated
+        let mut far = TextureSet::new("", 0, 8192);
+        far.uv_tiles = vec![1001, 2000];
+        assert!(lay_out_tiles(&far, 1, |_, _| Ok(None)).is_err());
     }
 
     #[test]

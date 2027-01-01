@@ -486,10 +486,8 @@ impl StoredChannel<'_> {
     fn read(&self, file: &ProjectFile, layout: Layout) -> Option<CacheImage> {
         match layout {
             Layout::Single(w, h) => read_cache(file, self.entries.first()?.1).ok().map(|img| resized_cache_image(img, (w, h))),
-            Layout::Atlas(set) => {
-                let tiles = self.entries.iter().filter_map(|(udim, e)| Some((*udim, read_cache(file, e).ok()?)));
-                uv_tiles::atlas_image(set, tiles)
-            }
+            // (the tiles that cannot be read are reported where the channel is first read: `read_tiles`)
+            Layout::Atlas(set) => uv_tiles::read_atlas(file, set, &self.entries).0,
         }
     }
 }
@@ -566,6 +564,10 @@ fn read_stored_channels<'a>(ctx: &SetContext<'a, '_>, report: &mut ImportReport,
         let (resolution, _) = resolve_size(record, None, true, ctx.options, name, report);
         let cap = ctx.options.max_resolution.unwrap_or(MAX_RESOLUTION).clamp(MIN_RESOLUTION, MAX_RESOLUTION);
         let layout = uv_tiles::layout(ctx.source.slot, resolution, recorded_resolution(record), cap, tiles, own);
+        if let Some(note) = uv_tiles::reduced_note(&layout, resolution) {
+            report.add(item("UV tiles"), Fidelity::Approximated, note);
+        }
+        let resolution = layout.resolution;
         let folders = match ctx.source.cache_set.as_ref().filter(|_| !only) {
             Some(folder) => read_tiles(ctx, folder, &layout, prepare_reference, &mut cache, report)?,
             None => Vec::new(),
@@ -647,7 +649,12 @@ fn read_tiles<'a>(
             continue;
         };
         let mut stored = StoredChannel { channel, entries, size: layout.size(), missing_bytes: 0, prepared: None };
-        match stored.read(ctx.file, Layout::Atlas(layout)) {
+        let (image, unread) = uv_tiles::read_atlas(ctx.file, layout, &stored.entries);
+        if image.is_some() && !unread.is_empty() {
+            let note = format!("unreadable stored result of {}; uncovered there", uv_tiles::unread_note(&unread));
+            report.add(item(&format!("channel {label}")), Fidelity::Approximated, note);
+        }
+        match image {
             Some(img) => {
                 stored.missing_bytes = img.missing_bytes;
                 stored.prepared = prepare.then(|| img.image.layer_tiles(channel));
