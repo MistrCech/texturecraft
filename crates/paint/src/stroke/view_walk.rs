@@ -87,9 +87,9 @@ fn plane_normal(ray: Vec3, hit: &SurfaceHit) -> Vec3 {
 /// laid on the stamp's tangent plane from the pen's place there, over its length on the view. A length and not the
 /// plane's slope alone: a plane leaning from the view shortens with the depth (measured on rows of stamps far apart
 /// between two samples, which lie within a hundredth of a step of this).
-fn surface_per_px(ctx: &PickCtx, at: Vec2, along: Vec2, from: &SurfaceHit, radius: f32) -> f32 {
+fn surface_per_px(ctx: &PickCtx, (at, near): (Vec2, Option<f32>), along: Vec2, from: &SurfaceHit, radius: f32) -> f32 {
     let nrm = plane_normal(ray_to(ctx, from.pos), from);
-    let ray = pen_ray(ctx, at);
+    let ray = pen_ray(ctx, at, near);
     let depth = (from.pos - ray.origin).dot(nrm) / ray.dir.dot(nrm);
     // past the plane's horizon: as at the stamp
     let (pos, ray) = if depth > 0.0 && depth.is_finite() { (ray.origin + ray.dir * depth, ray.dir) } else { (from.pos, ray_to(ctx, from.pos)) };
@@ -115,7 +115,7 @@ impl Stroke {
         let ViewWalk { mut at, mut step_at, mut left, stamp, mut steps } = match self.view {
             Some(walk @ ViewWalk { stamp: Some(_), .. }) => walk,
             before => {
-                let stamp = pick_moved(ctx, screen, self.moved.as_ref());
+                let stamp = pick_moved(ctx, screen, self.moved.as_ref(), self.near);
                 match (before, stamp) {
                     // the pen comes onto the model: its steps count from where it was put down, at the depth met here
                     (Some(ViewWalk { at, left: gone, steps, .. }), Some(hit)) => {
@@ -148,7 +148,7 @@ impl Stroke {
             } else {
                 // a pen sampled by whole pixels goes in stairs: the way from the last stamp, not the stair's
                 let way = (at - step_at).try_normalize().unwrap_or(along);
-                surface_per_px(ctx, at, way, &from, self.radius_at(ctx, from.pos, pressure))
+                surface_per_px(ctx, (at, self.near), way, &from, self.radius_at(ctx, from.pos, pressure))
             };
             let step_px = left / per_px;
             let rest = screen.distance(at);
@@ -158,7 +158,7 @@ impl Stroke {
             }
             at += along * step_px;
             step_at = at;
-            left = match pick_moved(ctx, at, self.moved.as_ref()) {
+            left = match pick_moved(ctx, at, self.moved.as_ref(), self.near) {
                 Some(hit) => {
                     let direction = along_surface(ctx, across_view(ctx, along, hit.pos), &hit);
                     self.last_direction = direction.try_normalize().or(self.last_direction);
@@ -226,7 +226,7 @@ mod tests {
     /// The stamps of a stroke over the pixels `xs` across the middle of a 1000 pixel view.
     fn drag(mesh: &Mesh, camera: &OrbitCamera, on_view: bool, xs: impl IntoIterator<Item = f32>) -> Vec<Stamp> {
         let bvh = Bvh::new(mesh);
-        let ctx = PickCtx { mesh, bvh: &bvh, camera, viewport: Vec2::splat(1000.0), near: None };
+        let ctx = PickCtx { mesh, bvh: &bvh, camera, viewport: Vec2::splat(1000.0) };
         let mut stroke = Stroke::new(&BrushSettings { spacing: SPACING, ..BrushSettings::default() }, mesh);
         stroke.radius = RADIUS;
         if on_view {
@@ -256,7 +256,7 @@ mod tests {
         // 45 degrees, receding to the right, so that the view shows a radius ever shorter
         let mesh = walls(&[([-1.0, 1.0], [1.0, -1.0])]);
         let (bvh, camera) = (Bvh::new(&mesh), camera(false));
-        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(1000.0), near: None };
+        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(1000.0) };
         let walk = |samples: usize| {
             let mut stroke = Stroke::new(&BrushSettings { spacing: 4.0, ..BrushSettings::default() }, &mesh).stepped_on_view();
             stroke.radius = RADIUS;
@@ -283,7 +283,7 @@ mod tests {
         // 79 degrees: a pixel to the side is five pixels' depth, one up is one
         let mesh = walls(&[([-0.2, 1.0], [0.2, -1.0])]);
         let (bvh, camera) = (Bvh::new(&mesh), camera(true));
-        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(1000.0), near: None };
+        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(1000.0) };
         let count = |pen: &[[f32; 2]]| {
             let mut stroke = Stroke::new(&BrushSettings { spacing: SPACING, ..BrushSettings::default() }, &mesh).stepped_on_view();
             stroke.radius = RADIUS;
@@ -360,7 +360,7 @@ mod tests {
         for depth in [0.0, 1.0, 5.0] {
             let mesh = walls(&[([-1.0, 0.0], [1.0, -2.0 * depth])]);
             let bvh = Bvh::new(&mesh);
-            let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(1000.0), near: None };
+            let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(1000.0) };
             let settings = BrushSettings { spacing: SPACING, alignment: Alignment::Camera, ..BrushSettings::default() };
             let mut stroke = Stroke::new(&settings, &mesh).stepped_on_view();
             stroke.radius = RADIUS;
@@ -378,7 +378,7 @@ mod tests {
         // the left half at z 0, the right at −1
         let mesh = walls(&[([-1.0, 0.0], [0.0, 0.0]), ([0.0, -1.0], [1.0, -1.0])]);
         let (bvh, camera) = (Bvh::new(&mesh), camera(true));
-        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(1000.0), near: None };
+        let ctx = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport: Vec2::splat(1000.0) };
         let mirror = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
         let pen = || Stroke::new(&BrushSettings { spacing: SPACING, ..BrushSettings::default() }, &mesh).stepped_on_view();
         let walk = |mut pen: Stroke| [350.0, 450.0].into_iter().flat_map(|x| pen.add(&ctx, Vec2::new(x, 500.0), 1.0)).collect::<Vec<Stamp>>();

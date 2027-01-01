@@ -1303,7 +1303,7 @@ impl Session {
     /// [`Session::path_surface`] for a curve with corner points (`corners` as [`PathState::corners`])
     pub fn path_surface_with_corners(&self, points: &[Vec3], corners: &[bool], closed: bool, camera: OrbitCamera, viewport: Vec2) -> Vec<Vec<Option<Vec3>>> {
         let hidden_materials = StrokeView::hidden_materials(&self.doc.project.texture_sets);
-        let context = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport, near: None };
+        let context = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport };
         path_surface_positions(context, points, corners, closed, &hidden_materials)
     }
 
@@ -1311,7 +1311,7 @@ impl Session {
     pub fn live_path_surface(&self, path: &PathState, camera: OrbitCamera, viewport: Vec2) -> Vec<Vec<Option<Vec3>>> {
         if path.closed && path.fill {
             let hidden_materials = StrokeView::hidden_materials(&self.doc.project.texture_sets);
-            let context = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport, near: None };
+            let context = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport };
             return lasso_surface_positions(context, path, &hidden_materials);
         }
 
@@ -1366,7 +1366,7 @@ impl Session {
         let paint = read_paint(shape).ok()?;
         let (camera, viewport) = paint_view(shape, &paint);
         let path = state_of(shape);
-        let context = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport, near: None };
+        let context = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport };
         Some(if path.closed && path.fill {
             lasso_surface_positions(context, &path, &paint.hidden_materials)
         } else {
@@ -1388,7 +1388,7 @@ impl Session {
             let (points, corners) = (self.tool.path.points.clone(), self.tool.path.corner_flags());
             let (mesh, bvh, camera) = (self.mesh.clone(), self.bvh.clone(), self.camera);
             let hidden_materials = self.path_hidden_materials.clone();
-            let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport, near: None };
+            let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport };
 
             let path = SurfacePath::new(context, &points, &corners, closed, &hidden_materials);
             let samples = path.first().into_iter().chain(path.segments(STEP_PX).flat_map(|(_, samples)| samples));
@@ -2123,7 +2123,7 @@ mod tests {
         session.camera.set_angles(0.0, 0.0);
         let viewport = Vec2::splat(400.0);
         let screen = [Vec2::new(200.0, 200.0), Vec2::new(150.0, 200.0), Vec2::new(200.0, 150.0)];
-        let context = PickCtx { mesh: &session.mesh, bvh: &session.bvh, camera: &session.camera, viewport, near: None };
+        let context = PickCtx { mesh: &session.mesh, bvh: &session.bvh, camera: &session.camera, viewport };
         let points = screen.map(|point| pick(&context, point).unwrap().pos);
         let expected = spline_segments_with_corners(&screen, &[], false, SURFACE_STEP_PX);
         let actual = session.path_surface(&points, false, session.camera, viewport);

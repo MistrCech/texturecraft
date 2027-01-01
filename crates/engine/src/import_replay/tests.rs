@@ -7,7 +7,7 @@ use texturecraft_core::strokes::MaskGrey;
 use texturecraft_geom::glam::Mat4;
 use texturecraft_geom::primitives;
 use texturecraft_import::replay::{PathPiece, ReplayPath, ReplayRibbon, RibbonTiling as Tiling, StrokePoint, StrokeSpace};
-use texturecraft_paint::{SurfaceHit, pick};
+use texturecraft_paint::{SurfaceHit, pick_beyond};
 use texturecraft_texel::from_u16;
 
 use super::*;
@@ -1518,8 +1518,24 @@ fn picks_at_centre(set: &SetMesh) -> (SurfaceHit, SurfaceHit) {
     let StrokeSpace::Mesh { view, projection } = camera(Vec3::Y) else { panic!("a camera is a 3D view") };
     let view = ViewCamera::new(&view, &projection, set.center, set.radius).unwrap();
     let at = view.screen([0.0, 0.0]);
-    let unsealed = PickCtx { mesh: &set.mesh, bvh: &set.bvh, camera: &view.orbit, viewport: view.viewport, near: view.near };
-    (pick(&set.pick_ctx(&view), at).unwrap(), pick(&unsealed, at).unwrap())
+    let unsealed = PickCtx { mesh: &set.mesh, bvh: &set.bvh, camera: &view.orbit, viewport: view.viewport };
+    (pick_beyond(&set.pick_ctx(&view), at, view.near).unwrap(), pick_beyond(&unsealed, at, view.near).unwrap())
+}
+
+#[test]
+fn a_small_mesh_far_from_the_origin_is_sealed_as_one_at_it() {
+    // its corners' cells, counted from the origin, pass what a 32-bit integer holds
+    let far = |gap: f32, by: Vec3| {
+        let mut mesh = cracked_wall(gap);
+        mesh.positions.iter_mut().for_each(|p| *p += by);
+        mesh
+    };
+    assert!(sealed(&far(0.5, Vec3::splat(1e6)), 1e-4).is_none(), "nothing within reach, and no overflow");
+    assert!(sealed(&far(0.5, Vec3::new(-3e9, 2e30, f32::MAX)), 1e-30).is_none());
+    // a seam two steps of the coordinates wide, 4096 from the origin, closes as at the origin
+    let (at_origin, moved) = (sealed(&cracked_wall(1e-3), 2e-3).unwrap(), sealed(&far(1e-3, Vec3::splat(4096.0)), 2e-3).unwrap());
+    let joined = |mesh: &Mesh| mesh.positions.iter().map(|p| p.to_array().map(f32::to_bits)).collect::<std::collections::BTreeSet<_>>().len();
+    assert_eq!((joined(&at_origin), joined(&moved)), (10, 10), "two corners of each side of the crack are one");
 }
 
 #[test]

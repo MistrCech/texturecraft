@@ -41,7 +41,7 @@ fn clone_view_offset(layout: &texturecraft_core::BlockScales, source: [f32; 2], 
 
 impl Session {
     pub fn pick(&self, screen: Vec2, viewport: Vec2) -> Option<SurfaceHit> {
-        let ctx = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &self.camera, viewport, near: None };
+        let ctx = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &self.camera, viewport };
         let sets = &self.doc.project.texture_sets;
         if sets.iter().all(|set| set.visible) {
             pick(&ctx, screen)
@@ -752,7 +752,7 @@ impl Session {
         let Some(active) = self.stroke.as_mut().filter(|s| !s.releasing) else { return false };
         let Some(cache) = self.caches.get_mut(active.ts) else { return false };
         let material = self.doc.project.texture_sets.get(active.ts).map(|set| set.material).unwrap_or(0);
-        let pick_context = PickCtx { mesh: &self.mesh, bvh: &active.bvh, camera: &active.camera, viewport: active.viewport, near: None };
+        let pick_context = PickCtx { mesh: &self.mesh, bvh: &active.bvh, camera: &active.camera, viewport: active.viewport };
         let stamps = add(&mut active.stroke, &pick_context);
         let hit = active.stroke.last_hit().is_some();
 

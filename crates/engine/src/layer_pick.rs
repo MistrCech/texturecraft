@@ -22,7 +22,7 @@ impl Session {
             Some(ts) => (nearest, ts),
             None => {
                 // Only search past the first hit when its material is hidden
-                let ctx = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &self.camera, viewport, near: None };
+                let ctx = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &self.camera, viewport };
                 let hit = pick_filtered(&ctx, screen, &|triangle| visible_set(self.mesh.material_of(triangle as usize).unwrap_or(0)).is_some())?;
                 (hit, visible_set(hit.material)?)
             }

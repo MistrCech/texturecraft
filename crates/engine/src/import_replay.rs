@@ -208,8 +208,11 @@ fn sealed(mesh: &Mesh, reach: f32) -> Option<Mesh> {
     let mut open: Vec<u32> = edges.iter().filter(|&(_, &n)| n == 1).flat_map(|(&(a, b), _)| [a, b]).collect();
     open.sort_unstable();
     open.dedup();
-    let cell = |p: Vec3| (p / reach).floor().as_ivec3().to_array();
-    let mut grid: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
+    // cells `reach` wide counted from the open corners' lowest one, so a small mesh far from the origin has small
+    // numbers too (counted from the origin they passed what an integer holds, and the neighbours' overflowed)
+    let from = open.iter().map(|&v| at[v as usize]).filter(|p| p.is_finite()).fold(Vec3::INFINITY, Vec3::min);
+    let cell = |p: Vec3| ((p - from).as_dvec3() / f64::from(reach)).floor().to_array().map(|c| c as i64);
+    let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
     for &v in &open {
         grid.entry(cell(at[v as usize])).or_default().push(v);
     }
@@ -225,7 +228,8 @@ fn sealed(mesh: &Mesh, reach: f32) -> Option<Mesh> {
     for &v in &open {
         let p = at[v as usize];
         let [x, y, z] = cell(p);
-        for near in (-1..=1).flat_map(|dx| (-1..=1).flat_map(move |dy| (-1..=1).map(move |dz| [x + dx, y + dy, z + dz]))) {
+        let beside = |c: i64| [c.saturating_sub(1), c, c.saturating_add(1)];
+        for near in beside(x).into_iter().flat_map(|x| beside(y).into_iter().flat_map(move |y| beside(z).into_iter().map(move |z| [x, y, z]))) {
             for &w in grid.get(&near).map_or(&[][..], Vec::as_slice) {
                 if w > v && at[w as usize].distance(p) <= reach {
                     let (a, b) = (root(&mut parent, v), root(&mut parent, w));
@@ -324,7 +328,7 @@ impl SetMesh {
     /// What the pen picks on through `camera`: the set sealed along its seams.
     fn pick_ctx<'a>(&'a self, camera: &'a ViewCamera) -> PickCtx<'a> {
         let (mesh, bvh) = self.pick.as_ref().map_or((&self.mesh, &self.bvh), |(m, b)| (m, b));
-        PickCtx { mesh, bvh, camera: &camera.orbit, viewport: camera.viewport, near: camera.near }
+        PickCtx { mesh, bvh, camera: &camera.orbit, viewport: camera.viewport }
     }
 
     fn size(&self) -> (u32, u32) {
@@ -919,8 +923,8 @@ fn cloned_from(set: &SetMesh, stroke: &ReplayStroke, moved: Option<Mat4>, canvas
                     Some((camera, ctx)) => {
                         let screen = camera.screen((at + shift).to_array());
                         let seen = match moved {
-                            Some(by) => texturecraft_paint::pick_from_moved(ctx, screen, by),
-                            None => texturecraft_paint::pick(ctx, screen),
+                            Some(by) => texturecraft_paint::pick_from_moved(ctx, screen, by, camera.near),
+                            None => texturecraft_paint::pick_beyond(ctx, screen, camera.near),
                         };
                         seen?.uv * Vec2::new(w as f32, h as f32)
                     }
@@ -1454,7 +1458,7 @@ const ORTHO_BACK: f32 = 3.0;
 /// A recorded 3D-view camera as an orbit camera with the place of its points on the orbit camera's view.
 struct ViewCamera {
     orbit: OrbitCamera,
-    /// Where the recorded camera starts to see ([`PickCtx::near`]).
+    /// Where the recorded camera starts to see ([`texturecraft_paint::pick_beyond`]).
     near: Option<f32>,
     viewport: Vec2,
     aspect: f32,
@@ -1668,12 +1672,12 @@ fn mesh_dabs(
         SizeSpace::Texture => stroke
             .points
             .iter()
-            .find_map(|p| texturecraft_paint::pick(&ctx, camera.screen(p.position)))
+            .find_map(|p| texturecraft_paint::pick_beyond(&ctx, camera.screen(p.position), camera.near))
             .and_then(|hit| set.world_per_uv_at(&hit))
             .map_or_else(|| set.mesh_radius(brush), |w| brush.radius * w),
         _ => set.mesh_radius(brush),
     };
-    let mut pen = Stroke::new(&settings, &set.mesh).seeded(seeded(brush, stroke)).level_with(camera.right()).stepped_on_view();
+    let mut pen = Stroke::new(&settings, &set.mesh).seeded(seeded(brush, stroke)).level_with(camera.right()).stepped_on_view().seeing_beyond(camera.near);
     pen.radius = radius * size_scale;
     // a copy's pen goes over the mesh on its own
     let (recorded, copies) = match pens {
