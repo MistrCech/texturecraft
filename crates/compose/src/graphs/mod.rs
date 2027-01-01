@@ -488,6 +488,28 @@ pub const UV_MASK_GIVEN: u32 = u32::MAX;
 /// The slot of a cook's `given` holding the surface's position ([`GraphInput::MeshPosition`]), read as [`UV_MASK_GIVEN`] is.
 pub const MESH_POSITION_GIVEN: u32 = u32::MAX - 1;
 
+/// The slot of a cook's `given` holding baked map `map` as the cook's own UV tile has it ([`GraphInput::Baked`]), read
+/// as [`UV_MASK_GIVEN`] is. Without it, the inputs read the whole set's map.
+pub const fn baked_given(map: BakedMap) -> u32 {
+    MESH_POSITION_GIVEN - 1 - map as u32
+}
+
+/// Whether `slot` of a cook's `given` holds something of the mesh (read by what an input is, not by its index).
+fn given_of_mesh(slot: u32) -> bool {
+    slot >= MESH_POSITION_GIVEN - BakedMap::ALL.len() as u32
+}
+
+/// What of the mesh a cook's `given` holds that graph `inner`, nested in the cooked one, reads.
+fn mesh_given_to(given: &[(u32, Tex)], inner: &GraphRef) -> Vec<(u32, Tex)> {
+    let baked = inner.baked_read();
+    let read = |slot: u32| match slot {
+        UV_MASK_GIVEN => inner.reads_uv_mask(),
+        MESH_POSITION_GIVEN => inner.reads_mesh_position(),
+        _ => baked.iter().any(|map| baked_given(*map) == slot),
+    };
+    given.iter().filter(|(slot, _)| read(*slot)).cloned().collect()
+}
+
 /// `map` on the values of `t`, its alpha left as it is.
 fn per_value(t: &mut Tex, map: impl Fn(f32) -> f32) {
     t.px.iter_mut().flat_map(|p| p.iter_mut().take(3)).for_each(|v| *v = map(*v));
@@ -1397,7 +1419,10 @@ impl GraphStore {
         let (uv_mask, mesh_position) = (of_mesh(UV_MASK_GIVEN), of_mesh(MESH_POSITION_GIVEN));
         for (k, input) in g.inputs.iter().filter(|(k, _)| needed(k)) {
             match input {
-                GraphInput::Baked(m) => put(*k, baked_tex(env.baked, *m, size, pool.as_deref())),
+                GraphInput::Baked(m) => match of_mesh(baked_given(*m)) {
+                    Some(tile) => put(*k, at_size(tile, size)),
+                    None => put(*k, baked_tex(env.baked, *m, size, pool.as_deref())),
+                },
                 GraphInput::Constant(c) => put(*k, Tex::solid(size[0], size[1], [c[0], c[1], c[2], 1.0])),
                 GraphInput::Image(name) => {
                     if let Some(img) = env.images.get(name) {
@@ -1415,8 +1440,7 @@ impl GraphStore {
                     }
                 }
                 GraphInput::Nested(inner) if depth < MAX_GRAPH_NESTING && !inner.reads_stack() => {
-                    let mut mesh: Vec<(u32, Tex)> = uv_mask.filter(|_| inner.reads_uv_mask()).map(|t| (UV_MASK_GIVEN, t.clone())).into_iter().collect();
-                    mesh.extend(mesh_position.filter(|_| inner.reads_mesh_position()).map(|t| (MESH_POSITION_GIVEN, t.clone())));
+                    let mesh = mesh_given_to(given, inner);
                     let (_, cooked) = self.cook_at(inner, &RenderEnv { signed: false, ..*env }, &mesh, depth + 1)?;
                     let out = cooked.output(inner.output.as_deref()).ok_or_else(|| format!("graph {} has no output {:?}", inner.name, inner.output))?;
                     put(*k, sampled_tex(size, pool.as_deref(), |u, v| sample(out, u, v)));
@@ -1425,7 +1449,7 @@ impl GraphStore {
                 GraphInput::Nested(_) | GraphInput::Stack { .. } | GraphInput::StackAlpha { .. } | GraphInput::Anchor { .. } => {}
             }
         }
-        for (k, t) in given.iter().filter(|(k, _)| ![UV_MASK_GIVEN, MESH_POSITION_GIVEN].contains(k) && needed(k)) {
+        for (k, t) in given.iter().filter(|(k, _)| !given_of_mesh(*k) && needed(k)) {
             let mut t = t.clone();
             if env.signed && matches!(g.inputs.get(k), Some(GraphInput::Stack { channel }) if channel.is_none_or(|c| c.kind() == ChannelKind::Signed)) {
                 per_value(&mut t, |v| 2.0 * v - 1.0);

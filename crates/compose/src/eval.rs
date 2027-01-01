@@ -376,7 +376,7 @@ pub fn laid_one_to_one(projection: &Projection) -> bool {
 /// Whether graph `g`, laid on through `projection` on a set of `tiles` UV tiles, is cooked tile by tile (see
 /// `Inputs::static_cook`): read 1:1 on several tiles, it reads the mesh (a baked map, the UV mask or the surface's position).
 fn cooked_per_uv_tile(g: &GraphRef, projection: &Projection, tiles: u32) -> bool {
-    tiles > 1 && laid_one_to_one(projection) && (reads_mesh(g) || g.inputs.values().any(|i| matches!(i, GraphInput::Baked(_))))
+    tiles > 1 && laid_one_to_one(projection) && (reads_mesh(g) || !g.baked_read().is_empty())
 }
 
 /// Whether the cook of graph `g` (reading nothing of the stack), laid on through `projection` on a set of `tiles` UV
@@ -3039,8 +3039,8 @@ fn uv_tiles_in(inp: &Inputs, (rx0, ry0, w, h): (u32, u32, u32, u32)) -> Option<V
 }
 
 /// What a graph cooked tile by tile is given on UV tile `(x0, y0, side)`: its square of the region's images (`given`, read
-/// from region corner `(rx0, ry0)`, `w` texels across), and the baked maps it reads under that tile (they are kept for
-/// the whole set).
+/// from region corner `(rx0, ry0)`, `w` texels across), and the baked maps it or a graph nested in it reads under that
+/// tile (they are kept for the whole set).
 fn tile_cook(inp: &Inputs, graph: &GraphRef, given: &[(u32, Tex)], (rx0, ry0, w): (u32, u32, u32), (x0, y0, side): (u32, u32, u32)) -> TileCook {
     let (dx, dy, s, w) = ((x0 - rx0) as usize, (y0 - ry0) as usize, side as usize, w as usize);
     let mut cropped: Vec<(u32, Tex)> = given
@@ -3051,18 +3051,17 @@ fn tile_cook(inp: &Inputs, graph: &GraphRef, given: &[(u32, Tex)], (rx0, ry0, w)
         })
         .collect();
     let size = (inp.gbuf.width, inp.gbuf.height);
-    for (k, input) in &graph.inputs {
-        let GraphInput::Baked(map) = input else { continue };
-        let normal = *map == BakedMap::Normal;
+    for map in graph.baked_read() {
+        let normal = map == BakedMap::Normal;
         let px = (0..s * s)
             .map(|i| {
                 let (x, y) = (x0 + (i % s) as u32, y0 + (i / s) as u32);
                 // normal maps with green pointing down, as the graph's own normals
                 let texel = |v: [f32; 3]| [v[0], if normal { 1.0 - v[1] } else { v[1] }, v[2], 1.0];
-                inp.baked.sample_working(*map, x, y, size, &inp.block_scales).map_or(graphs::UNBAKED, texel)
+                inp.baked.sample_working(map, x, y, size, &inp.block_scales).map_or(graphs::UNBAKED, texel)
             })
             .collect();
-        cropped.push((*k, Tex { w: s, h: s, px }));
+        cropped.push((graphs::baked_given(map), Tex { w: s, h: s, px }));
     }
     cropped.extend(inp.mesh_given(graph, (x0, y0, side, side), [s, s]));
     TileCook { origin: (x0, y0), side, given: cropped }
@@ -8955,6 +8954,43 @@ mod tests {
                 assert_eq!((plane.width(), plane.height()), (width, height));
             } else {
                 assert_eq!(inp.render_env().size, [64, 64], "a tile's size, not the atlas'");
+            }
+        }
+    }
+
+    #[test]
+    fn a_graph_nested_in_another_reads_each_uv_tiles_own_baked_map() {
+        use crate::graphs::tests::INVERT;
+        // occlusion baked black under the first UV tile and white under the second, read directly (inverted once) and
+        // by a graph nested in another (inverted twice): each tile shows its own, not the set's map squeezed into it
+        for nested in [false, true] {
+            let mut graphs = GraphStore::default();
+            let invert = graphs.add_text(INVERT);
+            let mut source = GraphRef::new(invert.clone(), "invert");
+            source.inputs.insert(0, GraphInput::Baked(BakedMap::AmbientOcclusion));
+            if nested {
+                let inner = source;
+                source = GraphRef::new(invert, "invert");
+                source.inputs.insert(0, GraphInput::Nested(Box::new(inner)));
+            }
+            let mut f = fixture();
+            let set = &mut f.project.texture_sets[0];
+            set.uv_tiles = vec![1001, 1002];
+            let (width, height) = set.size();
+            assert_eq!((width, height), (128, 64));
+            f.gbuf = UvGBuffer::new(&f.mesh, 0, width, height).unwrap();
+            let occlusion: Vec<f32> = (0..128 * 64).map(|i| if i % 128 < 64 { 0.0 } else { 1.0 }).collect();
+            f.baked = BakedMaps { resolution: 128, maps: [(BakedMap::AmbientOcclusion, Arc::new(occlusion.into()))].into() };
+            graph_fill(&mut f, Channel::Roughness, source, Projection::default());
+            let images = ImageStore::default();
+            let mut inp = inputs(&f, &images, None);
+            inp.graphs = &graphs;
+            let mut out = Composite::with_size(&[Channel::Roughness], width, height);
+            composite_tiles(&inp, &mut out, &all_tiles(width, height));
+            for (x, y, occluded) in [(10, 10, true), (50, 10, true), (74, 10, false), (120, 10, false)] {
+                let want = f32::from(occluded != nested);
+                let got = out.value(Channel::Roughness, x, y)[0];
+                assert!((got - want).abs() < 1e-3, "nested {nested}, ({x}, {y}): {got}");
             }
         }
     }

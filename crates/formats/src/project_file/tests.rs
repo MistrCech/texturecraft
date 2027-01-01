@@ -1321,6 +1321,22 @@ fn a_project_opened_from_its_file_reads_cooks_when_they_are_needed() {
 }
 
 #[test]
+fn a_cook_laid_on_a_uv_tile_atlas_is_read_back() {
+    // wider than one block can be: two tiles of 8192 side by side
+    let (pf, key) = graph_sample();
+    let (w, h) = (16384usize, 64usize);
+    let t = texturecraft_compose::graphs::Tex { w, h, px: (0..w * h).map(|i| [(i % w) as f32 / w as f32, 0.25, 0.5, 1.0]).collect() };
+    pf.graphs.insert_cooked(key.clone(), Cooked::from_textures([("grey".to_string(), t)].into(), Default::default()));
+    let back = load_project_bytes(&save_project_bytes(&pf).unwrap()).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    assert_eq!(*back.graphs.cooked(&key).unwrap(), *pf.graphs.cooked(&key).unwrap());
+    // an atlas of blocks, not any size a header names: the table of an image with no tile allocated stays small
+    assert!(super::cook_size_fits(81920, 8192) && super::cook_size_fits(8192, 409_600) && super::cook_size_fits(1, 1));
+    assert!(!super::cook_size_fits(81921, 64) && !super::cook_size_fits(1, u32::MAX) && !super::cook_size_fits(0, 64));
+    assert!(!super::cook_size_fits(81920, 81920), "more tiles than an empty image may hold a table for");
+}
+
+#[test]
 fn graph_texts_and_cooks_round_trip_byte_for_byte() {
     let (pf, key) = graph_sample();
     let bytes = save_project_bytes(&pf).unwrap();

@@ -93,8 +93,10 @@ const MAX_ZIP_METADATA_BYTES: u64 = 32 << 20;
 const MAX_GRAPH_TEXT: u64 = 512 << 20;
 /// Largest index of cooked graph outputs.
 const MAX_COOK_INDEX: u64 = 16 << 20;
-/// Largest side of a cooked graph output (the graph runtime renders at most this).
+/// Largest side of a cooked graph output's block (the graph runtime renders at most this for a set or one UV tile).
 const MAX_COOK_SIDE: u32 = 8192;
+/// Most 64×64 tiles of a cooked graph output: what the table of an image with none of them allocated holds (8 MiB).
+const MAX_COOK_TILES: u64 = 1 << 20;
 /// Version of `cooked/index.json`.
 const COOK_INDEX_VERSION: u32 = 1;
 
@@ -685,6 +687,13 @@ fn read_cook<R: Read + Seek>(zip: &mut ZipArchive<R>, entry: &CookEntry, budget:
     Some(Cooked::new(outputs, linear))
 }
 
+/// Whether a cooked output can be `w × h`: one block of at most [`MAX_COOK_SIDE`], or the atlas of a UV-tiled set the
+/// graph is laid on (blocks of that side, ten across at most, as many down as [`MAX_COOK_TILES`] leaves).
+fn cook_size_fits(w: u32, h: u32) -> bool {
+    let tiles = u64::from(w.div_ceil(TILE)) * u64::from(h.div_ceil(TILE));
+    w > 0 && h > 0 && w <= MAX_COOK_SIDE * 10 && tiles <= MAX_COOK_TILES
+}
+
 /// The size, components and tile count the cooked output entry `file` declares.
 fn cook_output_head<R: Read + Seek>(zip: &mut ZipArchive<R>, file: &str) -> Result<(u32, u32, usize, usize)> {
     if !file.starts_with("cooked/") || file.contains("..") {
@@ -693,7 +702,7 @@ fn cook_output_head<R: Read + Seek>(zip: &mut ZipArchive<R>, file: &str) -> Resu
     let mut f = zip.by_name(file).map_err(zip_err)?;
     let declared_bytes = f.size();
     let (w, h, comps, count) = read_header(&mut f, file)?;
-    if w == 0 || h == 0 || w > MAX_COOK_SIDE || h > MAX_COOK_SIDE || !matches!(comps, 1 | 4) {
+    if !cook_size_fits(w, h) || !matches!(comps, 1 | 4) {
         return Err(malformed(KIND, format!("{file}: bad size {w}×{h}×{comps}")));
     }
     check_tile_header(w, h, comps, count, declared_bytes, file)?;

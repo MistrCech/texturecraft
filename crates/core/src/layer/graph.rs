@@ -260,6 +260,21 @@ impl GraphRef {
         })
     }
 
+    /// The baked maps the graph, or a graph nested in it, reads ([`GraphInput::Baked`]).
+    pub fn baked_read(&self) -> BTreeSet<BakedMap> {
+        let mut maps = BTreeSet::new();
+        for input in self.inputs.values() {
+            match input {
+                GraphInput::Baked(map) => {
+                    maps.insert(*map);
+                }
+                GraphInput::Nested(inner) => maps.extend(inner.baked_read()),
+                _ => {}
+            }
+        }
+        maps
+    }
+
     /// The anchor points the graph reads.
     pub fn anchors(&self) -> impl Iterator<Item = LayerId> + '_ {
         self.inputs.values().filter_map(|i| match i {
