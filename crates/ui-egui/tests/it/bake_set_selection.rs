@@ -11,6 +11,8 @@ use texturecraft_ui_egui::TextureCraftApp;
 use texturecraft_ui_egui::docking::Panel;
 use texturecraft_ui_egui::state::Mode;
 
+use crate::typed;
+
 const OBJS: &str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n\
 usemtl Leather\nf 1/1 2/2 3/3\nusemtl Metal\nf 1/1 2/2 3/3\nusemtl Glass\nf 1/1 2/2 3/3\nusemtl Rubber\nf 1/1 2/2 3/3\n";
 
@@ -447,7 +449,7 @@ fn confirming_a_mixed_rounded_slider_preserves_the_active_value_and_rounds_edits
 
     assert_eq!(spreads(&harness), [12.0, 12.0, 12.0, 17.0]);
 
-    type_value(&mut harness, "Spread Angle", "23.6", true);
+    type_value(&mut harness, "Spread Angle", &typed("23.6"), true);
 
     assert_eq!(spreads(&harness), [24.0, 24.0, 24.0, 17.0]);
 }

@@ -8,7 +8,7 @@ use texturecraft_engine::core::{Channel, EffectKind, LayerId, Levels, LevelsCurv
 use texturecraft_engine::{HistogramRequest, PanelHistogram, Session, execute};
 use texturecraft_ui_egui::TextureCraftApp;
 
-use crate::{BAKE_RESOLUTION, FRAME_SECONDS, PROPERTIES_WINDOW, REDRAW_FRAMES, SETTLE_FRAMES, STARTUP_FRAMES, TEXTURE_RESOLUTION};
+use crate::{BAKE_RESOLUTION, FRAME_SECONDS, PROPERTIES_WINDOW, REDRAW_FRAMES, SETTLE_FRAMES, STARTUP_FRAMES, TEXTURE_RESOLUTION, typed};
 
 /// Auto's minimum share of the sampled texels (levels_properties.rs)
 const AUTO_MIN_SHARE: f64 = 0.001;
@@ -348,7 +348,7 @@ fn draft_red_gamma(harness: &mut Harness<'_, TextureCraftApp>, text: &str) {
 fn switching_components_commits_the_previous_curves_focused_value() {
     let (mut harness, effect) = content_levels_harness();
     let steps = undo_steps(&harness);
-    draft_red_gamma(&mut harness, "2.5");
+    draft_red_gamma(&mut harness, &typed("2.5"));
     assert_eq!(levels(&harness, effect).rgb[0].gamma, 1.0, "the field still holds a draft");
 
     display_segment(&harness, "G").unwrap().click();
@@ -401,7 +401,7 @@ fn replacing_a_project_discards_the_previous_levels_draft() {
     let (mut harness, _) = content_levels_harness();
     let original = new_project_with_levels(harness.state_mut());
     harness.run_steps(SETTLE_FRAMES);
-    draft_red_gamma(&mut harness, "2.5");
+    draft_red_gamma(&mut harness, &typed("2.5"));
 
     // A command batch can replace the project and select the same effect ID between frames
     let replacement = new_project_with_levels(harness.state_mut());

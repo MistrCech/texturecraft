@@ -9,6 +9,8 @@ use texturecraft_engine::{ViewMode, execute};
 use texturecraft_ui_egui::TextureCraftApp;
 use texturecraft_ui_egui::docking::Panel;
 
+use crate::typed;
+
 /// The sample session with an anchor point on a fill layer, and above it a fill layer whose black mask holds a uniform mask fill, selected
 fn harness(render: bool) -> (Harness<'static, TextureCraftApp>, LayerId) {
     let mut session = texturecraft_engine::sample_session(512, 256).unwrap();
@@ -141,7 +143,7 @@ fn typing_tile_contrast_then_clicking_invert_preserves_both_edits() {
         harness.key_press(key);
         harness.run_steps(1);
     }
-    for character in "0.5".chars() {
+    for character in typed("0.5").chars() {
         harness.event(egui::Event::Text(character.to_string()));
         harness.run_steps(1);
     }

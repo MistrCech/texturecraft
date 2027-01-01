@@ -9,7 +9,7 @@ use texturecraft_engine::Tool;
 use texturecraft_ui_egui::TextureCraftApp;
 use texturecraft_ui_egui::state::ViewLayout;
 
-use crate::{BAKE_RESOLUTION, REDRAW_FRAMES, STARTUP_FRAMES, TEXTURE_RESOLUTION};
+use crate::{BAKE_RESOLUTION, REDRAW_FRAMES, STARTUP_FRAMES, TEXTURE_RESOLUTION, typed};
 
 /// The sample project with the Projection tool equipped, and an imported image's resource name
 fn projection_app() -> (Harness<'static, TextureCraftApp>, String) {
@@ -124,7 +124,7 @@ fn the_position_fields_move_the_stencil_and_the_section_reset_puts_it_back() {
     harness.run_steps(3);
 
     // Typing in a position field moves the stencil
-    set_number(&mut harness, "Position X", "-0.75");
+    set_number(&mut harness, "Position X", &typed("-0.75"));
     let moved = harness.state().session.tool.stencil.clone().unwrap();
     assert_eq!(moved.center, [-0.75, -0.25], "only X changed");
     harness.get_by_role_and_label(Role::Slider, "Position Y");

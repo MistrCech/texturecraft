@@ -170,6 +170,14 @@ pub(crate) fn notices(h: &Harness<'_, TextureCraftApp>) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// `number`, written with a point, as it is typed into a number field: with the decimal mark of the system's number
+/// format, the only one the field reads
+pub(crate) fn typed(number: &str) -> String {
+    let format = craft::i18n::Format::new(&craft::i18n::Region::system(), craft::i18n::Digits::Locale);
+    let mark = format.number_ungrouped(1.5, 1).chars().find(|c| !c.is_numeric()).unwrap_or('.');
+    number.replace('.', &mark.to_string())
+}
+
 /// The 2D view as its pane draws it now: the saved view, whose zoom is in fit units of whatever pane shows it, placed
 /// in the 2D canvas's rect. Its zoom is screen points per texel.
 pub(crate) fn uv_view_on_screen(h: &Harness<'_, TextureCraftApp>) -> craft::behavior::CanvasView {
